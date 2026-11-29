@@ -22,7 +22,7 @@ import numpy as np
 
 from csq_analysis import strata_uni as U
 
-MAPPINGS = ("tavtigian", "lp_anchored")
+MAPPINGS = ("tavtigian", "lp_anchored", "lp_anchored_lb50")
 
 
 def production_settings(ds):
@@ -160,7 +160,7 @@ def _one(fit_dir, cfgname, ds, arms, mappings, n_jobs, oob=False):
     todo.sort(key=lambda am: bool(U.arm_options(am[0]).get("manual_prior_from")))
     for a, m in todo:
         src = U.arm_options(a).get("manual_prior_from")
-        mp = None
+        mp = U.arm_options(a).get("manual_prior")
         if src:
             base = load(fit_dir, cfgname, src, m, ds)
             if base is None:
@@ -183,7 +183,8 @@ def run(fit_dir, configs, arms, mappings, workers=8, inner=8, datasets=None, oob
     bundle = json.loads((Path(fit_dir) / "bundle.json").read_text())
     dss = datasets or bundle["datasets"]
     configs = [c for c in configs if any((Path(fit_dir) / "fits" / c).glob("*.json.gz"))] or configs
-    jobs = [(c, d) for c in configs for d in dss]
+    # labels may cover a subset of datasets (restart panel, downsampling): only (label, dataset) pairs with fits
+    jobs = [(c, d) for c in configs for d in dss if any((Path(fit_dir) / "fits" / c).glob(f"{d}__*.json.gz"))]
     Parallel(n_jobs=workers, verbose=5)(delayed(_one)(fit_dir, c, d, arms, mappings, inner, oob) for c, d in jobs)
 
 

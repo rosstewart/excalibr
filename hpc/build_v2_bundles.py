@@ -19,9 +19,14 @@
   kdiag_standard  K diagnostic for the standard model (4 samples, sample x pattern),
               plus a strata refit of PALB2 and GCK (<root>/integrated_strata_refit).
   production_standard  Phase 6 for the standard model (same arguments as production).
+  sim         Bootstrap-design simulation (Arm B): every candidate scheme on every
+              simulated replicate of the real datasets:
+              python hpc/build_v2_bundles.py sim <root> <sim_dir> <strata K file|none> <standard K file|none> <reps> [settings]
+              (settings default to the overlap levels main ovl_mid ovl_high;
+              <reps> is per setting)
   combine     Merge built bundles into one job array:
               python hpc/build_v2_bundles.py combine <root> <prefix>=<bundle> ...
-  production  Phase 6: python hpc/build_v2_bundles.py production <root> <components.json> "<scheme args>"
+  production  Phase 6: python hpc/build_v2_bundles.py production <root> <components.json|none> "<scheme args>" [n_bootstraps]
   kdiag       Phase 3: component diagnostic. Every MV gene set of the paper
               (integrated, tp53, fgfr, tsc2, predictor-mv, combined) at K = 2..6,
               10 bootstraps, 3 fits, tau 0.1, strata, stratum x pattern (n_min 5).
@@ -141,21 +146,61 @@ def kdiag(root, strata=True, refit_strata=None):
 KDIAG_STRATA_REFIT = {"integrated_strata_refit": (["integrated"], ["PALB2", "GCK"])}
 
 
-PRODUCTION_K = [3, 4, 5, 6]  # user's grid for every dataset (2026-11-26): K = 2 dropped
+PRODUCTION_K = [3, 4, 5]  # user's grid for every dataset: K = 2 dropped (2026-11-26), K = 6 dropped (2026-11-27)
 
 
-def production(root, components_file, scheme_args, strata=True):
-    """Phase 6: every MV gene set of the paper at K = 3..6 (PRODUCTION_K) unless
+def production(root, components_file, scheme_args, strata=True, n_boot=100):
+    """Phase 6: every MV gene set of the paper at K = 3..5 (PRODUCTION_K) unless
     components_file ("none" for no file) names a dataset's own grid, with the
     bootstrap scheme chosen for the model (scheme_args, e.g. "--bootstrap-scheme
     stratum", or "" for sample x pattern). strata=False builds the standard
-    4-sample model. 100 bootstraps, 3 fits, tau 0.1."""
+    4-sample model. n_boot bootstraps (seeds 0..n_boot-1, so a later bundle
+    with more bootstraps at the chosen K repeats these seeds exactly and the
+    worker skips fits already on disk), 3 fits, tau 0.1."""
     cf = [] if str(components_file) == "none" else ["--components-file", str(components_file)]
     labels = []
     for sub, pipes in ALL_SUBRUNS.items():
-        prep(root / sub, pipes, None, PRODUCTION_K, 100, [*cf, *scheme_args.split()], strata=strata)
+        prep(root / sub, pipes, None, PRODUCTION_K, n_boot, [*cf, *scheme_args.split()], strata=strata)
         labels.append(sub)
-    merge(root, labels, 100)
+    merge(root, labels, n_boot)
+
+
+# Bootstrap-design simulation, Arm B (analysis/bootstrap_design_sim/real_scenarios.py):
+# the candidates compared on every simulated real dataset.
+SIM_CANDIDATES = {
+    "strata_stratum": (True, ["--bootstrap-scheme", "stratum"]),
+    "strata_stratum_pattern": (True, ["--bootstrap-scheme", "stratum_pattern", "--bootstrap-min-cell", "5"]),
+    "standard_pattern": (False, []),
+    "standard_sample": (False, ["--bootstrap-scheme", "stratum"]),
+}
+
+
+def sim(root, sim_dir, components, reps, settings=("main", "ovl_mid", "ovl_high"), n_boot=50, n_fits=3, candidates=None,
+        subruns=None, genes=None, ks=None):
+    """Arm B bundle: every candidate on every simulated replicate.
+    sim_dir: real_scenarios.simulate output (<sim_dir>/<setting>/rep_<r>/).
+    components: {"strata": file|"none", "standard": file|"none"} -- each
+    model's production K per dataset (a file with one K each); "none" uses
+    PRODUCTION_K. Conditions <root>/<candidate>/<setting>/rep_<r>/<subrun>;
+    datasets that were not simulated get no jobs. Scoring sets
+    MV_SIM_SCORES=<sim_dir>/<setting>/rep_<r> for the same condition.
+    subruns / genes ({subrun: [genes]}) / ks narrow it (e.g. a local smoke test)."""
+    labels = []
+    subruns = subruns or ALL_SUBRUNS
+    for cand in (candidates or SIM_CANDIDATES):
+        strata, extra = SIM_CANDIDATES[cand]
+        cf = components["strata" if strata else "standard"]
+        cfa = [] if str(cf) == "none" else ["--components-file", str(cf)]
+        for s in settings:
+            for r in range(reps):
+                os.environ["MV_SIM_SCORES"] = str(Path(sim_dir) / s / f"rep_{r}")
+                for sub, pipes in subruns.items():
+                    lab = f"{cand}/{s}/rep_{r}/{sub}"
+                    prep(root / lab, pipes, (genes or {}).get(sub), ks or PRODUCTION_K, n_boot,
+                         [*cfa, "--num-fits", str(n_fits), *extra], strata=strata)
+                    labels.append(lab)
+    os.environ.pop("MV_SIM_SCORES", None)
+    merge(root, labels, n_boot)
 
 
 def combine(root, sources):
@@ -200,11 +245,17 @@ def combine(root, sources):
 if __name__ == "__main__":
     which = sys.argv[1]
     root = Path(sys.argv[2])
-    if which == "combine":
+    if which == "sim":
+        # sim <root> <sim_dir> <strata components|none> <standard components|none> <reps> [settings ...]
+        sim(root, sys.argv[3], {"strata": sys.argv[4], "standard": sys.argv[5]}, int(sys.argv[6]),
+            tuple(sys.argv[7:]) or ("main", "ovl_mid", "ovl_high"))
+    elif which == "combine":
         # combine <root> <prefix>=<bundle root> ... (use "=<bundle root>" for no prefix)
         combine(root, [tuple(a.split("=", 1)) for a in sys.argv[3:]])
     elif which in ("production", "production_standard"):
-        production(root, Path(sys.argv[3]), sys.argv[4], strata=which == "production")
+        # production <root> <components|none> "<scheme args>" [n_bootstraps=100]
+        production(root, Path(sys.argv[3]), sys.argv[4], strata=which == "production",
+                   n_boot=int(sys.argv[5]) if len(sys.argv) > 5 else 100)
     else:
         {"bootscheme": bootscheme, "kdiag": kdiag, "kdiag_standard": lambda r: kdiag(r, strata=False, refit_strata=KDIAG_STRATA_REFIT),
          "standard": standard, "standard_n5": standard_n5, "standard_sample": standard_sample}[which](root)

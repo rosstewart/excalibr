@@ -42,7 +42,8 @@ def _ds_parse(ds):
     rest = ds[len(gene) + 1:]
     gs = ("fgfr" if "_fgfr_" in ds else "predictor" if rest.startswith("predictors")
           else "integrated" if rest.startswith(("mv", "cluster")) else rest.split("_")[0])
-    cl = int(rest.split("_cluster")[1].split("_")[0]) - 1 if "_cluster" in rest else 0
+    # integrated cluster names have no gene-set word: BRCA2_cluster2_mv
+    cl = int(ds.split("_cluster")[1].split("_")[0]) - 1 if "_cluster" in ds else 0
     return gene, gs, cl
 
 
@@ -136,6 +137,12 @@ def score(cond):
         finally:
             mvc._bootstrap_job = orig
         per_cfg = len(seeds)
+        # MV_SIM_SCORES (bootstrap-design simulation, analysis/bootstrap_design_sim/
+        # real_scenarios.py): score every row and attach its truth.
+        orc = None
+        if os.environ.get("MV_SIM_SCORES"):
+            from analysis.bootstrap_design_sim.real_scenarios import oracle_for
+            orc = oracle_for(ds, ms, os.environ["MV_SIM_SCORES"])
         for ci, cfg in enumerate(an.configs):
             r = an.results.get(cfg)
             if r is None:
@@ -152,7 +159,12 @@ def score(cond):
                 oob[i, splits[b]] = True
             priors = np.asarray(r["priors"], float)
             ev, lab = report._eval_labels(ms, an.p_idx, an.b_idx, gene_set=gs)
-            for j, y in zip(np.flatnonzero(ev), lab):
+            it = zip(np.flatnonzero(ev), lab)
+            if orc is not None:  # simulation: every row, controls keep their label, others -1
+                lab_all = np.full(len(ev), -1)
+                lab_all[np.flatnonzero(ev)] = lab
+                it = zip(range(len(ev)), lab_all)
+            for j, y in it:
                 o = oob[:, j]
                 if not o.any():
                     continue
@@ -175,7 +187,9 @@ def score(cond):
                     why = "spread" if abs(med) >= lc / 8 else "median"
                 rows.append(dict(dataset=ds, gene_set=gs, config=cfg, row=int(j), label=int(y), n_oob=int(o.sum()),
                                  points=pts, med_log_lr=med, p5=lo, p95=hi, thr1=lc / 8, withheld=why,
-                                 consequence=ann["consequence"].iat[j], splice=bool(ann["splice"].iat[j])))
+                                 consequence=ann["consequence"].iat[j], splice=bool(ann["splice"].iat[j]),
+                                 **({} if orc is None else dict(prior_est=float(np.median(priors[o])),
+                                                                **orc.iloc[j].to_dict()))))
     out = Path(cond) / (f"bootscheme_oob_{tag}.csv" if tag else "bootscheme_oob.csv")
     pd.DataFrame(rows).to_csv(out, index=False)
     print(f"{cond}: {len(rows)} rows -> {out}")

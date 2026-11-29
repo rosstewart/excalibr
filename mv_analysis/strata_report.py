@@ -45,7 +45,8 @@ def _parse_key(ds):
     rest = ds[len(gene) + 1:]
     gs = ("fgfr" if "_fgfr_" in ds else "predictor" if rest.startswith("predictors")
           else "integrated" if rest.startswith(("mv", "cluster")) else rest.split("_")[0])
-    cl = int(rest.split("_cluster")[1].split("_")[0]) - 1 if "_cluster" in rest else 0
+    # integrated cluster names have no gene-set word: BRCA2_cluster2_mv
+    cl = int(ds.split("_cluster")[1].split("_")[0]) - 1 if "_cluster" in ds else 0
     return gene, gs, cl
 
 

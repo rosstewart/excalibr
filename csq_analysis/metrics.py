@@ -2,10 +2,13 @@
 
 A strategy maps each consequence class to an arm, with a default arm for every other class:
     pool          every variant from the pooled arm (strata ExCALIBR-equivalent)
-    routed        missense -> mis, PTV -> ptv_poolprior, synonymous/splice/intronic -> their arms, else pool
+    routed        missense -> mis_Ball, PTV -> ptv_fix10, synonymous/splice/intronic -> their arms, else pool
     mis:<arm>     missense -> <arm>, else pool        (one per missense benign-reference / prior variant)
     ptv:<arm>     PTV -> <arm>, else pool              (one per PTV prior variant)
-    <name>|flag   the same, but only in datasets flagged by csq_analysis.criteria (pooled elsewhere)
+    <name>|flag   the same, but only in datasets flagged by csq_analysis.criteria (pooled elsewhere). --gate any
+                  (default): flag = |d_gamma| > --dg or tv_D > --tv, for every consequence; --gate signed: missense is
+                  routed only when d_gamma < -dg (missense detected less often), PTV only when d_gamma > dg (PTVs
+                  detected less often), other consequences by the --gate any flag (simulation, 2026-11-28)
 A consequence arm is used only where its calibration succeeded and the dataset has >= min_n P/LP of that
 consequence; otherwise the strategy's default arm scores the variant. Counts are per measurement. Flag-gated
 strategies need <fit_dir>/criteria/<criteria label>.csv (--criteria, default the --config label).
@@ -26,11 +29,14 @@ import pandas as pd
 
 from csq_analysis import strata_uni as U
 
-ROUTED = {"missense": "mis", "PTV": "ptv_poolprior", "synonymous": "syn", "splice": "splice",
+# paper decisions (2026-11-27): main missense arm = mis_Ball (production benign reference, gnomAD missense prior),
+# PTV prior fixed at 0.1 (ptv_fix10)
+ROUTED = {"missense": "mis_Ball", "PTV": "ptv_fix10", "synonymous": "syn", "splice": "splice",
           "intronic": "intronic"}
 
 
-GATED = ("routed", "mis:mis", "mis:mis_Ball", "mis:mis_Bmis_syn")
+GATED = ("routed", "mis:mis", "mis:mis_Ball", "mis:mis_Bmis_syn", "ptv:ptv_fix10")
+DG_FLAG, TV_FLAG = 0.1, 0.2   # csq_analysis.criteria defaults
 
 
 def strategies(gated=True):
@@ -45,15 +51,33 @@ def strategies(gated=True):
     return s
 
 
-def load_flags(fit_dir, label, col="flag"):
-    """{dataset: bool} from csq_analysis.criteria output, or None if it has not been run."""
+def load_flags(fit_dir, label, rule="any", dg=DG_FLAG, tv=TV_FLAG):
+    """{dataset: {consequence: routed?, "any": flag}} from csq_analysis.criteria output, or None if it has not been
+    run. Untestable criteria (NaN) never flag."""
     from pathlib import Path
     f = Path(fit_dir) / "criteria" / f"{label}.csv"
     if not f.exists():
         return None
     c = pd.read_csv(f)
     c = c[c.status.eq("ok")]
-    return dict(zip(c.dataset, c[col].astype(bool)))
+    d, t = c.d_gamma_med, c.tv_D_med
+    flag = (d.abs() > dg).fillna(False) | ((t > tv).fillna(False) if np.isfinite(tv) else False)
+    out = {}
+    for ds, f_any, di in zip(c.dataset, flag, d):
+        g = {"any": bool(f_any)}
+        if rule == "signed":
+            g.update(missense=bool(np.isfinite(di) and di < -dg), PTV=bool(np.isfinite(di) and di > dg))
+        out[ds] = g
+    return out
+
+
+def _gated(gate, ds, csq):
+    g = (gate or {}).get(ds)
+    if g is None:
+        return False
+    if isinstance(g, (bool, np.bool_)):
+        return bool(g)
+    return g.get(csq, g["any"])
 
 
 STD_STRATS = {"pool": {}, "mis:std_mis": {"missense": "std_mis"}, "mis:std_misctl": {"missense": "std_misctl"},
@@ -123,16 +147,15 @@ def points(fit_dir, cfgname, mapping, rows, min_n=3, strats=None, oob=False, loa
         cols = {}
         for name, route in strats.items():
             p = pts["pool"].copy()
-            if name.endswith("|flag") and not (gate or {}).get(ds, False):
-                cols[name] = p
-                continue
             for csq, a in route.items():
+                if name.endswith("|flag") and not _gated(gate, ds, csq):
+                    continue
                 if pts.get(a) is not None and n_plp.get(csq, 0) >= min_n:
                     sel = (r.csq == csq).to_numpy()
                     p[sel] = pts[a][sel]
             cols[name] = p
         out.append(pd.DataFrame(dict(dataset=ds, csq=r.csq.to_numpy(), plp=r.plp.to_numpy(), blb=r.blb.to_numpy(),
-                                     vus=r.vus.to_numpy(), flagged=bool((gate or {}).get(ds, False)), **cols)))
+                                     vus=r.vus.to_numpy(), flagged=_gated(gate, ds, "any"), **cols)))
     if oob and n_missing_oob:
         print(f"warning: {n_missing_oob} (dataset, arm) calibrations without OOB points scored in-bag")
     return pd.concat(out, ignore_index=True) if out else pd.DataFrame()
@@ -171,6 +194,9 @@ def main():
     ap.add_argument("--oob", action="store_true")
     ap.add_argument("--std", default=None, help="run_igvf_batch output root of the standard refits")
     ap.add_argument("--criteria", default=None, help="criteria label for |flag strategies (default --config)")
+    ap.add_argument("--gate", choices=("any", "signed"), default="any", help="flag rule of the |flag strategies")
+    ap.add_argument("--dg", type=float, default=DG_FLAG, help="|d_gamma| flag threshold")
+    ap.add_argument("--tv", type=float, default=TV_FLAG, help="tv_D flag threshold (inf: d_gamma only)")
     a = ap.parse_args()
     from pathlib import Path
     import json
@@ -178,7 +204,7 @@ def main():
     dss = json.loads((Path(a.fit_dir) / "bundle.json").read_text())["datasets"]
     rows = pd.read_pickle(Path(a.fit_dir) / ROWS_FILE)
     rows = rows[rows.dataset.isin(dss)]
-    gate = load_flags(a.fit_dir, a.criteria or a.config)
+    gate = load_flags(a.fit_dir, a.criteria or a.config, a.gate, a.dg, a.tv)
     if a.std:
         st, a.config, a.oob = dict(STD_STRATS), "std", False
         if gate is not None:
@@ -193,6 +219,8 @@ def main():
     out = Path(a.fit_dir) / "metrics"
     out.mkdir(exist_ok=True)
     tag = "oob" if a.oob else "inbag"
+    if (a.gate, a.dg, a.tv) != ("any", DG_FLAG, TV_FLAG):
+        tag += f"_gate-{a.gate}_dg{a.dg:g}_tv{a.tv:g}"
     s.to_csv(out / f"summary_{a.config}_{a.mapping}_min{a.min}_{tag}.csv", index=False)
     t.to_pickle(out / f"points_{a.config}_{a.mapping}_min{a.min}_{tag}.pkl")
     pd.set_option("display.width", 220)

@@ -1580,7 +1580,7 @@ def thresholds_from_prior(prior, point_values,
         lrP = C ** (pv / len(pv))
         lrB = 1 / lrP
         return lrP, lrB, C
-    elif acmg_mapping_method in ("lp_anchored", "lp_anchored_b044"):
+    elif acmg_mapping_method in ("lp_anchored", "lp_anchored_b044", "lp_anchored_lb50"):
         # sensitivity analyses only: LP posterior held at 0.90 up to prior 0.5,
         # capped above; benign symmetric (see evidence_thresholds.lp_anchored_constant)
         from .evidence_thresholds import lp_anchored_constant, lp_anchored_benign_constant
@@ -1588,7 +1588,7 @@ def thresholds_from_prior(prior, point_values,
         pv = np.array(point_values)
         lrP = C ** (pv / 8)
         # benign thresholds do not depend on the prior: C = 350 (prior 0.1) for
-        # lp_anchored, C anchored at prior 0.044 for lp_anchored_b044
+        # lp_anchored, C anchored at prior 0.044 for lp_anchored_b044, C = 9^8 for lp_anchored_lb50
         lrB = 1 / (lp_anchored_benign_constant(acmg_mapping_method) ** (pv / 8))
         return lrP, lrB, C
     elif acmg_mapping_method == "piecewise":

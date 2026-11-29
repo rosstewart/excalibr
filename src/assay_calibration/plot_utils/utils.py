@@ -502,7 +502,7 @@ def log_thresholds_with_ylim_pad(prior, point_values, pad_points=2, acmg_mapping
     lrP, lrB, C = thresholds_from_prior(prior, point_values, acmg_mapping_method=method)
     tauP, tauB, log_c = np.log(lrP), np.log(lrB), np.log(C)
     # tavtigian: lrP = C^(pv/len(pv)); lp_anchored: lrP = C^(pv/8)
-    _lp = method in ("lp_anchored", "lp_anchored_b044")
+    _lp = method in ("lp_anchored", "lp_anchored_b044", "lp_anchored_lb50")
     step = log_c / (8 if _lp else len(point_values))
     # lp_anchored*: benign tiers use a fixed, prior-independent C, so their step differs from the pathogenic one
     if _lp:

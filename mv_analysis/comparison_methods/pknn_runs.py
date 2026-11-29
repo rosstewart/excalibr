@@ -475,7 +475,7 @@ def job_pickle_oob_splits(dataset_name, seeds, fits_dir=None):
     resampling cannot be regenerated from the multiscoreset alone.
 
     Looks for a jobs/ directory holding array pickles in <fits_dir> and its
-    ancestors (up to three levels: a bundle built by
+    ancestors (up to five levels: a bundle built by
     hpc/build_v2_bundles.py merges every condition's jobs into
     <bundle root>/jobs). When the jobs directory is above <fits_dir>, only
     jobs whose "condition" tag equals <fits_dir>'s path relative to it are
@@ -484,7 +484,7 @@ def job_pickle_oob_splits(dataset_name, seeds, fits_dir=None):
     from pathlib import Path as _P
     from mv_analysis import config as _cfg
     base = _P(fits_dir or _cfg.PAPER_FITS_DIR).resolve()
-    for anc in [base, *list(base.parents)[:3]]:
+    for anc in [base, *list(base.parents)[:5]]:  # 5: simulation bundles nest <cand>/<setting>/rep_<r>/<subrun>
         jd = anc / "jobs"
         if (jd / "job_index.json").exists() and any(jd.glob("array_*.pkl")):
             rel = base.relative_to(anc).as_posix()

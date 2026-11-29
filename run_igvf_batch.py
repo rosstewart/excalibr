@@ -1398,7 +1398,7 @@ def main():
                        help="Write a config template JSON (all datasets with n_c/benign_method=null) "
                             "and exit. Preserves override fields from --dataset-configs if provided.")
     parser.add_argument("--acmg-mapping-method",
-                       choices=["tavtigian", "acmg_bayes", "lp_anchored", "lp_anchored_b044", "all"],
+                       choices=["tavtigian", "acmg_bayes", "lp_anchored", "lp_anchored_b044", "lp_anchored_lb50", "all"],
                        default="tavtigian",
                        help="ACMG-mapping method (default: tavtigian). "
                             "'acmg_bayes' = prior-adaptive posterior-based classification, "
@@ -1411,7 +1411,10 @@ def main():
                             "posterior at the dataset prior, priors above 0.5 treated as 0.5; "
                             "benign thresholds fixed at Tavtigian's C = 350 (prior-independent). "
                             "'lp_anchored_b044' (sensitivity only): same, but benign "
-                            "thresholds anchored at prior 0.044 (C ~= 1135).")
+                            "thresholds anchored at prior 0.044 (C ~= 1135). 'lp_anchored_lb50' "
+                            "(sensitivity only): pathogenic as lp_anchored; -1 point gives exactly a "
+                            "0.10 posterior at a 50% prior for every dataset, benign points strictly "
+                            "additive (LR- = 9^-k at -k points).")
     parser.add_argument("--tavtigian-posterior-decimals", choices=["none", "3"], default=None,
                        help="Rounding of rule posteriors when solving for Tavtigian's c: 'none' = exact (c = smallest integer meeting every combining rule; 351 at prior 0.1), '3' = round to 3 decimals as in the ExCALIBR manuscript (348 at prior 0.1). Default: the EXCALIBR_TAVTIGIAN_POSTERIOR_DECIMALS environment variable, else exact.")
     parser.add_argument("--no-output-suffix", action="store_true",

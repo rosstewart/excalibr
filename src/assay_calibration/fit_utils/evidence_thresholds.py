@@ -181,13 +181,19 @@ TAVTIGIAN_C = 350.0
 # lp_anchored variants -> benign constant. "lp_anchored" keeps Tavtigian's fixed C = 350
 # (prior 0.1); "lp_anchored_b044" anchors the benign side the same way as the pathogenic side
 # but at prior 0.044: C = lp_anchored_constant(0.044) ~= 1135 (Tavtigian's own C(0.044) = 1124).
+# "lp_anchored_lb50": -1 point reaches exactly the LB target (0.10 posterior) at a 50% prior, whatever the dataset
+# prior, with strictly additive benign points (LR- = 9^-k at -k points): C = 9^8 = 43,046,721.
 LP_ANCHORED_BENIGN_PRIOR = {"lp_anchored": 0.1, "lp_anchored_b044": 0.044}
+LP_ANCHORED_METHODS = ("lp_anchored", "lp_anchored_b044", "lp_anchored_lb50")
+LB50_BENIGN_C = 9.0 ** 8
 
 
 def lp_anchored_benign_constant(method: str) -> float:
     """Prior-independent benign constant for an lp_anchored variant (sensitivity analyses only)."""
     if method == "lp_anchored":
         return TAVTIGIAN_C
+    if method == "lp_anchored_lb50":
+        return LB50_BENIGN_C
     return lp_anchored_constant(LP_ANCHORED_BENIGN_PRIOR[method])
 
 

@@ -89,20 +89,22 @@ def setup(us, benign_method):
             cs[c] = dict(m=_comp(us, _is_plp(c)), scores=sc[sel], n=int(sel.sum()))
     mb = _comp(us, _blb_mis)
     return dict(M=M, bi=1 if bi is not None else None, si=3 if si is not None else None, bm=bm, method=method,
+                pu=bi is None and si is None,
                 pts=pts, n_ref=n_ref, pop=pop, cs=cs, m_blb_mis=mb, n_blb_mis=int(mb.sum()))
 
 
 def one_fit(fit, S):
-    from src.assay_calibration.fit_utils.point_ranges import (_PATHOMECHANISM_MATCH_FRAC_FLOOR,
-                                                              _get_benign_reference_weights, _unmix_density,
-                                                              apply_pathomechanism_correction)
+    from src.assay_calibration.fit_utils.point_ranges import (_PATHOMECHANISM_MATCH_FRAC_FLOOR, _unmix_density,
+                                                              apply_pathomechanism_correction,
+                                                              resolve_pathomechanism_anchor)
     from src.assay_calibration.fit_utils.strata import compose_weights
     params = fit["component_params"]
     W = np.asarray(fit["weights"], float)
     lo, hi = fit["xlims"]
     grid = np.linspace(lo, hi, GRID_N)
     wc = compose_weights(W, S["M"])                     # rows P, B, g, s of the pooled arm
-    w_N = np.asarray(_get_benign_reference_weights([wc[0], wc[1], wc[2], wc[3]], S["bm"], S["bi"], S["si"]), float)
+    # benign reference blend, or gnomAD in PU mode (no B/LB, no synonymous), as production anchors gamma
+    w_N = np.asarray(resolve_pathomechanism_anchor([wc[0], wc[1], wc[2], wc[3]], S["bm"], S["bi"], S["si"], 2)[0], float)
     fN = _mix(grid, params, w_N)
     out, fD, fP = {}, {}, {}
     for c, d in S["cs"].items():
@@ -167,7 +169,8 @@ def dataset_criteria(fit_dir, lab, ds):
            if rec and f"{K}c" in rec and "fit" in rec[f"{K}c"]]
     if not per:
         return dict(dataset=ds, label=lab, status="no fits")
-    r = dict(dataset=ds, label=lab, status="ok", K=K, benign_method=S["bm"], estimator=S["method"],
+    r = dict(dataset=ds, label=lab, status="ok", K=K, benign_method="PU (gnomAD anchor)" if S["pu"] else S["bm"],
+             estimator=S["method"],
              ref_n=S["n_ref"] if np.isfinite(S["n_ref"]) else None, n_blb_mis=S["n_blb_mis"],
              **{f"n_plp_{c}": d["n"] for c, d in S["cs"].items()}, **summarise(per))
     return r | flags(r)
@@ -180,7 +183,8 @@ def run(fit_dir, labels, workers=16, datasets=None):
     out = Path(fit_dir) / "criteria"
     out.mkdir(exist_ok=True)
     for lab in labels:
-        rows = Parallel(n_jobs=workers, verbose=2)(delayed(_safe)(fit_dir, lab, d) for d in dss)
+        mine = [d for d in dss if any((Path(fit_dir) / "fits" / lab).glob(f"{d}__*.json.gz"))]
+        rows = Parallel(n_jobs=workers, verbose=2)(delayed(_safe)(fit_dir, lab, d) for d in mine)
         df = pd.DataFrame(rows)
         df.to_csv(out / f"{lab}.csv", index=False)
         print(f"{lab}: {int((df.status == 'ok').sum())}/{len(df)} datasets -> {out / f'{lab}.csv'}")

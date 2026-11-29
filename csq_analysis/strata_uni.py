@@ -79,6 +79,9 @@ NONE = lambda f: False   # noqa: E731
 #          not); its weights come from the fitted strata passing it. Valid for the standard (PN) prior, which uses only
 #          f_P and f_B at the population points (point_ranges.get_fit_prior, mode 'standard').
 #          manual_prior_from -> prior fixed at that arm's median prior (same fit config and mapping).
+#          manual_prior -> prior fixed at this value (PTV arms: the PTV prior is not estimated, so PTV functional
+#          evidence does not re-count the high pathogenic prior that PVS1 already encodes; 0.1 = Tavtigian et al.
+#          2018's prior, 0.25 ~ the prior at which the Tavtigian constant is smallest, i.e. the most lenient).
 #          keep_extreme -> production keep_extreme_prior_fits (priors of exactly 0/1 kept, median clipped to
 #          [0.001, 0.999]); used for PTV priors, which are legitimately ~1 when every PTV is LoF (BRCA1 SGE).
 ASSAYED = dict(g_all_rows=True)
@@ -101,6 +104,8 @@ ARMS = {
     "ptv_gptv": (_pred(P=_csq("PTV"), g=_csq("PTV")), None, EXTREME),
     "ptv_gmisptv": (_pred(P=_csq("PTV"), g=_csq("missense", "PTV")), None, EXTREME),
     "ptv_gall": (_pred(P=_csq("PTV")), None),
+    "ptv_fix10": (_pred(P=_csq("PTV")), None, dict(manual_prior=0.1)),
+    "ptv_fix25": (_pred(P=_csq("PTV")), None, dict(manual_prior=0.25)),
     # mean posterior over all assayed PTVs (the standard-mode EM fixed point with assayed PTVs as the population)
     "ptv_gassayed": (_pred(P=_csq("PTV"), g=_csq("PTV")), None, dict(ASSAYED, **EXTREME)),
     # other consequences (production benign reference, pooled gnomAD prior)

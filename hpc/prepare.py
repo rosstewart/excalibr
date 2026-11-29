@@ -464,7 +464,8 @@ def _process_default_dataset(df_ds, dataset, output_dir, N_BOOTSTRAPS, NUM_FITS,
                               spliceai_threshold=0.2, vep_splice_filter=True,
                               missense_controls_only=False, extra_sample=None,
                               missense_plp_only=False, plp_subsample_n=None, plp_subsample_seed=0,
-                              plp_weight="none", extra_sample_pull="full"):
+                              plp_weight="none", extra_sample_pull="full",
+                              em_accelerator="none", squarem_warmup_rel_tol=None):
     from src.assay_calibration.data_utils.dataset import Scoreset
     from src.assay_calibration.fit_utils.fit import Fit
 
@@ -503,6 +504,12 @@ def _process_default_dataset(df_ds, dataset, output_dir, N_BOOTSTRAPS, NUM_FITS,
         return None
 
     weight_kw = _composition_sample_weights(df_ds, kw, ds, plp_weight, extra_sample_pull, dataset_name)
+    # EXPERIMENTAL univariate SQUAREM (opt-in): the keys are added only when
+    # requested, so default jobs are unchanged.
+    if em_accelerator not in (None, "none"):
+        weight_kw = {**(weight_kw or {}), "em_accelerator": em_accelerator}
+        if squarem_warmup_rel_tol is not None:
+            weight_kw["squarem_warmup_rel_tol"] = float(squarem_warmup_rel_tol)
 
     fitter = Fit(ds)
     all_jobs = []
@@ -691,6 +698,8 @@ def run_default(args):
             plp_subsample_seed=getattr(args, "plp_subsample_seed", 0),
             plp_weight=getattr(args, "plp_weight", "none"),
             extra_sample_pull=getattr(args, "extra_sample_pull", "full"),
+            em_accelerator=getattr(args, "em_accelerator", "none"),
+            squarem_warmup_rel_tol=getattr(args, "squarem_warmup_rel_tol", None),
         )
         for ds in datasets
     )
@@ -1163,6 +1172,8 @@ def _generate_bootstrap_fit_jobs(ms, dataset_label, gene, save_dir, N_BOOTSTRAPS
         ms = apply_hook(ms, dataset_label, annotations=lambda: _row_ann(
             ms, _integrated_df_cached() if getattr(ms, "_row_atoms", None) is not None
             and getattr(ms, "row_meta", None) is None else None, gene=gene))
+        if ms is None:
+            return []
 
     observations = np.asarray(ms.scores, dtype=float)
     clusters = []
@@ -2271,6 +2282,14 @@ def main():
                        help="Input TSV/CSV (default: integrated_variant_effect_dataset_pp_final.tsv.gz)")
         p.add_argument("--config-file", default=None,
                        help="Dataset config JSON (default: dataset_configs_jan_2026.json)")
+        p.add_argument("--em-accelerator", choices=["none", "squarem"], default="none",
+                       help="EXPERIMENTAL, opt-in univariate EM accelerator (cfusn/squarem.py; "
+                            "under evaluation, test/fit_speed/uv_squarem.py). Default none = plain "
+                            "EM, job kwargs unchanged.")
+        p.add_argument("--squarem-warmup-rel-tol", type=float, default=None,
+                       help="With --em-accelerator squarem: plain EM steps until one gains less "
+                            "than this relative amount (|dobj|/|obj|) before extrapolating "
+                            "(default: cfusn/squarem.py DEFAULT_WARMUP_REL_TOL).")
         p.add_argument("--population-type", default=None)
         p.add_argument("--missense-controls-only", action="store_true",
                        help="Restrict the P/LP and B/LB samples to missense variants "
