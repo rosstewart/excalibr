@@ -26,6 +26,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+_trapz = getattr(np, "trapezoid", None) or np.trapz  # np.trapz was removed in NumPy 2.4; trapezoid is identical
 import pandas as pd
 
 from csq_analysis import strata_uni as U
@@ -117,17 +118,17 @@ def one_fit(fit, S):
         g = float(g) if g is not None and np.isfinite(g) else np.nan
         out[f"gamma_{c}"] = g
         p = _mix(grid, params, wP)
-        fP[c] = p / np.trapz(p, grid)
+        fP[c] = p / _trapz(p, grid)
         if np.isfinite(g) and _PATHOMECHANISM_MATCH_FRAC_FLOOR <= g <= 1:
             f = np.clip(_unmix_density(p, 1 - g, fN) if g < 1 else p, 0, None)
-            z = np.trapz(f, grid)
+            z = _trapz(f, grid)
             fD[c] = f / z if z > 0 else None
-    tv = lambda a, b: 0.5 * float(np.trapz(np.abs(a - b), grid)) if (a is not None and b is not None) else np.nan  # noqa: E731
+    tv = lambda a, b: 0.5 * float(_trapz(np.abs(a - b), grid)) if (a is not None and b is not None) else np.nan  # noqa: E731
     out["tv_D"] = tv(fD.get("PTV"), fD.get("missense"))
     out["tv_P"] = tv(fP.get("PTV"), fP.get("missense"))
     if S["n_blb_mis"] >= MIN_N:
         b = _mix(grid, params, compose_weights(W, S["m_blb_mis"][None, :])[0])
-        out["tv_B"] = tv(b / np.trapz(b, grid), fN / np.trapz(fN, grid))
+        out["tv_B"] = tv(b / _trapz(b, grid), fN / _trapz(fN, grid))
     else:
         out["tv_B"] = np.nan
     out["d_gamma"] = out.get("gamma_missense", np.nan) - out.get("gamma_PTV", np.nan)

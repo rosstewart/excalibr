@@ -11,6 +11,7 @@
 import argparse
 
 import numpy as np
+_trapz = getattr(np, "trapezoid", None) or np.trapz  # np.trapz was removed in NumPy 2.4; trapezoid is identical
 
 from analysis.consequence_cells_sim import generate as G
 from analysis.consequence_cells_sim import run as R
@@ -42,7 +43,7 @@ def check_samples():
             x = np.linspace(-15, 10, 20001)
             for sh in (t["P"], t["B"]):
                 if sum(sh.values()) > 0:
-                    assert abs(np.trapz(np.exp(G._mix_logpdf(x, c, sh)), x) - 1) < 1e-6
+                    assert abs(_trapz(np.exp(G._mix_logpdf(x, c, sh)), x) - 1) < 1e-6
     print("1. samples, priors and densities: ok")
 
 

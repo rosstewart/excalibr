@@ -28,6 +28,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+_trapz = getattr(np, "trapezoid", None) or np.trapz  # np.trapz was removed in NumPy 2.4; trapezoid is identical
 import pandas as pd
 
 ROOT = Path("/data/ross/assay_calibration")
@@ -68,7 +69,7 @@ def detected(params, w_P, w_B, labeled_scores, grid):
         return g, None
     f = _unmix_density(_mix(grid, params, w_P), 1 - g, _mix(grid, params, w_B))
     f = np.clip(f, 0, None)
-    z = np.trapz(f, grid)
+    z = _trapz(f, grid)
     return g, (f / z if z > 0 else None)
 
 
@@ -79,7 +80,7 @@ def one_fit(params, W, n, sel, scores, grid, benign_method):
     for c in ("ptv", "mis"):
         out[f"gamma_{c}"], out[f"fD_{c}"] = detected(params, _compose(W, sel[c], n), w_B, scores[c], grid)
     a, b = out["fD_ptv"], out["fD_mis"]
-    out["tv_D"] = 0.5 * np.trapz(np.abs(a - b), grid) if (a is not None and b is not None) else np.nan
+    out["tv_D"] = 0.5 * _trapz(np.abs(a - b), grid) if (a is not None and b is not None) else np.nan
     out["d_gamma"] = out["gamma_mis"] - out["gamma_ptv"]
     return out
 
@@ -192,9 +193,9 @@ def sim_truth(c, grid):
         P = G.truth(c, csq)["P"]
         out[f"true_gamma_{key}"] = 1 - P["nor"]
         d = sum(P[j] * norm.pdf(grid, loc[j], 1) for j in loc)
-        f[key] = d / np.trapz(d, grid)
+        f[key] = d / _trapz(d, grid)
     out["true_d_gamma"] = out["true_gamma_mis"] - out["true_gamma_ptv"]
-    out["true_tv_D"] = 0.5 * np.trapz(np.abs(f["ptv"] - f["mis"]), grid)
+    out["true_tv_D"] = 0.5 * _trapz(np.abs(f["ptv"] - f["mis"]), grid)
     return out
 
 
