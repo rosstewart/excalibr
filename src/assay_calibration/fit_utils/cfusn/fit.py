@@ -126,6 +126,43 @@ def compute_sample_weights(sample_indicators, **kwargs):
     return (sample_indicators.astype(float) * per_sample_w).sum(axis=1)
 
 
+def compute_row_balance(observations, **kwargs):
+    """Per-row factor that upweights rows observed in a minority set of
+    dimensions (EXPERIMENTAL, opt-in; None unless row_balance_beta > 0 and
+    row_balance_dims is given).
+
+    row_balance_dims : dimension indices in the ORIGINAL (pre-overlap-check)
+        column order; mapped onto the fit's columns through calibrated_dims.
+        Combined fits: the functional assays (vs predictor-only rows).
+        Functional fits: the sparsely measured assays.
+    row_balance_beta : rows observed in any focus dimension (n_f of them)
+        get weight (n_o / n_f) ** beta, the other n_o rows weight 1, so
+        beta = 1 gives both groups equal total M-step pull and beta = 0.5 a
+        partial balance. Only ever upweights (a no-op when n_f >= n_o).
+
+    The factor multiplies the per-observation sample weights, which enter the
+    component (theta) M-step only: the mixing weights stay unweighted means
+    within each sample (update_steps.get_sample_weights_and_ll), so composite
+    weights still reflect the real counts.
+    """
+    beta = float(kwargs.get("row_balance_beta", 0.0) or 0.0)
+    dims = kwargs.get("row_balance_dims")
+    if beta <= 0 or not dims:
+        return None
+    observations = np.asarray(observations, dtype=float)
+    if observations.ndim != 2:
+        return None
+    cal = kwargs.get("calibrated_dims") or list(range(observations.shape[1]))
+    focus = [i for i, d in enumerate(cal) if d in set(int(x) for x in dims)]
+    if not focus:
+        return None
+    in_focus = (~np.isnan(observations[:, focus])).any(axis=1)
+    n_f, n_o = int(in_focus.sum()), int((~in_focus).sum())
+    if n_f == 0 or n_o <= n_f:
+        return None
+    return np.where(in_focus, (n_o / n_f) ** beta, 1.0)
+
+
 def compute_dim_weights(observations, **kwargs):
     """Per-dimension M-step weights from dim_proportions, dim_weight_transform,
     or dim_balance_beta -- the per-DIMENSION analog of compute_sample_weights
@@ -261,6 +298,10 @@ def single_fit(
     CATASTROPHIC_REL_TOL = 1e-1
     mv = multivariate
     latent_q = kwargs.get("latent_q", 2)
+    # EXPERIMENTAL row balance (opt-in; None by default). Computed on the full
+    # columns, before any categorical split, so row_balance_dims can name a
+    # categorical dimension too.
+    row_balance = compute_row_balance(observations, **kwargs) if mv else None
     constraint_mode = kwargs.get("constraint_mode", separation.DEFAULT_CONSTRAINT_MODE)
 
     # Single RNG for this fit (init draws + every EM iteration's MC/repulsion
@@ -329,6 +370,10 @@ def single_fit(
     # target proportions) and sample_balance_beta (continuous balance exponent).
     # Returns None → standard EM with no reweighting.
     sample_weights_per_obs = compute_sample_weights(sample_indicators, **kwargs)
+    if row_balance is not None:
+        base = (np.ones(observations.shape[0]) if sample_weights_per_obs is None
+                else np.asarray(sample_weights_per_obs, dtype=float))
+        sample_weights_per_obs = base * row_balance
 
     # ---- Per-dimension Delta-reweighting (EXPERIMENTAL, opt-in only) ----
     # See compute_dim_weights' docstring. mv-only (a univariate fit has one
@@ -555,6 +600,10 @@ def single_fit(
         em_kwargs["n_mc_truncated"] = kwargs.get("n_mc_truncated", 500)
     if sample_weights_per_obs is not None:
         em_kwargs["sample_weights"] = sample_weights_per_obs
+    if row_balance is not None:
+        # weighted W step too, so EM (and SQUAREM) ascend one weighted
+        # likelihood; W is re-estimated on the real counts after the loop
+        em_kwargs["weighted_w"] = True
     if dim_weights_per_dim is not None:
         em_kwargs["dim_weights"] = dim_weights_per_dim
     # Weight-divergence penalty on W (EXPERIMENTAL, opt-in; see
@@ -1023,6 +1072,22 @@ def single_fit(
             likelihoods = likelihoods[:best_len]
             objectives = objectives[:best_len]
 
+        if row_balance is not None:
+            # Row balance shapes the components only: with them fixed,
+            # re-estimate the mixing weights by unweighted EM on the real rows
+            # (a concave problem in W), so the composites reflect true counts.
+            W_bal = updated_weights
+            for row_balance_w_iters in range(1, 20001):
+                W_new = get_sample_weights(
+                    observations, sample_indicators, updated_component_params, updated_weights,
+                    multivariate=mv, extra_log_pdfs=_cat_extra(cat_probs),
+                )
+                done = np.max(np.abs(W_new - updated_weights)) < 1e-10
+                updated_weights = W_new
+                if done:
+                    break
+            row_balance_w_shift = float(np.max(np.abs(updated_weights - W_bal)))
+
         if not constrained and check_submerged_duration:
             violated = constraints.multicomponent_density_constraint_violated(
                 updated_component_params, xlims, multivariate=mv, mode="line",
@@ -1086,6 +1151,12 @@ def single_fit(
         out.update(em_accelerator=accel, squarem_stats=squarem_stats)
     if cat is not None:
         out.update(cat_probs=cat_probs, cat_spec=cat_spec.to_dict(), cat_alpha=cat["alpha"])
+    if row_balance is not None:
+        # recorded so scoring can confirm the balance was applied
+        out.update(row_balance=dict(n_focus=int((row_balance > 1).sum()),
+                                    factor=float(row_balance.max()),
+                                    w_refit_iters=int(row_balance_w_iters),
+                                    w_refit_max_shift=row_balance_w_shift))
     if wdiv is not None:
         # The penalised series the EM is monotone in (likelihoods alone need
         # not be), and the resolved spec, for diagnostics.

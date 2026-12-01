@@ -115,6 +115,7 @@ def _mcc(d):
     return pd.Series(dict(n_controls=len(d), mcc=(tp * tn - fp * fn) / den if den else np.nan,
                           determinate=(d.points != 0).mean(), errors=int(fp + fn),
                           accuracy=(tp + tn) / max(tp + tn + fp + fn, 1),
+                          tp=int(tp), tn=int(tn), fp=int(fp), fn=int(fn),
                           n_plp=len(P), n_blb=len(B), mes_plp=mes_p, mes_blb=mes_b,
                           mes_avg=np.nanmean([mes_p, mes_b]) if len(P) or len(B) else np.nan))
 

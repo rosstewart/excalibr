@@ -69,6 +69,8 @@ import argparse  # noqa: E402
 import contextlib  # noqa: E402
 import functools  # noqa: E402
 import io  # noqa: E402
+import re  # noqa: E402
+import time  # noqa: E402
 import json  # noqa: E402
 import warnings  # noqa: E402
 from concurrent.futures import ProcessPoolExecutor, as_completed  # noqa: E402
@@ -1253,6 +1255,190 @@ def _stored_boots(path, dataset, cfg):
     return sorted(out, key=lambda t: t[0])
 
 
+def _review_extra_models(gene):
+    """Non-standard review models: (name, family, K, fit json path, config) for
+    the experimental all-assayed staged-init K3-6 and default-init K6 fits and
+    any Gaussian-basis pilots."""
+    sd = config.EXPERIMENTAL_STAGED_FIT_DIR
+    extra = [(f"staged K{k} (old fitter)", "staged-init all-assayed", k,
+              f"{sd}/{gene}_all_assayed_bootstrap_results_stagedinit_big{'' if k == 6 else f'_k{k}'}.json.gz",
+              f"all_assayed_{k}c_stagedinit_big") for k in (3, 4, 5, 6)]
+    extra.append(("default-init K6 (old fitter)", "default-init all-assayed", 6,
+                  f"{sd}/{gene}_all_assayed_bootstrap_results_default_big.json.gz", "all_assayed_6c_default_big"))
+    for p in sorted((MODEL_DEV_DIR / "gauss_pilot" / gene).glob("gauss_*c_shrink*.json.gz")):
+        cfg = p.name.replace(".json.gz", "")
+        k, c = cfg.split("_")[1][:-1], cfg.split("shrink")[1]
+        extra.append((f"gaussian K{k} c={c}", "gaussian basis", int(k), str(p), cfg))
+    return [e for e in extra if Path(e[3]).exists()]
+
+
+def review_fig_slug(name):
+    """File stem for a review model's fit figure (matches the page's JS)."""
+    return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+
+
+def _review_fig_job(gene, models=None, workers=4):
+    """Fit figures (report_gene.generate_gene_report: composite marginals with
+    components, marginal LR+, and for D<=3 the joint point regions) for every
+    review model of one gene -> REVIEW_DIR/fig/<gene>/<slug>.webp. Runs in
+    its own process."""
+    for v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ.setdefault(v, "1")
+    import matplotlib
+    matplotlib.use("Agg")
+    from mv_analysis.comparison_methods import pknn_runs as RP
+    from mv_analysis.gene_performance_scatter import fast_results_json
+    from mv_analysis.k_review import _trim_and_webp
+    from mv_analysis.mv_cockpit import DEFAULT_RUN_KWARGS
+    from src.assay_calibration.multivariate_analysis.gene_set_analysis import build_gene_set_analysis
+    from src.assay_calibration.multivariate_analysis.report_gene import generate_gene_report
+    warnings.filterwarnings("ignore")
+    out = REVIEW_DIR / "fig" / gene
+    out.mkdir(parents=True, exist_ok=True)
+    tmp = out / "_png"
+    _, meta = RP.load_prep(f"labelseq__{gene}")
+    rj = config.PAPER_RESULTS_JSON
+    todo = []
+    with contextlib.redirect_stdout(io.StringIO()):
+        ms = config.build_ms_for_gene_cluster("labelseq", gene, cluster_idx=meta["cluster_idx"], results_json=rj)
+        m_s = config.build_multiscoresets_for_gene_set("labelseq", genes=[gene], regularization_type="all_assayed")
+    ms_s = m_s.get(gene) or next(iter(m_s.values()))
+    todo = [(f"standard {c}", ms, rj, meta["dataset_name"], c) for c in ("3c_unc", "4c_unc")]
+    todo += [(n, ms_s, p, f"{gene.upper()}_labelseq_mv", c) for n, _, _, p, c in _review_extra_models(gene)]
+    done = []
+    for name, m, path, dsn, cfg in todo:
+        dest = out / f"{review_fig_slug(name)}.webp"
+        if (models and name not in models) or dest.exists():
+            continue
+        t = time.time()
+        with contextlib.redirect_stdout(io.StringIO()):
+            a = build_gene_set_analysis(m, gene, path, dataset_name=dsn, gene_set="labelseq")
+            with fast_results_json(path):
+                a.run(partial_pattern_mode="trust_global", n_jobs=workers, **DEFAULT_RUN_KWARGS)
+            if a.results.get(cfg) is None:
+                continue
+            generate_gene_report(a, gene.upper(), str(tmp), configs=[cfg], cache_dir=False)
+        pngs = list(tmp.glob(f"{gene.upper()}_{cfg}_mv_calibration.png"))
+        if pngs:
+            _trim_and_webp(pngs[0], dest)
+            done.append(name)
+            print(f"[reviewfigs] {gene} {name}: {time.time() - t:.0f}s", flush=True)
+        for f in tmp.iterdir():
+            f.unlink()
+    if tmp.exists():
+        tmp.rmdir()
+    return gene, done
+
+
+def stage_review_figs(genes=None, workers=11, models=None):
+    """Fit figures for the review page -> REVIEW_DIR/fig/<gene>/<slug>.webp."""
+    from joblib import Parallel, delayed
+    genes = genes or PCORE_GENES
+    inner = max(1, 4 if workers >= len(genes) else 16 // max(workers, 1))
+    for g, done in Parallel(n_jobs=min(workers, len(genes)))(delayed(_review_fig_job)(g, models, inner) for g in genes):
+        print(f"[reviewfigs] {g}: {len(done)} figures", flush=True)
+
+
+def _nn_support_dist(A, B, exclude_self=False):
+    """Nearest distance from each row of A to the rows of B: RMS over the
+    dims both observe (synonymous-SD units); inf when no shared dim."""
+    out = np.full(len(A), np.inf)
+    for i, a in enumerate(A):
+        m = ~np.isnan(a) & ~np.isnan(B)
+        k = m.sum(1)
+        dd = np.sqrt(np.where(m, (B - a) ** 2, 0).sum(1) / np.maximum(k, 1))
+        dd[k == 0] = np.inf
+        if exclude_self:
+            dd[i] = np.inf
+        out[i] = dd.min() if len(dd) else np.inf
+    return out
+
+
+def stage_review_support(genes=None, quantile=95):
+    """Control support per review row, for the page's "unsupported evidence"
+    check: each row's nearest distance (synonymous-SD units, shared dims) to a
+    P/LP and to a B/LB control, and per class the support radius = the
+    `quantile`-th percentile of each control's distance to its nearest
+    same-class control. Pathogenic points on a non-control row farther than
+    the P/LP radius from every P/LP (benign points: B/LB) are unsupported.
+    Adds rows.dP / rows.dB and support = {rP, rB, quantile} to
+    REVIEW_DIR/<gene>.json."""
+    genes = genes or PCORE_GENES
+    for gene in genes:
+        p = REVIEW_DIR / f"{gene}.json"
+        d = json.loads(p.read_text())
+        r = d["rows"]
+        X = np.array([[np.nan if v is None else v for v in x] for x in r["X"]], float)
+        syn = np.asarray(r["syn"], bool)
+        Z = (X - np.nanmean(X[syn], 0)) / np.nanstd(X[syn], 0)
+        lab = np.asarray(r["label"])
+        P, B = Z[lab == 1], Z[lab == 0]
+        rP = float(np.percentile(_nn_support_dist(P, P, True), quantile)) if len(P) > 1 else float("inf")
+        rB = float(np.percentile(_nn_support_dist(B, B, True), quantile)) if len(B) > 1 else float("inf")
+        fin = lambda v: [None if not np.isfinite(x) else round(float(x), 3) for x in v]
+        r["dP"], r["dB"] = fin(_nn_support_dist(Z, P)), fin(_nn_support_dist(Z, B))
+        d["support"] = {"rP": rP, "rB": rB, "quantile": quantile}
+        p.write_text(json.dumps(d))
+        print(f"[reviewsupport] {gene}: radius P/LP {rP:.2f}, B/LB {rB:.2f}", flush=True)
+
+
+def stage_review_kdiag(genes=None):
+    """Label-free K diagnostics for the review models, as in MV's k_choice:
+    per model, the share of bootstraps with a collapsed component (empty or
+    spike, k_choice.collapse_signals; for the all-assayed fits an "empty"
+    component may only carry unlabelled all-assayed mass) and the mean held-out log-likelihood per
+    row, with its paired difference to the family's best K (a seed holds out
+    the same rows at every K within a family: standard = the production fits,
+    all-assayed = the experimental staged-init fits). -> REVIEW_DIR/kdiag.json."""
+    import gzip
+    from mv_analysis.k_choice import collapse_signals
+    genes = genes or PCORE_GENES
+    with gzip.open(config.PAPER_RESULTS_JSON, "rt") as f:
+        prod = json.load(f)
+    out = {}
+    for gene in genes:
+        rows = []  # (family, name, seed, val_ll, collapsed)
+        P = prod.get(f"{gene}_labelseq_mv", {})
+        # production layout: {ds: {seed: {cfg: {fit, val_ll, ...}}}}
+        for b, by_cfg in P.items():
+            for cfg, rec in by_cfg.items():
+                if not isinstance(rec, dict) or "fit" not in rec:
+                    continue
+                e, s, _, _ = collapse_signals(rec["fit"])
+                rows.append(("standard", f"standard {cfg}", str(b), rec.get("val_ll"), e > 0, s > 0))
+        for name, fam, k, path, cfg in _review_extra_models(gene):
+            if fam == "gaussian basis":
+                continue
+            with gzip.open(path, "rt") as f:
+                E = json.load(f)
+            for b, by_cfg in next(iter(E.values())).items():
+                rec = by_cfg.get(cfg)
+                if rec is None:
+                    continue
+                e, s, _, _ = collapse_signals(rec)
+                rows.append(("all-assayed " + fam.split()[0], name, str(b), rec.get("fit_val_ll"), e > 0, s > 0))
+        D = pd.DataFrame(rows, columns=["family", "name", "seed", "val_ll", "empty", "spike"])
+        D["collapsed"] = D["empty"] | D["spike"]
+        g = {}
+        for fam, F in D.groupby("family"):
+            V = F.pivot_table(index="seed", columns="name", values="val_ll").dropna()
+            m = V.mean() if not V.empty else pd.Series(dtype=float)
+            best = m.idxmax() if len(m) else None
+            for name, H in F.groupby("name"):
+                rec = dict(family=fam, collapse=float(H.collapsed.mean()), empty=float(H["empty"].mean()),
+                           spike=float(H["spike"].mean()), n_boot=int(len(H)))
+                if best is not None and name in V:
+                    dif = V[name] - V[best]
+                    rec.update(heldout=float(m[name]), heldout_diff=float(m[name] - m[best]),
+                               heldout_diff_se=float(dif.std(ddof=1) / np.sqrt(len(dif))) if name != best else 0.0,
+                               n_heldout=int(len(V)), heldout_outlier=bool(V[name].min() < -100))
+                g[name] = rec
+        out[gene.upper()] = g
+        print(f"[reviewkdiag] {gene}: {len(g)} models", flush=True)
+    (REVIEW_DIR / "kdiag.json").write_text(json.dumps(out))
+    print(f"[reviewkdiag] -> {REVIEW_DIR / 'kdiag.json'}", flush=True)
+
+
 def _review_gene(gene, workers=2):
     """Everything the review page shows for one gene, from stored fits: the
     standard model's fitted rows (scores, samples, labels), and for every
@@ -1286,19 +1472,9 @@ def _review_gene(gene, workers=2):
     label = np.full(len(ids), -1)
     label[np.flatnonzero(ev)] = lab
     names = [B.readout_name(n) for n in ms.dataset_names]
-    sd = config.EXPERIMENTAL_STAGED_FIT_DIR
     models = [(f"standard {c}", "standard", int(c.split("c_")[0]), c == meta["config"], an.results[c], rj,
                meta["dataset_name"], c, None) for c in an.results if an.results[c] is not None]
-    extra = [(f"staged K{k} (old fitter)", "staged-init all-assayed", k,
-              f"{sd}/{gene}_all_assayed_bootstrap_results_stagedinit_big{'' if k == 6 else f'_k{k}'}.json.gz",
-              f"all_assayed_{k}c_stagedinit_big") for k in (3, 4, 5, 6)]
-    extra.append(("default-init K6 (old fitter)", "default-init all-assayed", 6,
-                  f"{sd}/{gene}_all_assayed_bootstrap_results_default_big.json.gz", "all_assayed_6c_default_big"))
-    for p in sorted((MODEL_DEV_DIR / "gauss_pilot" / gene).glob("gauss_*c_shrink*.json.gz")):
-        cfg = p.name.replace(".json.gz", "")
-        k, c = cfg.split("_")[1][:-1], cfg.split("shrink")[1]
-        extra.append((f"gaussian K{k} c={c}", "gaussian basis", int(k), str(p), cfg))
-    for name, fam, k, path, cfg in extra:
+    for name, fam, k, path, cfg in _review_extra_models(gene):
         if not Path(path).exists():
             continue
         with contextlib.redirect_stdout(io.StringIO()):
@@ -1366,7 +1542,7 @@ def stage_review(genes=None, workers=11):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("stage", choices=["oob", "attribution", "table", "sankeys", "figures", "bundle", "all",
-                                      "evidence3d", "kscreen", "review"])
+                                      "evidence3d", "kscreen", "review", "reviewfigs", "reviewkdiag", "reviewsupport"])
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--genes", nargs="*", default=None, help="kscreen / review: genes (default: the 11 with P/LP)")
     ap.add_argument("--sources", nargs="*", choices=list(SOURCES) + ["attribution"],
@@ -1391,6 +1567,12 @@ def main():
         stage_kscreen(a.genes or None, workers=a.workers)
     if a.stage == "review":
         stage_review(a.genes or None, workers=a.workers)
+    if a.stage == "reviewsupport":
+        stage_review_support(a.genes or None)
+    if a.stage == "reviewkdiag":
+        stage_review_kdiag(a.genes or None)
+    if a.stage == "reviewfigs":
+        stage_review_figs(a.genes or None, workers=a.workers)
 
 
 if __name__ == "__main__":

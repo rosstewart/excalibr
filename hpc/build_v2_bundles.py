@@ -27,6 +27,15 @@
   combine     Merge built bundles into one job array:
               python hpc/build_v2_bundles.py combine <root> <prefix>=<bundle> ...
   production  Phase 6: python hpc/build_v2_bundles.py production <root> <components.json|none> "<scheme args>" [n_bootstraps]
+  kscreen     K / row-balance screen on the datasets flagged in the 2026-12-01 K review
+              (SCREEN_FLAGGED), both models, 50 bootstraps (stage-1 seeds):
+              python hpc/build_v2_bundles.py kscreen <root> <strata K file> <standard K file>
+  stage2      Both models at the picked K, 100 bootstraps, minus SCREEN_FLAGGED and
+              minus fits stage 1 already has; run it in the stage-1 output root:
+              python hpc/build_v2_bundles.py stage2 <root> <strata K file> <standard K file> <stage-1 root>
+  labelseq    LABEL-seq stage 1: 11 genes with P/LP x init {kmeans, staged} x pool
+              {standard, all_assayed} x K 3..6, SQUAREM, 3 fits:
+              python hpc/build_v2_bundles.py labelseq <root> [n_boot=50] [Ks] [arms] [genes]
   kdiag       Phase 3: component diagnostic. Every MV gene set of the paper
               (integrated, tp53, fgfr, tsc2, predictor-mv, combined) at K = 2..6,
               10 bootstraps, 3 fits, tau 0.1, strata, stratum x pattern (n_min 5).
@@ -64,9 +73,10 @@ def prep(out, pipelines, genes, components, n_boot, extra, strata=True):
     print(f"prepared {out}")
 
 
-def merge(root, labels, n_boot):
+def merge(root, labels, n_boot, keep=None):
     """Collect each condition's merged jobs (<root>/<label>/jobs, tagged
-    "tau_0.1") into one array at <root>/jobs, re-tagged "<label>/tau_0.1"."""
+    "tau_0.1") into one array at <root>/jobs, re-tagged "<label>/tau_0.1".
+    keep: optional predicate on a job (e.g. by dataset name); others are dropped."""
     import prepare as P
     all_jobs = []
     for lab in labels:
@@ -76,7 +86,7 @@ def merge(root, labels, n_boot):
                 cj = pickle.load(f)
             for j in cj:
                 j["condition"] = f"{lab}/{j.get('condition', 'tau_0.1')}"
-            all_jobs.extend(cj)
+            all_jobs.extend(j for j in cj if keep is None or keep(j))
             a.unlink()
     P._save_manifest(str(root), all_jobs, 50, n_boot, {"condition_order": [f"{l}/tau_0.1" for l in labels]})
     print(f"{root}: {len(all_jobs)} jobs")
@@ -165,6 +175,78 @@ def production(root, components_file, scheme_args, strata=True, n_boot=100):
     merge(root, labels, n_boot)
 
 
+# Datasets Ross flagged in the 2026-12-01 K review (misfits at every K <= 5, or
+# predictor vs functional imbalance), by subrun; display names, cluster suffix included.
+SCREEN_FLAGGED = {"combined": ["BRCA2_combined_cluster2_mv", "F9_combined_mv", "MSH2_combined_mv",
+                               "SCN5A_combined_mv", "TP53_combined_mv", "TSC2_combined_mv"],
+                  "tp53": ["TP53_tp53_mv"], "tsc2": ["TSC2_tsc2_mv"]}
+MODELS = {"strata": (True, "--bootstrap-scheme stratum"), "standard": (False, "")}
+
+
+def kscreen(root, components, arms, n_boot=50):
+    """K / row-balance screen on SCREEN_FLAGGED datasets, both models, same seeds
+    as stage 1 (paired). components: {model: JSON file of each dataset's K}.
+    arms: {arm: (ks or None, row_balance_beta or None, datasets or None[, extra args])};
+    ks None = the dataset's K from the components file; datasets None = all flagged.
+    Conditions <root>/<arm>/<model>/<subrun>/tau_0.1, so each <root>/<arm> reads
+    like a stage-1 root for k_choice / k_review."""
+    import json
+    flagged = {n for v in SCREEN_FLAGGED.values() for n in v}
+    labels, keep = [], {}
+    for arm, (ks, beta, only, *arm_extra) in arms.items():
+        names = set(only or flagged)
+        for model, (strata, scheme) in MODELS.items():
+            cf = json.load(open(components[model]))
+            for sub, ds in SCREEN_FLAGGED.items():
+                ds = [d for d in ds if d in names]
+                if not ds:
+                    continue
+                genes = sorted({d.split("_")[0] for d in ds})
+                extra = (scheme.split() + (["--row-balance-beta", str(beta)] if beta else [])
+                         + list(arm_extra[0] if arm_extra else []))
+                if ks is None:
+                    extra += ["--components-file", str(components[model])]
+                    missing = [d for d in ds if d not in cf]
+                    if missing:
+                        raise SystemExit(f"{model}: no K for {missing} in {components[model]}")
+                lab = f"{arm}/{model}/{sub}"
+                prep(root / lab, ALL_SUBRUNS[sub], genes, ks or PRODUCTION_K, n_boot, extra, strata=strata)
+                labels.append(lab)
+                keep[lab] = set(ds)
+    merge(root, labels, n_boot, keep=lambda j: j["dataset_name"] in keep[j["condition"].rsplit("/", 1)[0]])
+
+
+def stage2(root, components, n_boot=100, exclude=(), have=None):
+    """Stage 2: each model's picked K (components files; datasets not in a file
+    are left out) at n_boot bootstraps, minus `exclude`. Condition tags match
+    stage 1 (<model>/<subrun>/tau_0.1), so the jobs run in the stage-1 output
+    root and the worker skips fits already on disk. have: {(condition,
+    dataset, seed, K)} already fitted; those jobs are dropped here so sizing
+    counts only new fits."""
+    import json
+    labels, keep = [], {}
+    for model, (strata, scheme) in MODELS.items():
+        names = set(json.load(open(components[model]))) - set(exclude)
+        for sub, pipes in ALL_SUBRUNS.items():
+            lab = f"{model}/{sub}"
+            prep(root / lab, pipes, None, PRODUCTION_K, n_boot,
+                 [*scheme.split(), "--components-file", str(components[model])], strata=strata)
+            labels.append(lab)
+            keep[lab] = names
+
+    def _keep(j):
+        lab = j["condition"].rsplit("/", 1)[0]
+        if j["dataset_name"] not in keep[lab]:
+            return False
+        if have:
+            ks = [k for k in j if k.startswith("jobs_") and j[k]]
+            if all((j["condition"], j["dataset_name"], j["bootstrap_seed"], int(k.split("_")[1][:-1])) in have
+                   for k in ks):
+                return False
+        return True
+    merge(root, labels, n_boot, keep=_keep)
+
+
 # Bootstrap-design simulation, Arm B (analysis/bootstrap_design_sim/real_scenarios.py):
 # the candidates compared on every simulated real dataset.
 SIM_CANDIDATES = {
@@ -242,6 +324,33 @@ def combine(root, sources):
     print(f"{root}: {len(all_jobs)} jobs")
 
 
+# LABEL-seq model development (2026-12; plan ~/.claude/plans/logical-launching-teapot.md):
+# init {k-means, staged} x component pool {standard 4 samples, all assayed}.
+LABELSEQ_ARMS = {
+    "kmeans_standard": [],
+    "staged_standard": ["--init-strategy", "staged"],
+    "kmeans_allassayed": ["--extra-sample", "all_assayed", "--component-pool", "all_assayed"],
+    "staged_allassayed": ["--init-strategy", "staged", "--extra-sample", "all_assayed",
+                          "--component-pool", "all_assayed"],
+}
+LABELSEQ_GENES = ["BRAF", "CRAF", "EGFR", "KRAS", "MEK1", "MEK2", "MET", "MRAS", "RET", "SHP2", "SOS1"]
+LABELSEQ_K = [3, 4, 5, 6]
+
+
+def labelseq(root, ks=None, n_boot=50, arms=None, genes=None):
+    """LABEL-seq stage 1: the 11 genes with P/LP x the 2x2 arms (LABELSEQ_ARMS)
+    x K, n_boot bootstraps (seeds 0..n_boot-1), 3 fits, SQUAREM, tau 0.1,
+    standard sample x pattern resampling. Conditions <root>/<arm>/labelseq/tau_0.1,
+    so each <root>/<arm> reads like a stage-1 root for k_choice / k_review."""
+    labels = []
+    for arm in arms or LABELSEQ_ARMS:
+        lab = f"{arm}/labelseq"
+        prep(root / lab, ["labelseq"], genes or LABELSEQ_GENES, ks or LABELSEQ_K, n_boot,
+             [*LABELSEQ_ARMS[arm], "--em-accelerator", "squarem"], strata=False)
+        labels.append(lab)
+    merge(root, labels, n_boot)
+
+
 if __name__ == "__main__":
     which = sys.argv[1]
     root = Path(sys.argv[2])
@@ -252,6 +361,43 @@ if __name__ == "__main__":
     elif which == "combine":
         # combine <root> <prefix>=<bundle root> ... (use "=<bundle root>" for no prefix)
         combine(root, [tuple(a.split("=", 1)) for a in sys.argv[3:]])
+    elif which == "kscreen":
+        # kscreen <root> <strata K file> <standard K file>: the 2026-12-01 screen arms
+        # (K = 6 on every flagged dataset; K = 7 on F9 / MSH2 combined and TSC2;
+        # Gaussian-only K = 8 and 16 on both TP53 sets (Ross; the Gaussian restart
+        # already wins 82-96% of TP53 stage-1 bootstraps on held-out likelihood).
+        # Row balance 0.5 / 1 at the picked K where it changes anything.)
+        comp = {"strata": sys.argv[3], "standard": sys.argv[4]}
+        k6 = [d for v in SCREEN_FLAGGED.values() for d in v]
+        tp53 = ["TP53_combined_mv", "TP53_tp53_mv"]
+        # row balance is a no-op on MSH2 / F9 combined (no readout under 25% coverage)
+        bal = [d for v in SCREEN_FLAGGED.values() for d in v if d not in ("MSH2_combined_mv", "F9_combined_mv")]
+        kscreen(root, comp, {"k6": ([6], None, k6),
+                             "k7": ([7], None, ["F9_combined_mv", "MSH2_combined_mv", "TSC2_tsc2_mv"]),
+                             "gauss8": ([8], None, tp53, ["--gaussian-only"]),
+                             "gauss16": ([16], None, tp53, ["--gaussian-only"]),
+                             "bal05": (None, 0.5, bal), "bal10": (None, 1.0, bal)})
+    elif which == "stage2":
+        # stage2 <root> <strata K file> <standard K file> <stage-1 root>: picked K at
+        # 100 bootstraps minus the screen datasets and the fits stage 1 already has
+        import gzip
+        import json
+        have = set()
+        for f in Path(sys.argv[5]).glob("*/*/tau_0.1/bootstrap_results.json.gz"):
+            cond = str(f.parent.relative_to(sys.argv[5]))
+            with gzip.open(f, "rt") as fh:
+                for ds, boots in json.load(fh).items():
+                    for seed, cfgs in boots.items():
+                        have.update((cond, ds, int(seed), int(c.split("c")[0])) for c in cfgs)
+        flagged = [d for v in SCREEN_FLAGGED.values() for d in v]
+        stage2(root, {"strata": sys.argv[3], "standard": sys.argv[4]}, exclude=flagged, have=have)
+    elif which == "labelseq":
+        # labelseq <root> [n_bootstraps=50] [K,K,...=3,4,5,6] [arm,arm,...=all] [GENE,GENE,...=the 11]
+        a = sys.argv[3:]
+        labelseq(root, n_boot=int(a[0]) if a else 50,
+                 ks=[int(k) for k in a[1].split(",")] if len(a) > 1 else None,
+                 arms=a[2].split(",") if len(a) > 2 else None,
+                 genes=a[3].split(",") if len(a) > 3 else None)
     elif which in ("production", "production_standard"):
         # production <root> <components|none> "<scheme args>" [n_bootstraps=100]
         production(root, Path(sys.argv[3]), sys.argv[4], strata=which == "production",

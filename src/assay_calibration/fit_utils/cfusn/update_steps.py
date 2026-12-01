@@ -2033,8 +2033,15 @@ def get_sample_weights_and_ll(observations, sample_indicators, updated_params,
                                current_weights, multivariate=False,
                                return_log_pdfs=False, sample_weights=None,
                                extra_log_pdfs=None, weight_divergence=None,
-                               tied_population=None, sample_layouts=None):
+                               tied_population=None, sample_layouts=None,
+                               weighted_w=False):
     """Compute updated weights AND normalised log-likelihood in a single density pass.
+
+    ``weighted_w``: EXPERIMENTAL (row balance, cfusn/fit.compute_row_balance).
+    When True and ``sample_weights`` vary within a sample, the W step uses the
+    sample_weights-weighted mean responsibility, so the whole EM ascends the
+    weighted likelihood it monitors. False (default) leaves this function
+    bit-identical.
 
     ``sample_layouts``: optional per-sample density_utils.ObsLayout of
     ``observations[sample_indicators[:, i]]`` (built once per fit by
@@ -2121,7 +2128,11 @@ def get_sample_weights_and_ll(observations, sample_indicators, updated_params,
             P     = np.exp(nums - denom[None])
         P[np.isnan(P)] = 0.0
 
-        uw = P.mean(1)
+        if weighted_w and sw_all is not None:
+            sw_i = sw_all[mask]
+            uw = (P @ sw_i) / max(float(sw_i.sum()), 1e-300)
+        else:
+            uw = P.mean(1)
         if np.isnan(uw).any():
             bad = np.where(np.isnan(P.T))[0]
             raise ValueError(
@@ -2566,6 +2577,7 @@ def em_iteration(observations, sample_indicators, current_component_params,
     fit_layout = kwargs.pop("_fit_layout", None)
     weight_divergence = kwargs.pop("weight_divergence", None)
     tied_population = kwargs.pop("tied_population", None)
+    weighted_w = kwargs.pop("weighted_w", False)
     mv = multivariate
     constraint_mode = kwargs.get("constraint_mode", separation.DEFAULT_CONSTRAINT_MODE)
 
@@ -2679,6 +2691,7 @@ def em_iteration(observations, sample_indicators, current_component_params,
             extra_log_pdfs=new_extra, weight_divergence=weight_divergence,
             tied_population=tied_population,
             sample_layouts=None if fit_layout is None else fit_layout.samples,
+            weighted_w=weighted_w,
         )
         if cat_state is not None:
             return updated_params, updated_weights, ll, new_log_pdfs, new_probs
@@ -2689,6 +2702,7 @@ def em_iteration(observations, sample_indicators, current_component_params,
         multivariate=mv, sample_weights=sw, extra_log_pdfs=new_extra,
         weight_divergence=weight_divergence, tied_population=tied_population,
         sample_layouts=None if fit_layout is None else fit_layout.samples,
+        weighted_w=weighted_w,
     )
     if cat_state is not None:
         return updated_params, updated_weights, ll, new_probs

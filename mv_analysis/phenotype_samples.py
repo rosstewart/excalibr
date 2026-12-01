@@ -95,16 +95,25 @@ def _with_phenotype_samples(ms, masks: Dict[str, np.ndarray], roles: Dict[str, i
     fit itself."""
     new = copy.copy(ms)
     n_roles = max(roles.values()) + 1
-    sa = np.zeros((ms.scores.shape[0], max(n_roles, ms._sample_assignments.shape[1])), dtype=bool)
-    sa[:, :ms._sample_assignments.shape[1]] = ms._sample_assignments.astype(bool)
+    base = ms._sample_assignments.astype(bool)
+    base_names = list(getattr(ms, "_sample_names", []))
+    # An extra sample already in role 4+ (e.g. --extra-sample all_assayed) moves
+    # after the phenotype roles instead of being overwritten by them.
+    extra = [c for c in range(min(roles.values()), base.shape[1])
+             if c >= 4 and (c >= len(base_names) or base_names[c] not in roles)]
+    keep = base.shape[1] if not extra else min(extra)
+    sa = np.zeros((ms.scores.shape[0], max(n_roles, keep) + len(extra)), dtype=bool)
+    sa[:, :keep] = base[:, :keep]
     for name, role in roles.items():
         sa[:, role] = masks[name]
-    new._sample_assignments = sa
-    new.sample_counts = sa.sum(axis=0)
-    names = list(getattr(ms, "_sample_names", []))
-    names += [""] * (sa.shape[1] - len(names))
+    names = base_names[:keep] + [""] * (sa.shape[1] - min(len(base_names), keep))
+    for i, c in enumerate(extra):
+        sa[:, max(n_roles, keep) + i] = base[:, c]
+        names[max(n_roles, keep) + i] = base_names[c] if c < len(base_names) else ""
     for name, role in roles.items():
         names[role] = name
+    new._sample_assignments = sa
+    new.sample_counts = sa.sum(axis=0)
     new._sample_names = names
     return new
 

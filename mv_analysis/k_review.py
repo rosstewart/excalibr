@@ -195,7 +195,7 @@ def data(root):
                                   for k, v in r._asdict().items()
                                   if k in ("n_controls", "mcc", "determinate", "errors", "accuracy", "collapse",
                                            "empty", "spike", "eligible", "chosen", "mcc_only", "fixed",
-                                           "all_k_collapse", "n_plp", "n_blb", "mes_plp", "mes_blb", "mes_avg",
+                                           "all_k_collapse", "n_plp", "n_blb", "tp", "tn", "fp", "fn", "mes_plp", "mes_blb", "mes_avg",
                                            "pick_mes_plp", "pick_mes_avg", "heldout", "heldout_diff",
                                            "heldout_diff_se", "heldout_best", "heldout_1se", "heldout_outlier")}
                        for r in t.itertuples()}

@@ -150,6 +150,178 @@ def _pad_component_params_to_q(component_params, target_q):
 _RESTART_MODE_WEIGHTS = (("gaussian", 1), ("q1", 2), ("q2", 4))
 
 
+# ── Component pool / staged init (EXPERIMENTAL, opt-in; LABEL-seq model
+# development 2026-12; plan ~/.claude/plans/logical-launching-teapot.md, A) ──
+# component_pool="all_assayed": the components are fit label-free on every
+# assayed variant (the scoreset's "all_assayed" extra sample, multi-hot with
+# the labelled samples), then each labelled sample's weights are refit with
+# the components frozen. init_strategy="staged": the EM starts from 1 k-means
+# component on the B/LB + synonymous rows and K-1 on the P/LP rows (with
+# unlabelled low-benign-density rows added when P/LP are too few to cluster).
+# Both default off; without them no job, kwarg or result changes.
+POOL_SAMPLE_NAMES = {"all_assayed": "all_assayed"}
+STAGED_PATHOGENIC_NAME = "Pathogenic/Likely Pathogenic"
+STAGED_BENIGN_NAMES = ("Benign/Likely Benign", "Synonymous")
+
+
+def resolve_pool_config(sample_names, n_cols, component_pool="standard", staged=False):
+    """Column indices (into the scoreset's sample_assignments) for the pool
+    sample and the staged-init roles. Raises if a needed sample is missing."""
+    names = list(sample_names or [])
+    if len(names) != n_cols:
+        raise ValueError(f"component_pool/staged init need sample names for all {n_cols} "
+                         f"sample columns, got {names}")
+    pool_idx = None
+    if component_pool != "standard":
+        want = POOL_SAMPLE_NAMES.get(component_pool, component_pool)
+        if want not in names:
+            raise ValueError(f"component_pool={component_pool!r}: no {want!r} sample in {names} "
+                             f"(build the scoreset with --extra-sample {want})")
+        pool_idx = names.index(want)
+    path_idx = names.index(STAGED_PATHOGENIC_NAME) if STAGED_PATHOGENIC_NAME in names else None
+    benign_idx = [names.index(n) for n in STAGED_BENIGN_NAMES if n in names]
+    if staged and (path_idx is None or not benign_idx):
+        raise ValueError(f"init_strategy='staged' needs P/LP and B/LB or synonymous samples, got {names}")
+    return {"component_pool": component_pool, "pool_idx": pool_idx, "staged": bool(staged),
+            "pathogenic_idx": path_idx, "benign_idx": benign_idx}
+
+
+def converge_sample_weights(observations, sample_indicators, component_params, seed_weights,
+                            tol=1e-6, max_iters=50):
+    """Each sample's mixing weights with the components frozen: frozen-params
+    E-steps (get_sample_weights) iterated to convergence. A sample with no
+    rows keeps its seed weights. Indicators may be multi-hot (each sample's
+    weights depend only on its own rows). Returns (weights, n_iters)."""
+    from .cfusn.update_steps import get_sample_weights
+    sample_indicators = np.asarray(sample_indicators, dtype=bool)
+    weights = np.array(seed_weights, dtype=float)
+    nonempty = sample_indicators.any(axis=0)
+    if not nonempty.any():
+        return weights, 0
+    sub = weights[nonempty]
+    ind = sample_indicators[:, nonempty]
+    for it in range(max_iters):
+        new = get_sample_weights(observations, ind, component_params, sub, multivariate=True)
+        delta = np.max(np.abs(new - sub))
+        sub = new
+        if delta < tol:
+            weights[nonempty] = sub
+            return weights, it + 1
+    weights[nonempty] = sub
+    return weights, max_iters
+
+
+def _gauss_marginal_logpdf(X, mu, cov):
+    """Gaussian log-density of each row over its observed dims."""
+    out = np.full(len(X), np.nan)
+    obs = ~np.isnan(X)
+    pats, inv = np.unique(obs, axis=0, return_inverse=True)
+    for p_i, pat in enumerate(pats):
+        rows = np.flatnonzero(inv.ravel() == p_i)
+        if not pat.any():
+            continue
+        S = cov[np.ix_(pat, pat)] + 1e-9 * np.eye(pat.sum())
+        diff = X[np.ix_(rows, pat)] - mu[pat]
+        sign, logdet = np.linalg.slogdet(S)
+        maha = np.einsum("ij,ij->i", diff @ np.linalg.inv(S), diff)
+        out[rows] = -0.5 * (maha + logdet + pat.sum() * np.log(2 * np.pi))
+    return out
+
+
+def staged_initial_params(X, membership, n_components, latent_q, rng, pathogenic_idx, benign_idx,
+                          candidate_mask=None, outlier_quantile=10.0):
+    """Staged starting point: 1 k-means component on the benign rows (B/LB +
+    synonymous), K-1 on the P/LP rows. When there are fewer P/LP rows than
+    max(10, d+2) per pathogenic component, the candidate (unlabelled) rows in
+    the bottom ``outlier_quantile`` % of benign log-density (Gaussian of the
+    benign start, observed dims) are added to the P/LP rows for clustering.
+    Returns (params, info)."""
+    from .cfusn.initializations import kmeans_init_mv
+    membership = np.asarray(membership, dtype=bool)
+    d = X.shape[1]
+    ben = membership[:, list(benign_idx)].any(axis=1)
+    pth = membership[:, pathogenic_idx]
+    benign_params, _ = kmeans_init_mv(X[ben], n_clusters=1, constrained=False, latent_q=latent_q, rng=rng)
+    mu_b = np.asarray(benign_params[0][0], float)
+    De = np.asarray(benign_params[0][1], float).reshape(d, -1)
+    cov_b = np.asarray(benign_params[0][2], float) + De @ De.T
+    P = X[pth]
+    need = max(10, d + 2) * (n_components - 1)
+    n_aug = 0
+    if n_components > 1 and pth.sum() < need and candidate_mask is not None:
+        cand = np.flatnonzero(np.asarray(candidate_mask, bool) & ~ben & ~pth)
+        if len(cand):
+            ll = _gauss_marginal_logpdf(X[cand], mu_b, cov_b)
+            ok = np.isfinite(ll)
+            if ok.any():
+                take = cand[ok][ll[ok] <= np.percentile(ll[ok], outlier_quantile)]
+                P = np.vstack([P, X[take]])
+                n_aug = int(len(take))
+    params = list(benign_params)
+    if n_components > 1:
+        path_params, _ = kmeans_init_mv(P, n_clusters=n_components - 1, constrained=False,
+                                        latent_q=latent_q, rng=rng)
+        params += list(path_params)
+    info = {"benign_mu_init": mu_b.tolist(), "n_plp_rows": int(pth.sum()), "n_benign_rows": int(ben.sum()),
+            "n_augmented_rows": n_aug, "n_needed_rows": int(need)}
+    return params, info
+
+
+def _pool_fit_inputs(job):
+    """(observations, sample indicators, kwargs, init info) the EM runs on
+    for a component_pool / staged-init job."""
+    cfg = job["pool_cfg"]
+    K = job["num_components"]
+    kw = dict(job["kwargs"])
+    X = job["train_observations"]
+    M = np.asarray(job["train_membership"], dtype=bool)
+    if cfg["pool_idx"] is not None:
+        pm = M[:, cfg["pool_idx"]]
+        fit_obs, fit_sa = X[pm], np.ones((int(pm.sum()), 1), dtype=bool)
+    else:
+        fit_obs, fit_sa = X, job["train_sample_assignments"]
+    info = None
+    if cfg["staged"]:
+        rng = np.random.RandomState(None if kw.get("fit_seed") is None else int(kw["fit_seed"]) % (2 ** 32))
+        cand = M[:, cfg["pool_idx"]] if cfg["pool_idx"] is not None else np.ones(len(X), bool)
+        params, info = staged_initial_params(X, M, K, kw.get("latent_q", 2), rng, cfg["pathogenic_idx"],
+                                             cfg["benign_idx"], candidate_mask=cand)
+        if kw.get("force_gaussian"):
+            params = [(mu, np.zeros_like(np.asarray(De, float)), G) for mu, De, G in params]
+        kw["initial_params"] = params
+        kw["initial_weights"] = np.ones((fit_sa.shape[1], K)) / K
+    return fit_obs, fit_sa, kw, info
+
+
+def _pool_finish(job, result, info):
+    """After the EM of a component_pool / staged job: refit the labelled
+    samples' weights with the components frozen (all-assayed pool; full
+    weight matrix in the scoreset's sample order, the pool row being the EM's
+    own weights) and record the staged start's benign drift."""
+    cfg = job["pool_cfg"]
+    params = result["component_params"]
+    if cfg["pool_idx"] is not None:
+        M = np.asarray(job["train_membership"], dtype=bool)
+        S, K = M.shape[1], job["num_components"]
+        roles = [s for s in range(S) if s != cfg["pool_idx"]]
+        W = np.ones((S, K)) / K
+        W[cfg["pool_idx"]] = np.asarray(result["weights"], float)[0]
+        Wr, n_it = converge_sample_weights(job["train_observations"], M[:, roles], params,
+                                           np.ones((len(roles), K)) / K)
+        W[roles] = Wr
+        result["pool_weights"] = np.asarray(result["weights"], float)[0].tolist()
+        result["weights"] = W
+        result["n_weight_refit_iters"] = int(n_it)
+    if info is not None:
+        mu0 = np.asarray(info["benign_mu_init"], float)
+        mu1 = np.asarray(params[0][0], float)
+        info["benign_mu_final"] = mu1.tolist()
+        info["benign_drift"] = float(np.linalg.norm(mu1 - mu0))  # standardized units
+        result["staged_init"] = info
+    result["component_pool"] = cfg["component_pool"]
+    return result
+
+
 def _restart_mode_sequence(n, weights_ordered=_RESTART_MODE_WEIGHTS):
     """Deterministic sequence of `n` restart modes approximating the given
     integer ratio at ANY prefix length -- same behavior whether n is 3, 8,
@@ -986,6 +1158,23 @@ class Fit:
         composition_seed = derive_bootstrap_seed(master_seed, bootstrap_seed)
         onehot_rng = np.random.RandomState(composition_seed)
         sample_assignments = self.scoreset.sample_assignments
+        # component_pool / staged init (opt-in): keep the multi-hot membership
+        # for the pool and the staged roles; one-hot over the labelled samples
+        # only, the pool column marking rows that are in no labelled sample.
+        pool_cfg = membership_all = None
+        _pool = kwargs.pop("component_pool", "standard") or "standard"
+        if mv and (_pool != "standard" or kwargs.get("init_strategy") == "staged"):
+            membership_all = np.asarray(sample_assignments, dtype=bool)
+            names = list(getattr(self.scoreset, "sample_names", []) or [])
+            counts = getattr(self.scoreset, "sample_counts", None)
+            if counts is not None and len(names) == len(counts) and len(names) != membership_all.shape[1]:
+                names = [n for n, c in zip(names, counts) if c > 0]
+            pool_cfg = resolve_pool_config(names, membership_all.shape[1], _pool,
+                                           kwargs.get("init_strategy") == "staged")
+            if pool_cfg["pool_idx"] is not None:
+                sample_assignments = membership_all.copy()
+                labelled = np.delete(sample_assignments, pool_cfg["pool_idx"], axis=1).any(axis=1)
+                sample_assignments[labelled, pool_cfg["pool_idx"]] = False
         sample_assignments = makeOneHot(sample_assignments, rng=onehot_rng)
 
         if mv:
@@ -1315,9 +1504,14 @@ class Fit:
                         },
                     }
                     jobs.append(job)
-            return jobs
+            return Fit._attach_pool_info(jobs, pool_cfg, membership_all, original_indices,
+                                         train_indices, val_indices)
 
         _restart_modes = _restart_mode_sequence(NUM_FITS) if (mv and _nominal_latent_q >= 2) else None
+        # EXPERIMENTAL, opt-in (K screen 12/01/26): every restart Gaussian
+        # (Delta pinned at 0), each from its own k-means seed. Absent = unchanged.
+        if mv and kwargs.get("gaussian_only"):
+            _restart_modes = ["gaussian"] * NUM_FITS
 
         # Sign patterns are enumerated per restart MODE, not off the global
         # fit_idx. With the global index, the sole q=2 restart of a num_fits=3
@@ -1381,6 +1575,22 @@ class Fit:
                     "kwargs": kwargs.copy(),
                 }
                 jobs.append(job)
+        return Fit._attach_pool_info(jobs, pool_cfg, membership_all, original_indices,
+                                     train_indices, val_indices)
+
+    @staticmethod
+    def _attach_pool_info(jobs, pool_cfg, membership_all, original_indices, train_indices, val_indices):
+        """component_pool / staged init (opt-in): the multi-hot sample
+        membership of each job's train and held-out rows. No-op otherwise."""
+        if pool_cfg is None:
+            return jobs
+        memb = membership_all[original_indices]
+        tr = memb[train_indices]
+        va = memb[val_indices] if len(val_indices) else None
+        for job in jobs:
+            job["pool_cfg"] = pool_cfg
+            job["train_membership"] = tr
+            job["val_membership"] = va
         return jobs
 
     @staticmethod
@@ -1389,16 +1599,20 @@ class Fit:
         _t0 = time.perf_counter()
         try:
             mv = job.get("multivariate", False)
+            fit_obs, fit_sa, fit_kw = job["train_observations"], job["train_sample_assignments"], job["kwargs"]
+            pool_cfg, pool_info = job.get("pool_cfg"), None
+            if pool_cfg is not None:
+                fit_obs, fit_sa, fit_kw, pool_info = _pool_fit_inputs(job)
             result = tryToFit(
-                job["train_observations"],
-                job["train_sample_assignments"],
+                fit_obs,
+                fit_sa,
                 job["num_components"],
                 job["constrained"],
                 job["init_method"],
                 job["init_constraint_adjustment"],
                 multivariate=mv,
                 verbose=False,
-                **job["kwargs"],
+                **fit_kw,
             )
             result.pop("history", None)
             result.pop("likelihoods", None)
@@ -1453,8 +1667,7 @@ class Fit:
             # near-empty components are routine and harmless.
             gstats = result.get("guard_stats") or {}
             rejected_mass = float(gstats.get("gamma_rejected_max_mass", 0.0))
-            n_train = len(job["train_observations"]) if job.get(
-                "train_observations") is not None else 0
+            n_train = len(fit_obs) if fit_obs is not None else 0
             frozen_dominant = (
                 gstats.get("gamma_rejected", 0) > 0
                 and n_train > 0
@@ -1495,8 +1708,25 @@ class Fit:
                 params = _pad_component_params_to_q(params, nominal_q)
                 result["component_params"] = params
 
+            if pool_cfg is not None:
+                result = _pool_finish(job, result, pool_info)
+
             val_ll = None
-            if job["val_observations"] is not None:
+            if pool_cfg is not None and pool_cfg["pool_idx"] is not None:
+                # label-free: held-out rows of the pool under the pool's weights
+                vm = (np.asarray(job["val_membership"], bool)[:, pool_cfg["pool_idx"]]
+                      if job.get("val_membership") is not None else None)
+                if vm is not None and vm.any():
+                    val_ll = _weighted_val_ll(
+                        job["val_observations"][vm],
+                        np.ones((int(vm.sum()), 1), dtype=bool),
+                        result["component_params"],
+                        np.asarray(result["weights"])[[pool_cfg["pool_idx"]]],
+                        mv,
+                        fit_kw,
+                        cat_fit=result,
+                    )
+            elif job["val_observations"] is not None:
                 val_ll = _weighted_val_ll(
                     job["val_observations"],
                     job["val_sample_assignments"],

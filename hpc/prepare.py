@@ -176,13 +176,18 @@ def _shared_data(jobs: list) -> dict | None:
     if not jobs:
         return None
     j = jobs[0]
-    return {
+    out = {
         "train_observations": j["train_observations"],
         "train_sample_assignments": j["train_sample_assignments"],
         "val_observations": j["val_observations"],
         "val_sample_assignments": j["val_sample_assignments"],
         "val_variant_indices": j["val_variant_indices"],
     }
+    # component_pool / staged init (opt-in, Fit._attach_pool_info): shared per bootstrap
+    for k in ("pool_cfg", "train_membership", "val_membership"):
+        if k in j:
+            out[k] = j[k]
+    return out
 
 
 def _tp53_default_kawoligo_mode():
@@ -1267,6 +1272,8 @@ def _generate_bootstrap_fit_jobs(ms, dataset_label, gene, save_dir, N_BOOTSTRAPS
         print(f"  {dataset_label}: noise floor (SD; nan = no floor on that readout) "
               f"{np.round(sd, 3).tolist() if noise_floor else 'not available (no floor)'}")
 
+    row_balance_dims = _row_balance_dims(ms, dataset_label) if fit_options.get("row_balance_beta") else None
+
     constrained_flags = []
     if "con" in constraint_modes:
         constrained_flags.append(True)
@@ -1320,8 +1327,15 @@ def _generate_bootstrap_fit_jobs(ms, dataset_label, gene, save_dir, N_BOOTSTRAPS
                 if fit_options.get("max_em_iters") is not None:
                     fit_kwargs["max_em_iters"] = int(fit_options["max_em_iters"])
                 # Opt-in, approximate: only added when set.
+                if fit_options.get("component_pool", "standard") != "standard":
+                    fit_kwargs["component_pool"] = fit_options["component_pool"]
                 if fit_options.get("completed_moments_einsum", "exact") != "exact":
                     fit_kwargs["completed_moments_einsum"] = fit_options["completed_moments_einsum"]
+                if row_balance_dims:
+                    fit_kwargs["row_balance_beta"] = float(fit_options["row_balance_beta"])
+                    fit_kwargs["row_balance_dims"] = row_balance_dims
+                if fit_options.get("gaussian_only"):
+                    fit_kwargs["gaussian_only"] = True
                 fit_kwargs.update(boot_kwargs)
                 if greedy_restarts:
                     fit_kwargs["greedy_restarts"] = True
@@ -2135,6 +2149,16 @@ def _add_pathogenic_share_arg(p):
                         "B Psi B' term as a batched matmul (faster, not bitwise identical; "
                         "see docs/fit_speed_report.md). CPU only. Default exact: job kwargs "
                         "unchanged.")
+    p.add_argument("--gaussian-only", action="store_true",
+                   help="EXPERIMENTAL, opt-in (K screen, 12/01/26): every multivariate restart "
+                        "is Gaussian (skew pinned at 0), each from its own k-means seed, instead "
+                        "of the Gaussian / q1 / q2 modes. Default: off, job kwargs unchanged.")
+    p.add_argument("--row-balance-beta", type=float, default=None,
+                   help="EXPERIMENTAL, opt-in (K screen, 12/01/26): upweight rows observed in a "
+                        "minority set of readouts by (n_other / n_focus) ** beta in the component "
+                        "M-step (mixing weights unweighted). Focus readouts: those measured in "
+                        "fewer than 25%% of the rows of the best-covered readout. 1 = equal total "
+                        "pull, 0.5 = partial. Default: off, job kwargs unchanged.")
 
 
 # Default MV iteration cap under SQUAREM (11/26/26): the 28 bootscheme SQUAREM fits
@@ -2142,8 +2166,32 @@ def _add_pathogenic_share_arg(p):
 SQUAREM_DEFAULT_MAX_EM_ITERS = 100000
 
 
+ROW_BALANCE_SPARSE_FRACTION = 0.25
+
+
+def _row_balance_dims(ms, dataset_label):
+    """Readouts whose rows --row-balance-beta upweights (original column
+    indices): those measured in fewer than ROW_BALANCE_SPARSE_FRACTION x the
+    best-covered readout's rows. In a combined fit this picks the assays when
+    they cover few rows (e.g. SCN5A, BRCA2 exon 13) and leaves the fit alone
+    when most rows carry assay data (MSH2, F9); in a functional fit it picks
+    the sparse assays (TP53 KawOligo, TSC2 cliPE / immune SGE)."""
+    names = list(ms.dataset_names)
+    X = np.asarray(ms.scores, dtype=float)
+    sa = getattr(ms, "_sample_assignments", None)
+    if sa is not None:  # coverage on the rows the fit uses (in at least one sample)
+        X = X[np.asarray(sa, dtype=bool).reshape(len(X), -1).any(axis=1)]
+    cov = (~np.isnan(X)).sum(axis=0)
+    dims = [i for i, c in enumerate(cov) if 0 < c < ROW_BALANCE_SPARSE_FRACTION * cov.max()]
+    print(f"  {dataset_label}: row balance on sparse readouts: {[names[i] for i in dims] or 'none (no-op)'}")
+    return dims or None
+
+
 def _fit_options(args):
     """--weight-neff / --tied-population as the fit_options dict job generation takes."""
+    if (getattr(args, "component_pool", "standard") != "standard"
+            and getattr(args, "regularization_type", None) != args.component_pool):
+        raise SystemExit(f"--component-pool {args.component_pool} needs --extra-sample {args.component_pool}")
     return {"weight_neff": getattr(args, "weight_neff", "weighted"),
             "tied_population": bool(getattr(args, "tied_population", False)),
             "noise_floor": bool(getattr(args, "noise_floor", False)),
@@ -2160,7 +2208,13 @@ def _fit_options(args):
                              if getattr(args, "max_em_iters", None) is not None
                              else SQUAREM_DEFAULT_MAX_EM_ITERS
                              if getattr(args, "em_accelerator", "none") == "squarem" else None),
-            "completed_moments_einsum": getattr(args, "completed_moments_einsum", "exact")}
+            "completed_moments_einsum": getattr(args, "completed_moments_einsum", "exact"),
+            # opt-in: the key exists only when set, so default fit_options are unchanged
+            **({"component_pool": args.component_pool}
+               if getattr(args, "component_pool", "standard") != "standard" else {}),
+            **({"row_balance_beta": float(args.row_balance_beta)}
+               if getattr(args, "row_balance_beta", None) is not None else {}),
+            **({"gaussian_only": True} if getattr(args, "gaussian_only", False) else {})}
 
 
 def _merge_condition_manifests(output_root: str, condition_labels: list, target_array_size: int) -> None:
@@ -2457,7 +2511,15 @@ def main():
                          choices=["con", "unc", "both"], default=["unc"],
                          help="Constraint modes (default: unc)")
     p_multi.add_argument("--init-strategy", default="kmeans",
-                         choices=["kmeans", "anchored"])
+                         choices=["kmeans", "anchored", "staged"],
+                         help="staged (EXPERIMENTAL): EM starts from 1 k-means component on "
+                              "the B/LB + synonymous rows and K-1 on the P/LP rows (P/LP "
+                              "padded with unlabelled low-benign-density rows when too few).")
+    p_multi.add_argument("--component-pool", default="standard", choices=["standard", "all_assayed"],
+                         help="EXPERIMENTAL. all_assayed: fit the components label-free on every "
+                              "assayed variant (needs --extra-sample all_assayed), then refit each "
+                              "labelled sample's weights with the components frozen. Default "
+                              "standard leaves jobs unchanged.")
     p_multi.add_argument("--max-dimensions", type=int, default=None,
                          help="Skip genes with more datasets than this")
     p_multi.add_argument("--population-type", default=None)
@@ -2649,7 +2711,13 @@ def main():
     p_mv_all.add_argument("--constraints", nargs="+",
                        choices=["con", "unc", "both"], default=["unc"])
     p_mv_all.add_argument("--init-strategy", default="kmeans",
-                       choices=["kmeans", "anchored"])
+                       choices=["kmeans", "anchored", "staged"])
+    p_mv_all.add_argument("--extra-sample", dest="regularization_type", default=None,
+                          choices=["all_assayed"],
+                          help="EXPERIMENTAL, gene-set pipelines that support it (labelseq): add the "
+                               "all_assayed sample (needed by --component-pool all_assayed).")
+    p_mv_all.add_argument("--component-pool", default="standard", choices=["standard", "all_assayed"],
+                          help="See `multivariate --help`.")
     p_mv_all.add_argument("--n-bootstraps", type=int, default=1000)
     p_mv_all.add_argument("--num-fits", type=int, default=100,
                           help="Ignored when --greedy-restarts is set.")
