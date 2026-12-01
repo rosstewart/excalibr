@@ -9,7 +9,8 @@ scored out of bag at every K (python -m mv_analysis.bootscheme_compare all <root
 
 A fit is "collapsed" when one of its components is
   * empty: under 1% weight in every one of the P/LP, B/LB and population
-    composites (for strata: the pooled composition of the stratum weights), or
+    composites (for strata: the stratum weights composed with the scored arm,
+    missense for combined and pooled otherwise), or
   * a spike: on some readout its SD (skew part included) is under 1% of the
     median SD of the other components on that readout -- a component sitting on
     tied values (e.g. KCNH2 surface expression at 0). A 5% cutoff also caught
@@ -29,6 +30,12 @@ Writes to <root>:
                           choice without the collapse check)
   k_choice_<model>.json   components file for stage 2 ({dataset: [K]}), for
                           hpc/prepare.py --components-file
+For review only, the table also carries, per K: mean evidence strength (MES:
+signed points in the correct direction averaged over all P/LP, all B/LB, and
+the mean of the two), the K that rule (1) highest P/LP MES (B/LB MES as tie-break
+or when there are no P/LP) and rule (2) highest average MES would pick among
+the same eligible K, and the held-out log-likelihood choices (best K and
+one-SE K, as in k_advisor, from the stage-1 fits' val_ll).
 This is a suggestion for the user's per-dataset review, not applied automatically.
 """
 import argparse
@@ -61,6 +68,7 @@ def collapse_signals(fit, M=None):
     (rows are already the P/LP, B/LB, population, synonymous samples)."""
     W = np.asarray(fit["weights"], float)
     if M is not None:
+        M = M[:3]  # P/LP, B/LB, population (the synonymous row is empty in combined)
         W = (M @ W) / M.sum(1, keepdims=True)
     role_w = W[:3].max(0)
     sd = _component_sds(fit["component_params"])
@@ -83,12 +91,15 @@ def collapse_table(root):
             res = json.load(f)
         for ds, boots in res.items():
             lay = cond / "strata" / f"{ds}.json"
-            M = np.array(json.load(open(lay))["compositions"]["pooled"], float) if lay.exists() else None
+            # the arm the scorer composes with (gene_set_analysis: missense for combined, else pooled)
+            arm = "missense" if gs == "combined" else "pooled"
+            M = np.array(json.load(open(lay))["compositions"][arm], float) if lay.exists() else None
             for seed, cfgs in boots.items():
                 for cfg, r in cfgs.items():
                     ne, ns, w, rel = collapse_signals(r["fit"], M)
                     rows.append(dict(model=model, gene_set=gs, dataset=ds, seed=int(seed), config=cfg,
-                                     n_empty=ne, n_spike=ns, min_role_weight=w, min_rel_sd=rel))
+                                     n_empty=ne, n_spike=ns, min_role_weight=w, min_rel_sd=rel,
+                                     val_ll=r.get("val_ll", np.nan)))
     return pd.DataFrame(rows)
 
 
@@ -96,9 +107,16 @@ def _mcc(d):
     tp = ((d.points > 0) & (d.label == 1)).sum(); tn = ((d.points < 0) & (d.label == 0)).sum()
     fp = ((d.points > 0) & (d.label == 0)).sum(); fn = ((d.points < 0) & (d.label == 1)).sum()
     den = np.sqrt(float((tp + fp) * (tp + fn) * (tn + fp) * (tn + fn)))
+    P, B = d[d.label == 1], d[d.label == 0]
+    # mean evidence strength: signed points in the correct direction, averaged
+    # over every control of the class (0 points count as 0, errors as negative)
+    mes_p = P.points.mean() if len(P) else np.nan
+    mes_b = (-B.points).mean() if len(B) else np.nan
     return pd.Series(dict(n_controls=len(d), mcc=(tp * tn - fp * fn) / den if den else np.nan,
                           determinate=(d.points != 0).mean(), errors=int(fp + fn),
-                          accuracy=(tp + tn) / max(tp + tn + fp + fn, 1)))
+                          accuracy=(tp + tn) / max(tp + tn + fp + fn, 1),
+                          n_plp=len(P), n_blb=len(B), mes_plp=mes_p, mes_blb=mes_b,
+                          mes_avg=np.nanmean([mes_p, mes_b]) if len(P) or len(B) else np.nan))
 
 
 def oob_table(root):
@@ -126,6 +144,51 @@ def _pick(t):
     return t.config.iloc[0]
 
 
+def _pick_mes_plp(t):
+    """Highest P/LP mean evidence strength; B/LB MES breaks ties and stands in
+    when the dataset has no P/LP controls; then smaller K."""
+    t = t.assign(_k=t.config.str.extract(r"(\d+)c", expand=False).astype(int))
+    key = "mes_plp" if t.mes_plp.notna().any() else "mes_blb"
+    t = t.assign(_a=t[key].round(6), _b=t.mes_blb.round(6))
+    return t.sort_values(["_a", "_b", "_k"], ascending=[False, False, True]).config.iloc[0]
+
+
+def _pick_mes_avg(t):
+    """Highest mean of the P/LP and B/LB MES (the one available if a class is
+    missing); then smaller K."""
+    t = t.assign(_k=t.config.str.extract(r"(\d+)c", expand=False).astype(int), _a=t.mes_avg.round(6))
+    return t.sort_values(["_a", "_k"], ascending=[False, True]).config.iloc[0]
+
+
+def heldout_table(C):
+    """Per model x dataset x config: mean held-out log-likelihood per row over
+    bootstraps, and the paired SE of its difference to the best K (a seed holds
+    out the same rows at every K). The K diagnostic's rule (k_advisor): best K,
+    and one-SE K = the smallest K within one paired SE of the best."""
+    out = []
+    for (model, ds), g in C.groupby(["model", "dataset"]):
+        V = g.pivot_table(index="seed", columns="config", values="val_ll").dropna()
+        if V.empty:
+            continue
+        m = V.mean()
+        best = m.idxmax()
+        for cfg in V.columns:
+            dif = V[cfg] - V[best]
+            se = dif.std(ddof=1) / np.sqrt(len(dif)) if cfg != best else 0.0
+            out.append(dict(model=model, dataset=ds, config=cfg, heldout=m[cfg], heldout_diff=m[cfg] - m[best],
+                            heldout_diff_se=se, heldout_min=V[cfg].min()))
+    H = pd.DataFrame(out)
+    pick = []
+    for (model, ds), h in H.groupby(["model", "dataset"]):
+        h = h.assign(_k=h.config.str.extract(r"(\d+)c", expand=False).astype(int))
+        best = h.loc[h.heldout.idxmax(), "config"]
+        within = h[h.heldout_diff >= -h.heldout_diff_se]
+        one_se = within.sort_values("_k").config.iloc[0]
+        pick.append(dict(model=model, dataset=ds, heldout_best=best, heldout_1se=one_se,
+                         heldout_outlier=bool((h.heldout_min < -100).any())))
+    return H.merge(pd.DataFrame(pick), on=["model", "dataset"])
+
+
 def choose(root, max_collapse=0.25):
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -139,6 +202,7 @@ def choose(root, max_collapse=0.25):
         n_boot=("seed", "nunique"), collapse=("collapsed", "mean"),
         empty=("n_empty", lambda x: (x > 0).mean()), spike=("n_spike", lambda x: (x > 0).mean())).reset_index()
     T = oob_table(root).merge(S, on=["model", "gene_set", "dataset", "config"], how="outer")
+    T = T.merge(heldout_table(C), on=["model", "dataset", "config"], how="left")
     out = []
     for (model, ds), t in T.groupby(["model", "dataset"]):
         t = t.copy()
@@ -153,6 +217,10 @@ def choose(root, max_collapse=0.25):
         t["chosen"] = t.config == chosen
         t["mcc_only"] = t.config == (fixed if fixed in set(t.config) else _pick(t[t.errors.notna()] if t.errors.notna().any() else t))
         t["fixed"] = fixed is not None
+        # alternative rules, shown for review only (same eligible K as the production rule)
+        sc = t[el & t.errors.notna()] if (el & t.errors.notna()).any() else t
+        t["pick_mes_plp"] = t.config == _pick_mes_plp(sc)
+        t["pick_mes_avg"] = t.config == _pick_mes_avg(sc)
         out.append(t)
     T = pd.concat(out, ignore_index=True).sort_values(["model", "gene_set", "dataset", "config"])
     T.to_csv(root / "k_choice_table.csv", index=False)
@@ -177,3 +245,9 @@ if __name__ == "__main__":
     print("\nchosen K per model:\n", ch.groupby("model").config.value_counts().unstack(fill_value=0).to_string())
     print("\nchanged by the collapse check:", int((T.chosen != T.mcc_only).sum() // 2))
     print("flagged (every K collapses):", sorted(set(T.loc[T.all_k_collapse, "model"] + ":" + T.loc[T.all_k_collapse, "dataset"])))
+    D = T.groupby(["model", "dataset"]).apply(lambda t: pd.Series(dict(
+        production=t.config[t.chosen].iloc[0], mes_plp=t.config[t.pick_mes_plp].iloc[0],
+        mes_avg=t.config[t.pick_mes_avg].iloc[0], heldout_best=t.heldout_best.iloc[0],
+        heldout_1se=t.heldout_1se.iloc[0]))).reset_index()
+    for r in ("mes_plp", "mes_avg", "heldout_best", "heldout_1se"):
+        print(f"agrees with the production rule, {r}:", D.groupby("model").apply(lambda d: int((d[r] == d.production).sum())).to_dict())

@@ -513,3 +513,122 @@ def fit_all_assayed_mixture_bootstrap(ms, n_components, n_bootstraps=100, num_fi
             print(f"  bootstrap {b} failed: {e}")
     print(f"Completed {len(results)}/{n_bootstraps} bootstraps ({n_failed} failed)")
     return results
+
+
+# ---------------------------------------------------------------------------
+# Many-component Gaussian basis on the all_assayed pool (LABEL-seq model
+# development, 2026-12-01; plan /home/rcstewart/.claude/plans/
+# logical-launching-teapot.md, section A2). EXPERIMENTAL, not wired into
+# prepare.py.
+#
+# K strictly Gaussian components (force_gaussian) are fit label-free on every
+# assayed variant; each sample's mixing weights are then refit with the
+# components frozen, optionally shrunk toward the pool's own weights with a
+# Dirichlet pseudo-count total c (c = 0: plain ML weights). Shrinkage keeps a
+# small sample (few P/LP) from putting weight on components that only its
+# own handful of variants support.
+# ---------------------------------------------------------------------------
+def _sample_log_pdfs(observations, component_params):
+    """(K, N) component log-densities (NaN-marginalised), computed once and
+    reused by every weight iteration and shrinkage setting."""
+    from src.assay_calibration.fit_utils.cfusn.density_utils import _single_component_logpdf
+    return np.vstack([np.atleast_1d(np.asarray(
+        _single_component_logpdf(observations, p, multivariate=True), float)) for p in component_params])
+
+
+def _shrunk_weights(log_pdfs, prior_w, c, tol=1e-8, max_iters=2000):
+    """EM for one sample's mixing weights on frozen components, with a
+    Dirichlet(c * prior_w) prior (MAP): w = (sum_i r_ic + c * prior_w_c) /
+    (n + c). c = 0 is the plain ML weight update (get_sample_weights)."""
+    K, n = log_pdfs.shape
+    w = np.full(K, 1.0 / K) if c == 0 else np.asarray(prior_w, float).copy()
+    for _ in range(max_iters):
+        lp = log_pdfs + np.log(np.maximum(w, 1e-300))[:, None]
+        r = np.exp(lp - lp.max(0, keepdims=True))
+        r /= r.sum(0, keepdims=True)
+        new = (r.sum(1) + c * prior_w) / (n + c)
+        if np.max(np.abs(new - w)) < tol:
+            return new
+        w = new
+    return w
+
+
+def fit_gaussian_basis(ms, n_components, bootstrap_seed=None, shrink_cs=(0.0,), all_assayed_role=4,
+                       num_fits=1, seed=None, em_accelerator="squarem"):
+    """One bootstrap replicate: K Gaussian components on the (resampled)
+    all_assayed pool, then per-sample weights for the 4 canonical roles
+    (resampled like the production pattern-stratified bootstrap) at each
+    shrinkage total in `shrink_cs`. Returns {c: fit dict} sharing the same
+    components; fit dicts follow the staged-fit JSON layout (raw units)."""
+    sa = ms._sample_assignments.astype(bool)
+    raw = np.asarray(ms.scores, dtype=float)
+    scale_mean = np.nanmean(raw, axis=0)
+    scale_std = np.where(np.nanstd(raw, axis=0) < 1e-8, 1.0, np.nanstd(raw, axis=0))
+    obs = (raw - scale_mean) / scale_std
+    pool = sa[:, all_assayed_role]
+    X = obs[pool]
+    ind = np.ones((len(X), 1), dtype=bool)
+    if bootstrap_seed is not None:
+        tr, va = pattern_stratified_bootstrap(X, ind, bootstrap_seed)
+    else:
+        tr, va = np.arange(len(X)), np.array([], dtype=int)
+    best, best_ll = None, -np.inf
+    for i in range(num_fits):
+        fit_seed = None if seed is None else seed * 10_000 + i
+        try:
+            res = single_fit(X[tr], ind[tr], n_components, False, "kmeans", "scale", multivariate=True,
+                             fit_seed=fit_seed, latent_q=1, force_gaussian=True, verbose=False,
+                             em_accelerator=em_accelerator)
+        except Exception as e:  # one failed restart: try the next seed
+            warnings.warn(f"gaussian basis restart {i} failed: {e}")
+            continue
+        params = res["component_params"]
+        ev = (X[va], ind[va]) if len(va) else (X[tr], ind[tr])
+        ll = get_likelihood(ev[0], ev[1], params, res["weights"], multivariate=True) / max(len(ev[0]), 1)
+        if ll > best_ll:
+            best, best_ll, pool_w = params, ll, np.asarray(res["weights"], float)[0]
+    if best is None:
+        raise RuntimeError(f"All {num_fits} gaussian basis restart(s) failed (K={n_components}).")
+    n_roles = min(sa.shape[1], len(ROLE_NAMES))
+    if bootstrap_seed is not None:
+        rtr, _ = pattern_stratified_bootstrap(obs, sa[:, :n_roles], bootstrap_seed)
+    else:
+        rtr = np.arange(len(obs))
+    R_obs, R_sa = obs[rtr], sa[rtr][:, :n_roles]
+    lps = {r: _sample_log_pdfs(R_obs[R_sa[:, r]], best) for r in range(n_roles) if R_sa[:, r].any()}
+    params_raw = _unstandardize_component_params(best, scale_mean, scale_std)
+    params_json = [[np.asarray(mu).tolist(), np.asarray(De).tolist(), np.asarray(Ga).tolist()]
+                   for mu, De, Ga in params_raw]
+    out = {}
+    for c in shrink_cs:
+        W = np.full((n_roles, n_components), 1.0 / n_components)
+        for r, lp in lps.items():
+            W[r] = _shrunk_weights(lp, pool_w, float(c))
+        out[c] = {"component_params": params_json, "weights": _compact_weights_to_effective(W, sa, n_roles).tolist(),
+                  "latent_q": 1, "n_components": n_components, "fit_val_ll": float(best_ll),
+                  "pool_weights": pool_w.tolist(), "shrink_c": float(c)}
+    return out
+
+
+def fit_gaussian_basis_bootstrap(ms, n_components, n_bootstraps=20, shrink_cs=(0.0,), n_jobs=1, master_seed=0,
+                                 **kwargs):
+    """{c: {str(b): fit dict}} over bootstrap replicates b = 0..n-1 (seeds as
+    the production bootstrap, so a replicate's weight-refit rows can be
+    regenerated with pattern_stratified_bootstrap for out-of-bag scoring)."""
+    from joblib import Parallel, delayed
+
+    def one(b):
+        try:
+            return b, fit_gaussian_basis(ms, n_components, bootstrap_seed=b, shrink_cs=shrink_cs,
+                                         seed=master_seed * 1_000_000 + b, **kwargs)
+        except RuntimeError as e:
+            print(f"  bootstrap {b} failed: {e}")
+            return b, None
+    res = Parallel(n_jobs=n_jobs)(delayed(one)(b) for b in range(n_bootstraps))
+    out = {c: {} for c in shrink_cs}
+    for b, r in res:
+        if r is not None:
+            for c in shrink_cs:
+                out[c][str(b)] = r[c]
+    print(f"Completed {len(out[shrink_cs[0]])}/{n_bootstraps} bootstraps")
+    return out

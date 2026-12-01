@@ -73,6 +73,9 @@ OUT_DIR = Path(config.PAPER_FIGURES_DIR) / "variant_tables"
 INTEGRATED = "/data/ross/assay_calibration/dataframe/integrated_variant_effect_dataset_pp_final.tsv.gz"
 CLASS_NAMES = {"plp_like": "P/LP-like", "low_pen_rpv": "RPV-like", "intermediate": "Intermediate",
                "benign_like": "Benign-like", "never_out_of_bag": "never out of bag"}
+# model_columns(extra=True): points and log LR+ also at these percentile pairs
+# (q, 100 - q); q = 5 is `points` itself, q = 50 `points_median_lr`
+EXTRA_PERCENTILES = (10, 15, 20, 25, 30, 35, 40, 45)
 
 
 def _paper_keys():
@@ -446,6 +449,17 @@ def model_columns(key, meta, extra=False):
         assert np.array_equal(rule[ok], np.nan_to_num(points[ok])), f"{key}: thresholds do not reproduce the points"
         df["points_median_lr"] = np.where(np.isfinite(p50), _assign_points_vec(np.nan_to_num(p50), tp, tb,
                                                                                 list(POINT_VALUES)), np.nan)
+        # the same rule at other percentile pairs (q, 100 - q): pathogenic
+        # from the q-th, benign from the (100 - q)-th percentile of log LR+
+        for q in EXTRA_PERCENTILES:
+            with warnings.catch_warnings(), np.errstate(all="ignore"):
+                warnings.simplefilter("ignore")
+                lq, hq = np.nanpercentile(L, q, axis=0), np.nanpercentile(L, 100 - q, axis=0)
+            df[f"log_lr_plus_p{q}"], df[f"log_lr_plus_p{100 - q}"] = lq, hq
+            okq = np.isfinite(lq) & np.isfinite(hq)
+            a = _assign_points_vec(np.where(okq, lq, 0.0), tp, tb, list(POINT_VALUES))
+            b = _assign_points_vec(np.where(okq, hq, 0.0), tp, tb, list(POINT_VALUES))
+            df[f"points_p{q}"] = np.where(okq, np.where(a > 0, a, np.where(b < 0, b, 0)), np.nan)
     oob_f = OOB_DIR / f"{key}.csv"  # beside the mv.npz used ($MV_PRODUCTION_OOB_DIR, default PKNN_DIR/production_oob)
     if oob_f.exists():
         o = pd.read_csv(oob_f).set_index("variant")

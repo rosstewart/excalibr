@@ -23,8 +23,11 @@ Experiments (design(); frozen with the git hash in bundle.json):
     SC  PTV prior: gnomAD PTV count x true PTV prior
     SD  bootstrap scheme / min stratum x dataset size (strata fit config per cell)
     SF  minimum n: missense P/LP x missense B/LB counts
+    SG  (opt-in, not in EXPERIMENTS) severity direction: PTVs LESS severe than missense (ptv_loc < 1, e.g. dominant-
+        negative missense), the direction where pooling can overstate missense pathogenic evidence; SA has only > 1
 
     python -m csq_analysis.sim make <out_dir> [--reps 20] [--B 50] [--R 8] [--experiments SA,SB,...]
+                                    [--arms pool,mis_Ball] [--mappings tavtigian] [--no-std] [--variants]
     python -m csq_analysis.sim run <out_dir> --index 0 --per-index 8 --workers 16      (hpc/submit_csq.sh, MODULE)
     python -m csq_analysis.sim collect <out_dir>
     python -m csq_analysis.sim smoke [--B 4 --R 2]
@@ -98,6 +101,9 @@ def design(experiments=EXPERIMENTS):
         for size, g, cfg in itertools.product(("small", "mid", "large"), (0.6, 0.95),
                                               ("S1_m5", "S0_m5", "S2n5_m1", "S1_m1")):
             cells.append(_cell("SD", size, mis_mech=_mis_mech(g), fit_config=cfg, std=cfg == "S1_m5"))
+    if "SG" in experiments:
+        for size, g, tau, loc in itertools.product(("mid", "large"), (0.6, 0.95), (0.8, 0.95), (0.5, 0.75)):
+            cells.append(_cell("SG", size, kappa=3.5, mis_mech=_mis_mech(g), tau_ptv=tau, ptv_loc=loc))
     if "SF" in experiments:
         for nm, nb, g in itertools.product((3, 5, 10, 20, 40), (3, 10, 30), (0.6, 0.95)):
             cells.append(_cell("SF", "mid", mis_mech=_mis_mech(g), n_plp=nm + 20,
@@ -253,7 +259,35 @@ def _std_calibrate(ss, fits, seeds, K, mapping, bm):
 
 # ── one replicate ────────────────────────────────────────────────────────────────────────────────────────────────
 
-def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT):
+SAVE_PCTS = (2.5, 5, 50, 95, 97.5)
+
+
+def save_variants(store, arm, mapping, csq, res, ev, c):
+    """Per-variant record of one calibration on the held-out draws of `csq` (opt-in, for offline routing rules):
+    estimated points, log lr+ at SAVE_PCTS across bootstraps, the prior; the draws, labels and truth once."""
+    from analysis.calibration_quality.run import points_of, truth_points
+    from analysis.consequence_cells_sim import generate as G
+    x = ev[csq]["x"]
+    if f"{csq}__x" not in store:
+        tl = true_log_lr(x, c, csq)
+        store[f"{csq}__x"] = x.astype(np.float32)
+        store[f"{csq}__is_path"] = ev[csq]["is_path"].astype(bool)
+        store[f"{csq}__true_llr"] = tl.astype(np.float32)
+        store[f"{csq}__true_pi"] = np.float64(G.truth(c, csq)["pi"])
+    if f"{csq}__truth_pts__{mapping}" not in store:
+        store[f"{csq}__truth_pts__{mapping}"] = truth_points(store[f"{csq}__true_llr"].astype(float),
+                                                             float(store[f"{csq}__true_pi"]), mapping).astype(np.int8)
+    p = f"{csq}__{arm}__{mapping}"
+    store[f"{p}__pts"] = points_of(res, x).astype(np.int8)
+    sr, llr = np.asarray(res["score_range"], float), np.asarray(res["log_lr_plus"], float)
+    at = np.vstack([np.interp(x, sr, r) for r in llr])
+    store[f"{p}__llr"] = np.nanpercentile(at, SAVE_PCTS, axis=0).astype(np.float32)
+    store[f"{p}__prior"] = np.float64(res["prior"])
+
+
+def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT, arms=STRATA_ARMS, mappings=MAPPINGS, std=True, variants=None):
+    """One replicate. `arms` / `mappings` / `std` narrow the run (defaults: the full paper design); a dict passed as
+    `variants` is filled with per-variant missense records (save_variants) for every arm that calibrates missense."""
     from analysis.consequence_cells_sim import generate as G
     from analysis.consequence_cells_sim.run import fit_arm, scoreset
     from csq_analysis import criteria as CR
@@ -273,6 +307,12 @@ def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT):
                    n_blb_mis=int((rows.blb & mis).sum()), n_blb=int(rows.blb.sum()),
                    n_pop_mis=int((rows["pop"] & mis).sum()), n_pop_ptv=int((rows["pop"] & ptv).sum()))
         # strata fit, criteria and paper arms
+        if variants is not None:                                # labeled training scores, for empirical statistics
+            lab = (rows.plp | rows.blb | rows.syn).to_numpy()
+            variants["train__score"] = rows.score.to_numpy(np.float32)[lab]
+            variants["train__csq"] = rows.csq.to_numpy().astype("U10")[lab]
+            for k in ("plp", "blb", "syn"):
+                variants[f"train__{k}"] = rows[k].to_numpy(bool)[lab]
         us, kw = layout_rows("sim", rows, FIT_CONFIGS[cfgname])
         kw = dict(kw, force_gaussian=True)
         recs = fit_records(us, kw, K, list(range(B)), R, "sim", cfgname)
@@ -286,9 +326,9 @@ def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT):
             row.update({f"est_{k}": v for k, v in CR.flags(cr).items()})
             row["est_estimator"] = S["method"]
         st = dict(K=K, benign_method="avg", liberal_monotonicity=True, clinvar_release="2025")
-        for mapping in MAPPINGS:
+        for mapping in mappings:
             pool_prior = None
-            for arm in STRATA_ARMS:
+            for arm in arms:
                 mp = pool_prior if arm == "ptv_poolprior" else None
                 if arm == "ptv_poolprior" and mp is None:
                     row[f"{arm}__{mapping}_ok"] = False
@@ -305,8 +345,10 @@ def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT):
                     pool_prior = float(res["prior"])
                 for csq in _eval_csqs(arm):
                     evaluate(row, f"{arm}__{mapping}__{csq}", csq, res, ev, c, mapping)
+                if variants is not None and "missense" in _eval_csqs(arm):
+                    save_variants(variants, arm, mapping, "missense", res, ev, c)
         # standard refits
-        if c.get("std", True) and rep < STD_REPS:
+        if std and c.get("std", True) and rep < STD_REPS:
             sc = d["score"].astype(float)
             fitted = {}
             for arm, (mf, mc, bm) in _std_masks(d).items():
@@ -319,7 +361,7 @@ def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT):
                 if not fits:
                     continue
                 ss_c, keep_c = scoreset(sc, mc)
-                for mapping in MAPPINGS:
+                for mapping in mappings:
                     res = _std_calibrate(ss_c, fits, seeds, K, mapping, bm)
                     row[f"{arm}__{mapping}_ok"] = res is not None
                     if res is None:
@@ -348,15 +390,20 @@ def _git_hash():
         return None
 
 
-def make(out_dir, reps=REPS, B=B_DEFAULT, R=R_DEFAULT, experiments=EXPERIMENTS):
+def make(out_dir, reps=REPS, B=B_DEFAULT, R=R_DEFAULT, experiments=EXPERIMENTS, arms=None, mappings=None, std=True,
+         variants=False):
+    """Task file. The defaults are the full paper design; arms / mappings / std=False / variants=True narrow a rerun
+    (same cells and seeds) and save per-variant missense records to <out_dir>/variants/<task>.npz."""
     cells = design(experiments)
-    tasks = [dict(cell=c, rep=r, B=B, R=R) for r in range(reps) for c in cells]   # rep-major: early reps first
+    opts = dict(arms=list(arms or STRATA_ARMS), mappings=list(mappings or MAPPINGS), std=bool(std),
+                variants=bool(variants))
+    tasks = [dict(cell=c, rep=r, B=B, R=R, opts=opts) for r in range(reps) for c in cells]   # rep-major
     out = Path(out_dir)
     (out / "runs").mkdir(parents=True, exist_ok=True)
     (out / "tasks.json").write_text(json.dumps(tasks))
     n = pd.Series([c["experiment"] for c in cells]).value_counts().to_dict()
     (out / "bundle.json").write_text(json.dumps(dict(module="csq_analysis.sim", git=_git_hash(), reps=reps, B=B, R=R,
-                                                     experiments=list(experiments), cells_per_experiment=n,
+                                                     experiments=list(experiments), cells_per_experiment=n, **opts,
                                                      made=time.strftime("%Y-%m-%d %H:%M")), indent=1))
     print(f"{len(tasks)} tasks ({len(cells)} cells x {reps} reps; {n}) -> {out / 'tasks.json'}")
 
@@ -367,7 +414,16 @@ def _run_one(out_dir, t):
     f = Path(out_dir) / "runs" / f"{_task_id(t)}.csv"
     if f.exists():
         return
-    row = run_cell(t["cell"], t["rep"], t["B"], t["R"])
+    o = dict(t.get("opts", {}))
+    store = {} if o.pop("variants", False) else None
+    row = run_cell(t["cell"], t["rep"], t["B"], t["R"], arms=tuple(o.get("arms", STRATA_ARMS)),
+                   mappings=tuple(o.get("mappings", MAPPINGS)), std=o.get("std", True), variants=store)
+    if store:                                                   # written before the csv, which marks the task done
+        v = Path(out_dir) / "variants" / f"{_task_id(t)}.npz"
+        v.parent.mkdir(parents=True, exist_ok=True)
+        tmpv = v.with_name(v.stem + ".tmp.npz")
+        np.savez_compressed(tmpv, **store)
+        tmpv.rename(v)
     f.parent.mkdir(parents=True, exist_ok=True)
     tmp = f.with_suffix(".tmp")
     pd.DataFrame([row]).to_csv(tmp, index=False)
@@ -417,6 +473,10 @@ def main():
     m.add_argument("--B", type=int, default=B_DEFAULT)
     m.add_argument("--R", type=int, default=R_DEFAULT)
     m.add_argument("--experiments", default=",".join(EXPERIMENTS))
+    m.add_argument("--arms", default=None, help="comma list (default: all strata arms)")
+    m.add_argument("--mappings", default=None, help="comma list (default: tavtigian,lp_anchored)")
+    m.add_argument("--no-std", action="store_true", help="skip the standard refits")
+    m.add_argument("--variants", action="store_true", help="save per-variant missense records")
     r = sub.add_parser("run")
     r.add_argument("out_dir")
     r.add_argument("--index", type=int, required=True)
@@ -430,7 +490,9 @@ def main():
     s.add_argument("--out", default=None)
     a = ap.parse_args()
     if a.cmd == "make":
-        make(a.out_dir, a.reps, a.B, a.R, a.experiments.split(","))
+        sp = (lambda v: v.split(",") if v else None)
+        make(a.out_dir, a.reps, a.B, a.R, a.experiments.split(","), sp(a.arms), sp(a.mappings), not a.no_std,
+             a.variants)
     elif a.cmd == "run":
         run(a.out_dir, a.index, a.per_index, a.workers)
     elif a.cmd == "collect":

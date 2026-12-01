@@ -90,6 +90,7 @@ ROWS_TAG = "allrows"  # score_masked cache tag: the model's rows plus every othe
 # abundance is always the untreated abundance in genes without one.
 BRNICH_SETTINGS = [("all", "brnich"), ("missense", "brnich_missensecontrols")]  # (controls, column prefix)
 VUS_COL = f"is_vus_{LABELSEQ_CLINVAR_RELEASE}"  # VUS = the fits' ClinVar release
+LOG_LR_PERCENTILES = tuple(range(5, 100, 5))  # mv_log_lr_p5 ... mv_log_lr_p95
 BRNICH_MAIN = "brnich"  # per-readout Brnich, strongest readout per gene, controls of all variant types
 
 
@@ -318,12 +319,14 @@ def _gene_base(key, meta):
     out["excalibr_combined_points"] = df["excalibr_nonconflicting_points"].to_numpy(float) \
         if "excalibr_nonconflicting_points" in df.columns else np.nan
     out["mv_points"] = df["points"].to_numpy(float)
+    for q in V.EXTRA_PERCENTILES:
+        out[f"mv_points_p{q}"] = df[f"points_p{q}"].to_numpy(float)
     out["mv_points_median_lr"] = df["points_median_lr"].to_numpy(float)
     out["mv_points_oob"] = df["points_out_of_bag"].to_numpy(float)
     out["mv_n_oob_fits"] = df["n_out_of_bag_fits"].to_numpy(float)
     out["mv_evidence_code"] = df["evidence_code"].to_numpy()
-    for p in ("p5", "p50", "p95"):
-        out[f"mv_log_lr_{p}"] = df[f"log_lr_plus_{p}"].to_numpy(float)
+    for p in LOG_LR_PERCENTILES:
+        out[f"mv_log_lr_p{p}"] = df[f"log_lr_plus_p{p}"].to_numpy(float)
     out["mv_log_lr_combined"] = df["log_lr_combined"].to_numpy(float)
     out["mv_lr_plus"] = df["lr_plus"].to_numpy(float)
     out["mv_prior_median"] = df["prior"].to_numpy(float)
@@ -450,12 +453,13 @@ logs.
 |---|---|
 | `gene`, `protein_variant`, `consequence` | gene; protein change (e.g. `p.Ala334=`); synonymous / missense / nonsense |
 | `mv_points` | ExCALIBR-MV points: 5th percentile of log LR+ over 100 bootstrap fits against the pathogenic thresholds, 95th percentile against the benign thresholds (Tavtigian et al.), at the gene's prior |
+| `mv_points_p10` ... `mv_points_p45` | the same with less conservative percentiles: `mv_points_p10` uses the 10th percentile against the pathogenic thresholds and the 90th against the benign, and so on in steps of 5 (`mv_points` is the 5th / 95th) |
 | `mv_points_median_lr` | the same from the median LR+ |
 | `mv_points_oob`, `mv_n_oob_fits` | the same from only the fits that left the variant out, and how many; differs from `mv_points` only for controls |
 | `mv_evidence_code` | PS3 / BS3 strength of `mv_points` |
 | `excalibr_combined_points` | ExCALIBR, readouts calibrated separately and combined: the strongest when they agree in direction, 0 when they conflict |
 | `excalibr_points` | {{readout: ExCALIBR points}} |
-| `mv_log_lr_p5`, `mv_log_lr_p50`, `mv_log_lr_p95` | 5th percentile, median and 95th percentile of log LR+ over the fits |
+| `mv_log_lr_p5` ... `mv_log_lr_p95` | percentiles of log LR+ over the fits, every 5 (`mv_log_lr_p50` is the median) |
 | `mv_log_lr_combined` | the log LR+ `mv_points` is based on: the 5th percentile if above 0, the 95th if below 0, otherwise 0 |
 | `mv_lr_plus` | `mv_log_lr_combined` as an LR+ (nudged by at most 0.002 on the log scale for the few variants exactly at a threshold, to agree with `mv_points`) |
 | `mv_prior_median` | the gene's prior probability of pathogenicity (median over the fits) |
@@ -487,9 +491,10 @@ def column_order(cols):
     brnich = [f"{pre}_{c}" for _, pre in BRNICH_SETTINGS
               for c in ("points", "code", "readout", "bin", "oddspath", "readout_points")]
     order = (["gene", "protein_variant", "consequence"]
-             + ["mv_points", "mv_points_median_lr", "mv_points_oob", "mv_n_oob_fits", "mv_evidence_code",
+             + ["mv_points"] + [f"mv_points_p{q}" for q in range(10, 50, 5)]
+             + ["mv_points_median_lr", "mv_points_oob", "mv_n_oob_fits", "mv_evidence_code",
                 "excalibr_combined_points", "excalibr_points"]
-             + ["mv_log_lr_p5", "mv_log_lr_p50", "mv_log_lr_p95", "mv_log_lr_combined", "mv_lr_plus",
+             + [f"mv_log_lr_p{p}" for p in LOG_LR_PERCENTILES] + ["mv_log_lr_combined", "mv_lr_plus",
                 "mv_prior_median", "mv_posterior"]
              + ["mv_shapley_share", "mv_shapley", "mv_loo"]
              + brnich
@@ -1033,10 +1038,337 @@ def stage_bundle():
         print(f"[bundle] {name}: {f} ({f.stat().st_size / 1e6:.0f} MB, {len(members)} entries)", flush=True)
 
 
+EV3D_DIR = LABELSEQ_OUTPUT_DIR / "evidence_3d"
+EV3D_PERCENTILES = (5, 10, 15, 20, 25, 30, 35, 40, 45, 50)  # q: q-th pct vs pathogenic, (100 - q)-th vs benign
+EV3D_AXES = ("abundance_No_treatment", "abundance_HSP90i", "activity_No_treatment")
+
+
+def _points_at_percentile(r, q):
+    """Points from one analysis result (`MVCalibrationAnalysis.results[c]`):
+    the q-th percentile of log LR+ over the fits against the pathogenic
+    thresholds, the (100 - q)-th against the benign (q = 5: its `points`)."""
+    L = np.asarray(r["lr_matrix"], float)
+    with warnings.catch_warnings(), np.errstate(all="ignore"):
+        warnings.simplefilter("ignore")
+        lo, hi = np.nanpercentile(L, q, axis=0), np.nanpercentile(L, 100 - q, axis=0)
+    tp, tb = np.asarray(r["tau_p_log"]), np.asarray(r["tau_b_log"])
+    pts = np.zeros(L.shape[1])
+    for pv in range(1, len(tp) + 1):
+        pts[lo >= tp[pv - 1]] = pv
+    for pv in range(1, len(tb) + 1):
+        pts[hi <= tb[pv - 1]] = -pv
+    return np.where(np.isfinite(lo) & np.isfinite(hi), pts, np.nan)
+
+
+def stage_evidence_3d(workers=4):
+    """RET: 3D scatter of the fitted variants (P/LP, B/LB, gnomAD,
+    synonymous; complete cases) colored by pathogenicity points (P/LP vs
+    B/LB, not phenotype-specific), a row per percentile choice and a column
+    per model: the archived run's 3c_unc and 4c_unc (the one used) and the
+    experimental staged-init K=6 all_assayed fit (pre-Sept-2026 fitter;
+    config.staged_init_results_path), the fit behind the RET MEN2 /
+    Hirschsprung phenotype figure."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import TwoSlopeNorm
+    from matplotlib.lines import Line2D
+    from mv_analysis import brnich_regions as B
+    from mv_analysis.comparison_methods import pknn_runs as RP
+    from mv_analysis.gene_3d_evidence import _evidence_style
+    from mv_analysis.gene_performance_scatter import fast_results_json
+    from mv_analysis.mv_cockpit import DEFAULT_RUN_KWARGS, load_gene
+    from src.assay_calibration.multivariate_analysis.gene_set_analysis import build_gene_set_analysis
+    from src.assay_calibration.multivariate_analysis.visualize_fit import POINT_CMAP
+    EV3D_DIR.mkdir(parents=True, exist_ok=True)
+    rj = config.PAPER_RESULTS_JSON
+    d, m = RP.load_prep("labelseq__ret")
+    with contextlib.redirect_stdout(io.StringIO()):
+        ms = config.build_ms_for_gene_cluster(m["gene_set"], m["gene"], cluster_idx=m["cluster_idx"], results_json=rj)
+        an = build_gene_set_analysis(ms, "ret", rj, dataset_name=m["dataset_name"], gene_set=m["gene_set"])
+        with fast_results_json(rj):
+            an.run(partial_pattern_mode="trust_global", n_jobs=workers, **DEFAULT_RUN_KWARGS)
+        ms_s, an_s, cfg_s = load_gene("labelseq", "staged_init_all_assayed", "ret", n_components=6)
+    ids = [str(v) for v in ms.kept_variants]
+    pos_s = {str(v): i for i, v in enumerate(ms_s.kept_variants)}
+    take = np.array([pos_s.get(v, -1) for v in ids])
+    models = [("3c_unc", an.results["3c_unc"], None), ("4c_unc (used)", an.results[m["config"]], None),
+              ("staged K=6 (experimental)", an_s.results[cfg_s], take)]
+    assert m["config"] == "4c_unc"
+    pts = {}
+    for name, r, idx in models:
+        assert np.array_equal(np.nan_to_num(_points_at_percentile(r, 5)), np.nan_to_num(np.asarray(r["points"], float))), \
+            f"{name}: percentile rule does not reproduce the points"
+        for q in EV3D_PERCENTILES:
+            p = _points_at_percentile(r, q)
+            pts[(name, q)] = p if idx is None else np.where(idx >= 0, p[np.maximum(idx, 0)], np.nan)
+    assert np.array_equal(np.nan_to_num(pts[("4c_unc (used)", 5)]), np.nan_to_num(np.asarray(d["mv_points"], float)))
+    names = [B.readout_name(n) for n in ms.dataset_names]
+    X = np.asarray(ms.scores, float)[:, [names.index(a) for a in EV3D_AXES]]
+    sa = np.asarray(ms._sample_assignments, bool)
+    plp, other = sa[:, 0], sa[:, 1:4].any(1) & ~sa[:, 0]
+    complete = ~np.isnan(X).any(1) & (take >= 0)
+    lims = [(np.nanmin(X[complete, k]), np.nanmax(X[complete, k])) for k in range(3)]
+    norm = TwoSlopeNorm(vmin=-8, vcenter=0, vmax=8)
+    nr, nc = len(EV3D_PERCENTILES), len(models)
+    fig = plt.figure(figsize=(4.4 * nc, 4.2 * nr))
+    gs = fig.add_gridspec(nr, nc, hspace=0.12, wspace=0.0, top=0.978, bottom=0.005)
+    rows = []
+    for i, q in enumerate(EV3D_PERCENTILES):
+        for j, (name, _, _) in enumerate(models):
+            p = pts[(name, q)]
+            ax = fig.add_subplot(gs[i, j], projection="3d")
+            for mask, marker, ec in ((other & complete, "o", None), (plp & complete, "^", "k")):
+                face, edge, size = _evidence_style(np.nan_to_num(p[mask]), norm, 8)
+                ax.scatter(*X[mask].T, c=face, edgecolors=ec if ec else edge, linewidths=0.6 if ec else 0.3,
+                           s=size * (1.6 if ec else 1), marker=marker, depthshade=False)
+            ax.set_xlim(lims[0]); ax.set_ylim(lims[1]); ax.set_zlim(lims[2])
+            ax.view_init(elev=20, azim=-60)
+            ax.set_xlabel("abundance", fontsize=7, labelpad=-6); ax.set_ylabel("abundance HSP90i", fontsize=7, labelpad=-6)
+            ax.set_zlabel("activity (log10)", fontsize=7, labelpad=-6)
+            ax.tick_params(labelsize=6, pad=-2)
+            P, N = p[plp & (take >= 0)], p[sa[:, 1] & (take >= 0)]
+            ax.set_title(f"{name}\n" + ("median" if q == 50 else f"p{q} / p{100 - q}")
+                         + f"  P/LP {int((P > 0).sum())}+/{int((P < 0).sum())}-,"
+                         f" B/LB {int((N > 0).sum())}+/{int((N < 0).sum())}-", fontsize=8)
+            for s, col in ((0, "P/LP"), (1, "B/LB"), (2, "gnomAD"), (3, "synonymous")):
+                x = p[sa[:, s] & (take >= 0)]
+                rows.append(dict(model=name, percentile=q, sample=col, n=len(x), pathogenic=int((x > 0).sum()),
+                                 benign=int((x < 0).sum()), moderate_plus=int((np.abs(x) >= 2).sum())))
+    fig.suptitle("RET: pathogenicity points (P/LP vs B/LB) by model and percentile\n"
+                 "rows: q-th percentile of log LR+ vs pathogenic thresholds, (100 - q)-th vs benign; "
+                 "triangles P/LP, circles B/LB, gnomAD, synonymous (measured in all 3 readouts)",
+                 fontsize=11, y=0.997)
+    cb = fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=POINT_CMAP), cax=fig.add_axes([0.93, 0.46, 0.012, 0.08]))
+    cb.set_label("Points")
+    cb.set_ticks([-8, -4, -2, -1, 0, 1, 2, 4, 8])
+    f = EV3D_DIR / "ret_pathogenicity_points_by_model_percentile.png"
+    fig.savefig(f, dpi=110, bbox_inches="tight")
+    plt.close(fig)
+    pd.DataFrame(rows).to_csv(f.with_name("ret_pathogenicity_counts_by_model_percentile.csv"), index=False)
+    pd.DataFrame({f"{n}|{q}": v for (n, q), v in pts.items()}, index=ids) \
+        .assign(**{f"sample_{s}": sa[:, k] for k, s in enumerate(["PLP", "BLB", "gnomAD", "synonymous"])}) \
+        .to_csv(f.with_name("ret_pathogenicity_points_by_model_percentile.csv"))
+    for old in EV3D_DIR.glob("ret_pathogenicity_points_by_config.*"):
+        old.unlink()
+    print(f"[evidence3d] -> {f}", flush=True)
+
+
+MODEL_DEV_DIR = Path(os.environ.get("MV_LABELSEQ_MODEL_DEV_DIR", "/data/ross/assay_calibration/labelseq/model_dev"))
+PCORE_GENES = ["braf", "craf", "egfr", "kras", "mek1", "mek2", "met", "mras", "ret", "shp2", "sos1"]  # genes with P/LP
+
+
+def _kscreen_one(gene, k_grid=(1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 20, 24), n_boot=10, min_rows=300, seed=0):
+    """Label-free K screen for one gene on its standardized all-assayed scores:
+    Gaussian-mixture BIC over K in `k_grid` and the effective number of
+    components of a Dirichlet-process mixture (weight > 1%), each on the
+    complete cases and on every readout pattern with >= `min_rows` variants
+    (its own readouts), over `n_boot` bootstrap resamples. Gaussian clusters
+    over-count skewed groups, so read the result as an upper range for the
+    skew-normal K."""
+    from sklearn.mixture import BayesianGaussianMixture, GaussianMixture
+    warnings.filterwarnings("ignore")
+    with contextlib.redirect_stdout(io.StringIO()):
+        m = config.build_multiscoresets_for_gene_set("labelseq", genes=[gene], regularization_type="all_assayed")
+    ms = m.get(gene) or next(iter(m.values()))
+    from mv_analysis import brnich_regions as B
+    names = [B.readout_name(n) for n in ms.dataset_names]
+    X = np.asarray(ms.scores, float)
+    X = (X - np.nanmean(X, 0)) / np.where(np.nanstd(X, 0) > 0, np.nanstd(X, 0), 1)
+    obs = ~np.isnan(X)
+    pats = {}
+    full = obs.all(1)
+    if full.sum() >= min_rows:
+        pats["complete"] = (full, list(range(X.shape[1])))
+    keys, counts = np.unique(obs, axis=0, return_counts=True)
+    for k, c in zip(keys, counts):
+        if c >= min_rows and not k.all() and k.sum() >= 1:
+            pats["+".join(names[i] for i in np.flatnonzero(k))] = ((obs == k).all(1), list(np.flatnonzero(k)))
+    rng = np.random.default_rng(seed)
+    rows = []
+    for pname, (mask, dims) in pats.items():
+        Y = X[mask][:, dims]
+        for b in range(n_boot):
+            Yb = Y[rng.integers(0, len(Y), len(Y))]
+            bics = []
+            for k in k_grid:
+                g = GaussianMixture(k, covariance_type="full", n_init=2, random_state=b, reg_covar=1e-4).fit(Yb)
+                bics.append(g.bic(Yb))
+            bics, kg = np.asarray(bics), np.asarray(k_grid)
+            k_max = int(kg.max())
+            dp = BayesianGaussianMixture(n_components=k_max, weight_concentration_prior_type="dirichlet_process",
+                                         weight_concentration_prior=1.0 / k_max, covariance_type="full",
+                                         max_iter=2000, n_init=1, random_state=b, reg_covar=1e-4).fit(Yb)
+            rows.append(dict(gene=gene.upper(), pattern=pname, n_dims=len(dims), n_rows=int(mask.sum()), boot=b,
+                             bic_k=int(kg[np.argmin(bics)]),
+                             bic_k_within10=int(kg[np.flatnonzero(bics <= bics.min() + 10).min()]),
+                             dp_k_eff=int((dp.weights_ > 0.01).sum())))
+    return rows
+
+
+def stage_kscreen(genes=None, workers=6):
+    """K screen (label-free, before full fits) for each gene with P/LP ->
+    MODEL_DEV_DIR/kscreen/kscreen_{by_boot,summary}.csv."""
+    from joblib import Parallel, delayed
+    genes = genes or PCORE_GENES
+    out = MODEL_DEV_DIR / "kscreen"
+    out.mkdir(parents=True, exist_ok=True)
+    res = Parallel(n_jobs=workers)(delayed(_kscreen_one)(g) for g in genes)
+    d = pd.DataFrame([r for rr in res for r in rr])
+    d.to_csv(out / "kscreen_by_boot.csv", index=False)
+    g = d.groupby(["gene", "pattern", "n_dims", "n_rows"])
+    s = pd.DataFrame({
+        "bic_k_median": g.bic_k.median(), "bic_k_range": g.bic_k.agg(lambda x: f"{x.min()}-{x.max()}"),
+        "bic_k_within10_median": g.bic_k_within10.median(),
+        "dp_k_eff_median": g.dp_k_eff.median(), "dp_k_eff_range": g.dp_k_eff.agg(lambda x: f"{x.min()}-{x.max()}"),
+    }).reset_index().sort_values(["gene", "n_rows"], ascending=[True, False])
+    s.to_csv(out / "kscreen_summary.csv", index=False)
+    print(s.to_string(index=False), flush=True)
+    print(f"[kscreen] -> {out}", flush=True)
+
+
+REVIEW_DIR = MODEL_DEV_DIR / "review"
+REVIEW_PERCENTILES = (5, 10, 15, 20, 25, 30, 35, 40, 45, 50)
+
+
+def _stored_boots(path, dataset, cfg):
+    """[(bootstrap, params, weights)] from a results JSON: production layout
+    ([ds][boot][cfg] -> entry with "fit") or the experimental layout
+    ([ds][boot][cfg] -> fit dict)."""
+    import gzip
+    with gzip.open(path, "rt") as f:
+        raw = json.load(f)[dataset]
+    out = []
+    for b, e in raw.items():
+        fit = (e or {}).get(cfg)
+        fit = fit.get("fit", fit) if isinstance(fit, dict) else None
+        if not fit or not fit.get("component_params"):
+            continue
+        params = []
+        for p in fit["component_params"]:
+            De = np.asarray(p[1], float)
+            params.append((np.asarray(p[0], float), De.ravel() if De.ndim == 2 and De.shape[1] == 1 else De,
+                           np.asarray(p[2], float)))
+        out.append((int(b), params, np.asarray(fit["weights"], float)))
+    return sorted(out, key=lambda t: t[0])
+
+
+def _review_gene(gene, workers=2):
+    """Everything the review page shows for one gene, from stored fits: the
+    standard model's fitted rows (scores, samples, labels), and for every
+    model (standard configs; experimental all-assayed staged-init K3-6 and
+    default-init K6; Gaussian-basis pilots when present) the points at each
+    percentile pair, bootstrap 0's components (moments + per-sample weights)
+    and every bootstrap's component means."""
+    from mv_analysis import brnich_regions as B
+    from mv_analysis.comparison_methods import pknn_runs as RP
+    from mv_analysis.gene_performance_scatter import fast_results_json
+    from mv_analysis.k_advisor import _component_moments
+    from mv_analysis.mv_cockpit import DEFAULT_RUN_KWARGS
+    from mv_analysis.report import _eval_labels
+    from src.assay_calibration.multivariate_analysis.gene_set_analysis import build_gene_set_analysis
+    warnings.filterwarnings("ignore")
+    d, meta = RP.load_prep(f"labelseq__{gene}")
+    rj = config.PAPER_RESULTS_JSON
+    with contextlib.redirect_stdout(io.StringIO()):
+        ms = config.build_ms_for_gene_cluster("labelseq", gene, cluster_idx=meta["cluster_idx"], results_json=rj)
+        an = build_gene_set_analysis(ms, gene, rj, dataset_name=meta["dataset_name"], gene_set="labelseq")
+        with fast_results_json(rj):
+            an.run(partial_pattern_mode="trust_global", n_jobs=workers, **DEFAULT_RUN_KWARGS)
+        m_s = config.build_multiscoresets_for_gene_set("labelseq", genes=[gene], regularization_type="all_assayed")
+    ms_s = m_s.get(gene) or next(iter(m_s.values()))
+    ids = [str(v) for v in ms.kept_variants]
+    pos = {str(v): i for i, v in enumerate(ms_s.kept_variants)}
+    take = np.array([pos.get(v, -1) for v in ids])
+    X = np.asarray(ms.scores, float)
+    sa = np.asarray(ms._sample_assignments, bool)
+    ev, lab = _eval_labels(ms, 0, 1, "labelseq")
+    label = np.full(len(ids), -1)
+    label[np.flatnonzero(ev)] = lab
+    names = [B.readout_name(n) for n in ms.dataset_names]
+    sd = config.EXPERIMENTAL_STAGED_FIT_DIR
+    models = [(f"standard {c}", "standard", int(c.split("c_")[0]), c == meta["config"], an.results[c], rj,
+               meta["dataset_name"], c, None) for c in an.results if an.results[c] is not None]
+    extra = [(f"staged K{k} (old fitter)", "staged-init all-assayed", k,
+              f"{sd}/{gene}_all_assayed_bootstrap_results_stagedinit_big{'' if k == 6 else f'_k{k}'}.json.gz",
+              f"all_assayed_{k}c_stagedinit_big") for k in (3, 4, 5, 6)]
+    extra.append(("default-init K6 (old fitter)", "default-init all-assayed", 6,
+                  f"{sd}/{gene}_all_assayed_bootstrap_results_default_big.json.gz", "all_assayed_6c_default_big"))
+    for p in sorted((MODEL_DEV_DIR / "gauss_pilot" / gene).glob("gauss_*c_shrink*.json.gz")):
+        cfg = p.name.replace(".json.gz", "")
+        k, c = cfg.split("_")[1][:-1], cfg.split("shrink")[1]
+        extra.append((f"gaussian K{k} c={c}", "gaussian basis", int(k), str(p), cfg))
+    for name, fam, k, path, cfg in extra:
+        if not Path(path).exists():
+            continue
+        with contextlib.redirect_stdout(io.StringIO()):
+            a = build_gene_set_analysis(ms_s, gene, path, dataset_name=f"{gene.upper()}_labelseq_mv", gene_set="labelseq")
+            a.run(partial_pattern_mode="trust_global", n_jobs=workers, **DEFAULT_RUN_KWARGS)
+        if a.results.get(cfg) is not None:
+            models.append((name, fam, k, False, a.results[cfg], path, f"{gene.upper()}_labelseq_mv", cfg, take))
+    syn_mu, syn_sd = np.nanmean(X[sa[:, 3]], 0), np.nanstd(X[sa[:, 3]], 0)
+    out_models = []
+    for name, fam, k, used, r, path, dsn, cfg, idx in models:
+        pts = {}
+        for q in REVIEW_PERCENTILES:
+            p = _points_at_percentile(r, q)
+            if idx is not None:
+                p = np.where(idx >= 0, p[np.maximum(idx, 0)], np.nan)
+            pts[str(q)] = [None if not np.isfinite(v) else int(v) for v in p]
+        boots = _stored_boots(path, dsn, cfg)
+        comps, means = [], []
+        for bi, (b, params, W) in enumerate(boots):
+            for c in range(len(params)):
+                mu, S = _component_moments(params, c, range(X.shape[1]))
+                if bi == 0:
+                    wb = (W[1] + W[3]) / 2 if len(W) > 3 else W[1]
+                    comps.append(dict(mean=np.round(mu, 4).tolist(), cov=np.round(S, 5).tolist(),
+                                      z=np.round((mu - syn_mu) / syn_sd, 2).tolist(),
+                                      w_plp=round(float(W[0, c]), 4), w_blb=round(float(W[1, c]), 4),
+                                      w_gnomad=round(float(W[2, c]), 4), w_syn=round(float(W[3, c]), 4) if len(W) > 3 else None,
+                                      w_benign=round(float(wb[c]), 4)))
+                means.append([b, c] + np.round(mu, 4).tolist())
+        out_models.append(dict(name=name, family=fam, K=k, used=bool(used), points=pts, components=comps,
+                               component_means=means, median_prior=round(float(r["median_prior"]), 4),
+                               n_boots=len(boots)))
+    rows = dict(id=[i.split(":")[-1].strip("',()") for i in ids], X=[[None if np.isnan(v) else round(float(v), 4)
+                                                                        for v in x] for x in X],
+                plp=sa[:, 0].astype(int).tolist(), blb=sa[:, 1].astype(int).tolist(),
+                gnomad=sa[:, 2].astype(int).tolist(), syn=sa[:, 3].astype(int).tolist(),
+                label=label.tolist(), n_readouts=(~np.isnan(X)).sum(1).astype(int).tolist(),
+                consequence=None)
+    rows["consequence"] = [_consequence(i.split(":")[-1].strip("',()")) for i in ids]
+    ks = MODEL_DEV_DIR / "kscreen" / "kscreen_summary.csv"
+    kscreen = pd.read_csv(ks).query("gene == @gene.upper()").to_dict("records") if ks.exists() else []
+    gm = MODEL_DEV_DIR / "gauss_pilot" / gene / "metrics.csv"
+    gauss_ll = (pd.read_csv(gm).groupby("K").val_ll.first().round(4).to_dict() if gm.exists() else {})
+    return dict(gene=gene.upper(), readouts=names, n_dims=len(names), used_config=meta["config"], rows=rows,
+                models=out_models, percentiles=list(REVIEW_PERCENTILES), kscreen=kscreen,
+                gauss_val_ll={str(k): v for k, v in gauss_ll.items()})
+
+
+def _review_job(gene, workers):
+    REVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    data = _review_gene(gene, workers)
+    (REVIEW_DIR / f"{gene}.json").write_text(json.dumps(data, separators=(",", ":")))
+    return gene, len(data["models"])
+
+
+def stage_review(genes=None, workers=11):
+    """Review-page data per gene -> MODEL_DEV_DIR/review/<gene>.json."""
+    from joblib import Parallel, delayed
+    genes = genes or PCORE_GENES
+    for g, n in Parallel(n_jobs=min(workers, len(genes)))(delayed(_review_job)(g, 2) for g in genes):
+        print(f"[review] {g}: {n} models", flush=True)
+    print(f"[review] -> {REVIEW_DIR}", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("stage", choices=["oob", "attribution", "table", "sankeys", "figures", "bundle", "all"])
+    ap.add_argument("stage", choices=["oob", "attribution", "table", "sankeys", "figures", "bundle", "all",
+                                      "evidence3d", "kscreen", "review"])
     ap.add_argument("--workers", type=int, default=12)
+    ap.add_argument("--genes", nargs="*", default=None, help="kscreen / review: genes (default: the 11 with P/LP)")
     ap.add_argument("--sources", nargs="*", choices=list(SOURCES) + ["attribution"],
                     help="sankeys: only these sankey sources (and/or the attribution figures)")
     a = ap.parse_args()
@@ -1053,6 +1385,12 @@ def main():
         stage_figures()
     if a.stage in ("bundle", "all"):
         stage_bundle()
+    if a.stage == "evidence3d":
+        stage_evidence_3d(a.workers)
+    if a.stage == "kscreen":
+        stage_kscreen(a.genes or None, workers=a.workers)
+    if a.stage == "review":
+        stage_review(a.genes or None, workers=a.workers)
 
 
 if __name__ == "__main__":
