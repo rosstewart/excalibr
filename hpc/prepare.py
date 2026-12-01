@@ -184,7 +184,7 @@ def _shared_data(jobs: list) -> dict | None:
         "val_variant_indices": j["val_variant_indices"],
     }
     # component_pool / staged init (opt-in, Fit._attach_pool_info): shared per bootstrap
-    for k in ("pool_cfg", "train_membership", "val_membership"):
+    for k in ("pool_cfg", "train_membership", "val_membership", "train_variant_indices"):
         if k in j:
             out[k] = j[k]
     return out
@@ -1329,6 +1329,8 @@ def _generate_bootstrap_fit_jobs(ms, dataset_label, gene, save_dir, N_BOOTSTRAPS
                 # Opt-in, approximate: only added when set.
                 if fit_options.get("component_pool", "standard") != "standard":
                     fit_kwargs["component_pool"] = fit_options["component_pool"]
+                if fit_options.get("bootstrap_strata", "sample") != "sample":
+                    fit_kwargs["bootstrap_strata"] = fit_options["bootstrap_strata"]
                 if fit_options.get("completed_moments_einsum", "exact") != "exact":
                     fit_kwargs["completed_moments_einsum"] = fit_options["completed_moments_einsum"]
                 if row_balance_dims:
@@ -2212,6 +2214,8 @@ def _fit_options(args):
             # opt-in: the key exists only when set, so default fit_options are unchanged
             **({"component_pool": args.component_pool}
                if getattr(args, "component_pool", "standard") != "standard" else {}),
+            **({"bootstrap_strata": args.bootstrap_strata}
+               if getattr(args, "bootstrap_strata", "sample") != "sample" else {}),
             **({"row_balance_beta": float(args.row_balance_beta)}
                if getattr(args, "row_balance_beta", None) is not None else {}),
             **({"gaussian_only": True} if getattr(args, "gaussian_only", False) else {})}
@@ -2515,6 +2519,8 @@ def main():
                          help="staged (EXPERIMENTAL): EM starts from 1 k-means component on "
                               "the B/LB + synonymous rows and K-1 on the P/LP rows (P/LP "
                               "padded with unlabelled low-benign-density rows when too few).")
+    p_multi.add_argument("--bootstrap-strata", "--pool-strata", dest="bootstrap_strata", default="sample",
+                         choices=["sample", "membership"], help="See `mv_all --help`.")
     p_multi.add_argument("--component-pool", default="standard", choices=["standard", "all_assayed"],
                          help="EXPERIMENTAL. all_assayed: fit the components label-free on every "
                               "assayed variant (needs --extra-sample all_assayed), then refit each "
@@ -2718,6 +2724,12 @@ def main():
                                "all_assayed sample (needed by --component-pool all_assayed).")
     p_mv_all.add_argument("--component-pool", default="standard", choices=["standard", "all_assayed"],
                           help="See `multivariate --help`.")
+    p_mv_all.add_argument("--bootstrap-strata", "--pool-strata", dest="bootstrap_strata", default="sample",
+                          choices=["sample", "membership"],
+                          help="EXPERIMENTAL, any MV fit: bootstrap strata. sample "
+                               "(default) = production's one-hot sample x pattern; membership = each "
+                               "labelled-membership combination (e.g. B/LB+population) x pattern, exact "
+                               "per-sample counts.")
     p_mv_all.add_argument("--n-bootstraps", type=int, default=1000)
     p_mv_all.add_argument("--num-fits", type=int, default=100,
                           help="Ignored when --greedy-restarts is set.")

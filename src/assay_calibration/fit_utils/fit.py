@@ -232,10 +232,11 @@ def staged_initial_params(X, membership, n_components, latent_q, rng, pathogenic
                           candidate_mask=None, outlier_quantile=10.0):
     """Staged starting point: 1 k-means component on the benign rows (B/LB +
     synonymous), K-1 on the P/LP rows. When there are fewer P/LP rows than
-    max(10, d+2) per pathogenic component, the candidate (unlabelled) rows in
-    the bottom ``outlier_quantile`` % of benign log-density (Gaussian of the
-    benign start, observed dims) are added to the P/LP rows for clustering.
-    Returns (params, info)."""
+    max(10, d+2) per pathogenic component, the shortfall is filled from the
+    candidate (unlabelled) rows in the bottom ``outlier_quantile`` % of benign
+    log-density (Gaussian of the benign start, observed dims): the ones
+    nearest a P/LP row (RMS over shared dims), so the padding stays where the
+    P/LP are and never outnumbers what is missing. Returns (params, info)."""
     from .cfusn.initializations import kmeans_init_mv
     membership = np.asarray(membership, dtype=bool)
     d = X.shape[1]
@@ -254,7 +255,18 @@ def staged_initial_params(X, membership, n_components, latent_q, rng, pathogenic
             ll = _gauss_marginal_logpdf(X[cand], mu_b, cov_b)
             ok = np.isfinite(ll)
             if ok.any():
-                take = cand[ok][ll[ok] <= np.percentile(ll[ok], outlier_quantile)]
+                low = cand[ok][ll[ok] <= np.percentile(ll[ok], outlier_quantile)]
+                Xp = X[pth]
+                dist = np.full(len(low), np.inf)
+                for i, r in enumerate(X[low]):
+                    m = ~np.isnan(r) & ~np.isnan(Xp)
+                    k = m.sum(1)
+                    dd = np.sqrt(np.where(m, (Xp - r) ** 2, 0).sum(1) / np.maximum(k, 1))
+                    dd[k == 0] = np.inf
+                    dist[i] = dd.min() if len(dd) else np.inf
+                n_add = int(need - pth.sum())
+                take = low[np.argsort(dist, kind="stable")[:n_add]]
+                take = take[np.isfinite(dist[np.argsort(dist, kind="stable")[:n_add]])]
                 P = np.vstack([P, X[take]])
                 n_aug = int(len(take))
     params = list(benign_params)
@@ -1163,6 +1175,11 @@ class Fit:
         # only, the pool column marking rows that are in no labelled sample.
         pool_cfg = membership_all = None
         _pool = kwargs.pop("component_pool", "standard") or "standard"
+        # bootstrap_strata="membership" (opt-in, any MV fit; "pool_strata" is the
+        # earlier name): resample within labelled-membership combination x pattern.
+        _bstrata = (kwargs.pop("bootstrap_strata", None) or kwargs.pop("pool_strata", None) or "sample")
+        strata_membership = (np.asarray(sample_assignments, dtype=bool)
+                             if (mv and _bstrata == "membership") else None)
         if mv and (_pool != "standard" or kwargs.get("init_strategy") == "staged"):
             membership_all = np.asarray(sample_assignments, dtype=bool)
             names = list(getattr(self.scoreset, "sample_names", []) or [])
@@ -1331,6 +1348,20 @@ class Fit:
                 ba = np.asarray(kwargs["bootstrap_assignments"], dtype=bool)[original_indices]
                 strat = makeOneHot(ba[:, ba.any(axis=0)], rng=np.random.RandomState(composition_seed))
             kwargs.pop("bootstrap_assignments", None)  # resampling only; never shipped in jobs
+            # bootstrap_strata="membership" (opt-in; default "sample" = production's
+            # one-hot sample x pattern): resample within each labelled-membership
+            # combination (e.g. "B/LB + population" is its own stratum, unlabelled
+            # variants another), x missingness pattern below -- every labelled
+            # sample keeps its exact count in every replicate, no variant is drawn
+            # twice, and the pool (all rows) is the union of these strata.
+            if strata_membership is not None and strat is sample_assignments:
+                lab_m = strata_membership[original_indices]
+                if pool_cfg is not None and pool_cfg["pool_idx"] is not None:
+                    lab_m = np.delete(lab_m, pool_cfg["pool_idx"], axis=1)
+                _, combo = np.unique(lab_m, axis=0, return_inverse=True)
+                combo = np.asarray(combo).ravel()
+                strat = np.zeros((len(combo), combo.max() + 1), dtype=bool)
+                strat[np.arange(len(combo)), combo] = True
             # uni_bootstrap_scheme (univariate only, opt-in; unset = the historical
             # sample-specific bootstrap on the fit's own samples, unchanged):
             #   "composite": resample within the (re-one-hot) bootstrap_assignments
@@ -1587,10 +1618,12 @@ class Fit:
         memb = membership_all[original_indices]
         tr = memb[train_indices]
         va = memb[val_indices] if len(val_indices) else None
+        tr_idx = original_indices[train_indices]   # scoreset rows of the replicate (with repeats)
         for job in jobs:
             job["pool_cfg"] = pool_cfg
             job["train_membership"] = tr
             job["val_membership"] = va
+            job["train_variant_indices"] = tr_idx
         return jobs
 
     @staticmethod

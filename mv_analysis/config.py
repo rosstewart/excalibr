@@ -476,8 +476,13 @@ def build_ms_for_gene_cluster(gene_set: str, gene: str, cluster_idx: int = 0,
     """
     gene_key = gene.lower() if gene_set == "labelseq" else gene.upper()
 
+    # MV_EXTRA_SAMPLE=all_assayed (opt-in): rebuild with the all-assayed extra
+    # sample, as fits made with --extra-sample all_assayed were (5 samples, the
+    # unlabelled assayed rows kept), so stored weights and out-of-bag rows match.
+    extra = os.environ.get("MV_EXTRA_SAMPLE") or None
+
     def _build():
-        ms_map = build_multiscoresets_for_gene_set(gene_set, genes=[gene])
+        ms_map = build_multiscoresets_for_gene_set(gene_set, genes=[gene], regularization_type=extra)
         ms = ms_map.get(gene_key) or ms_map.get(gene) or next(iter(ms_map.values()))
         if os.environ.get("MV_SIM_SCORES"):  # bootstrap-design simulation: swap in simulated scores
             from analysis.bootstrap_design_sim.real_scenarios import apply_hook_by_match

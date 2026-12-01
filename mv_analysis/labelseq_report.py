@@ -1382,6 +1382,46 @@ def stage_review_support(genes=None, quantile=95):
         print(f"[reviewsupport] {gene}: radius P/LP {rP:.2f}, B/LB {rB:.2f}", flush=True)
 
 
+def stage_review_unsup(genes=None, n_boot=10):
+    """Effective-control support of each review row under each model, for the
+    page's unsupported-zero rule: with component posteriors r_k(x) under the
+    mean of the P/LP, B/LB, population and synonymous weights,
+    effP(x) = sum_k r_k(x) n_P w_Pk and effB(x) = sum_k r_k(x) n_B w_Bk, the
+    expected number of P/LP (B/LB) controls in the components a variant sits
+    in. Median over the first `n_boot` bootstrap fits. Adds models[i].effP /
+    effB to REVIEW_DIR/<gene>.json (Gaussian-basis models skipped)."""
+    from mv_analysis.comparison_methods import pknn_runs as RP
+    from mv_analysis.experimental_staged_fit import _sample_log_pdfs
+    from scipy.special import logsumexp
+    genes = genes or PCORE_GENES
+    for gene in genes:
+        p = REVIEW_DIR / f"{gene}.json"
+        d = json.loads(p.read_text())
+        r = d["rows"]
+        X = np.array([[np.nan if v is None else v for v in x] for x in r["X"]], float)
+        nP, nB = int(np.sum(r["plp"])), int(np.sum(r["blb"]))
+        _, meta = RP.load_prep(f"labelseq__{gene}")
+        src = {f"standard {c}": (str(config.PAPER_RESULTS_JSON), meta["dataset_name"], c) for c in ("3c_unc", "4c_unc")}
+        src.update({n: (pth, f"{gene.upper()}_labelseq_mv", c) for n, fam, k, pth, c in _review_extra_models(gene)
+                    if fam != "gaussian basis"})
+        for m in d["models"]:
+            if m["name"] not in src:
+                continue
+            boots = _stored_boots(*src[m["name"]])[:n_boot]
+            eP, eB = [], []
+            for _, params, W in boots:
+                lp = _sample_log_pdfs(X, params)                       # (K, N)
+                w0 = np.clip(W[:4].mean(0), 1e-12, None)
+                lr = np.log(w0)[:, None] + lp
+                post = np.exp(lr - logsumexp(lr, axis=0, keepdims=True))
+                eP.append(nP * (W[0][:, None] * post).sum(0))
+                eB.append(nB * (W[1][:, None] * post).sum(0))
+            m["effP"] = [round(float(v), 2) for v in np.nanmedian(eP, 0)]
+            m["effB"] = [round(float(v), 2) for v in np.nanmedian(eB, 0)]
+        p.write_text(json.dumps(d))
+        print(f"[reviewunsup] {gene}: done", flush=True)
+
+
 def stage_review_kdiag(genes=None):
     """Label-free K diagnostics for the review models, as in MV's k_choice:
     per model, the share of bootstraps with a collapsed component (empty or
@@ -1542,7 +1582,7 @@ def stage_review(genes=None, workers=11):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("stage", choices=["oob", "attribution", "table", "sankeys", "figures", "bundle", "all",
-                                      "evidence3d", "kscreen", "review", "reviewfigs", "reviewkdiag", "reviewsupport"])
+                                      "evidence3d", "kscreen", "review", "reviewfigs", "reviewkdiag", "reviewsupport", "reviewunsup"])
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--genes", nargs="*", default=None, help="kscreen / review: genes (default: the 11 with P/LP)")
     ap.add_argument("--sources", nargs="*", choices=list(SOURCES) + ["attribution"],
@@ -1567,6 +1607,8 @@ def main():
         stage_kscreen(a.genes or None, workers=a.workers)
     if a.stage == "review":
         stage_review(a.genes or None, workers=a.workers)
+    if a.stage == "reviewunsup":
+        stage_review_unsup(a.genes or None)
     if a.stage == "reviewsupport":
         stage_review_support(a.genes or None)
     if a.stage == "reviewkdiag":

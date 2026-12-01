@@ -33,8 +33,11 @@
   stage2      Both models at the picked K, 100 bootstraps, minus SCREEN_FLAGGED and
               minus fits stage 1 already has; run it in the stage-1 output root:
               python hpc/build_v2_bundles.py stage2 <root> <strata K file> <standard K file> <stage-1 root>
-  labelseq    LABEL-seq stage 1: 11 genes with P/LP x init {kmeans, staged} x pool
-              {standard, all_assayed} x K 3..6, SQUAREM, 3 fits:
+  staged      LABEL-seq's staged all-assayed arm on the integrated MV datasets
+              (standard model), K 3..6, 50 bootstraps (stage-1 seeds), 3 fits:
+              python hpc/build_v2_bundles.py staged <root> [n_boot=50] [Ks]
+  labelseq    LABEL-seq stage 1: 11 genes with P/LP x {standard, staged all-assayed}
+              (other arms: kmeans_allassayed, staged_standard) x K 3..6, SQUAREM, 3 fits:
               python hpc/build_v2_bundles.py labelseq <root> [n_boot=50] [Ks] [arms] [genes]
   kdiag       Phase 3: component diagnostic. Every MV gene set of the paper
               (integrated, tp53, fgfr, tsc2, predictor-mv, combined) at K = 2..6,
@@ -247,6 +250,27 @@ def stage2(root, components, n_boot=100, exclude=(), have=None):
     merge(root, labels, n_boot, keep=_keep)
 
 
+# LABEL-seq's staged all-assayed arm (LABELSEQ_ARMS["staged_allassayed"]) on MV data
+# (Ross 2026-12-01). Only the integrated gene set keeps unlabelled assayed rows
+# (mv_analysis.config.GENE_SETS_SUPPORTING_ALL_ASSAYED), and the pool needs the
+# 4-sample standard model (strata have no all_assayed sample).
+STAGED_K = [3, 4, 5, 6]
+
+
+def staged(root, ks=None, n_boot=50, subruns=("integrated",)):
+    """Staged start + components fit on every assayed variant, standard model,
+    sample x pattern resampling, K 3..6, n_boot bootstraps on the stage-1 seeds,
+    3 fits, SQUAREM, tau 0.1. Conditions <root>/staged_allassayed/standard/<subrun>/tau_0.1,
+    so <root>/staged_allassayed reads like a stage-1 root for k_choice / k_review."""
+    labels = []
+    for sub in subruns:
+        lab = f"staged_allassayed/standard/{sub}"
+        prep(root / lab, ALL_SUBRUNS[sub], None, ks or STAGED_K, n_boot, LABELSEQ_ARMS["staged_allassayed"],
+             strata=False)
+        labels.append(lab)
+    merge(root, labels, n_boot)
+
+
 # Bootstrap-design simulation, Arm B (analysis/bootstrap_design_sim/real_scenarios.py):
 # the candidates compared on every simulated real dataset.
 SIM_CANDIDATES = {
@@ -333,20 +357,46 @@ LABELSEQ_ARMS = {
     "staged_allassayed": ["--init-strategy", "staged", "--extra-sample", "all_assayed",
                           "--component-pool", "all_assayed"],
 }
+LABELSEQ_DEFAULT_ARMS = ["kmeans_standard", "staged_allassayed"]  # Ross 2026-12-01: standard vs staged all-assayed only
 LABELSEQ_GENES = ["BRAF", "CRAF", "EGFR", "KRAS", "MEK1", "MEK2", "MET", "MRAS", "RET", "SHP2", "SOS1"]
 LABELSEQ_K = [3, 4, 5, 6]
 
 
-def labelseq(root, ks=None, n_boot=50, arms=None, genes=None):
-    """LABEL-seq stage 1: the 11 genes with P/LP x the 2x2 arms (LABELSEQ_ARMS)
+# Ross's tentative per-gene picks (2026-12-01, old-fitter review): (arm, K). The
+# bootstrap-strata test runs each at its K with membership-combination strata
+# + stratum_pattern resampling, paired by seed with the main grid.
+LABELSEQ_PICKS_20261201 = {
+    "BRAF": ("staged_allassayed", 4), "CRAF": ("staged_allassayed", 3), "EGFR": ("staged_allassayed", 4),
+    "KRAS": ("staged_allassayed", 5), "MEK1": ("kmeans_standard", 4), "MEK2": ("staged_allassayed", 4),
+    "MET": ("kmeans_standard", 4), "MRAS": ("staged_allassayed", 4), "RET": ("staged_allassayed", 6),
+    "SHP2": ("staged_allassayed", 4), "SOS1": ("kmeans_standard", 3)}
+LABELSEQ_STRATA_TEST = ["--bootstrap-strata", "membership", "--bootstrap-scheme", "stratum_pattern",
+                        "--bootstrap-min-cell", "5"]
+
+
+def labelseq(root, ks=None, n_boot=50, arms=None, genes=None, strata_test=None):
+    """LABEL-seq stage 1: the 11 genes with P/LP x arms (default LABELSEQ_DEFAULT_ARMS:
+    standard and staged all-assayed; the other LABELSEQ_ARMS on request)
     x K, n_boot bootstraps (seeds 0..n_boot-1), 3 fits, SQUAREM, tau 0.1,
     standard sample x pattern resampling. Conditions <root>/<arm>/labelseq/tau_0.1,
     so each <root>/<arm> reads like a stage-1 root for k_choice / k_review."""
     labels = []
-    for arm in arms or LABELSEQ_ARMS:
+    for arm in arms or LABELSEQ_DEFAULT_ARMS:
         lab = f"{arm}/labelseq"
         prep(root / lab, ["labelseq"], genes or LABELSEQ_GENES, ks or LABELSEQ_K, n_boot,
              [*LABELSEQ_ARMS[arm], "--em-accelerator", "squarem"], strata=False)
+        labels.append(lab)
+    # bootstrap-strata test: each pick at its own K (components file keyed by gene)
+    for arm in sorted({a for a, _ in (strata_test or {}).values()}):
+        import json
+        picks = {g: [k] for g, (a, k) in strata_test.items() if a == arm}
+        lab = f"{arm}_membstrata/labelseq"
+        (root / lab).parent.mkdir(parents=True, exist_ok=True)
+        cf = root / f"{arm}_membstrata_components.json"
+        cf.write_text(json.dumps(picks))
+        prep(root / lab, ["labelseq"], sorted(picks), sorted({k for v in picks.values() for k in v}), n_boot,
+             [*LABELSEQ_ARMS[arm], "--em-accelerator", "squarem", "--components-file", str(cf),
+              *LABELSEQ_STRATA_TEST], strata=False)
         labels.append(lab)
     merge(root, labels, n_boot)
 
@@ -391,13 +441,18 @@ if __name__ == "__main__":
                         have.update((cond, ds, int(seed), int(c.split("c")[0])) for c in cfgs)
         flagged = [d for v in SCREEN_FLAGGED.values() for d in v]
         stage2(root, {"strata": sys.argv[3], "standard": sys.argv[4]}, exclude=flagged, have=have)
+    elif which == "staged":
+        # staged <root> [n_bootstraps=50] [K,K,...=3,4,5,6]: staged all-assayed on the integrated MV datasets
+        a = sys.argv[3:]
+        staged(root, n_boot=int(a[0]) if a else 50, ks=[int(k) for k in a[1].split(",")] if len(a) > 1 else None)
     elif which == "labelseq":
         # labelseq <root> [n_bootstraps=50] [K,K,...=3,4,5,6] [arm,arm,...=all] [GENE,GENE,...=the 11]
         a = sys.argv[3:]
+        genes = a[3].split(",") if len(a) > 3 else None
         labelseq(root, n_boot=int(a[0]) if a else 50,
                  ks=[int(k) for k in a[1].split(",")] if len(a) > 1 else None,
-                 arms=a[2].split(",") if len(a) > 2 else None,
-                 genes=a[3].split(",") if len(a) > 3 else None)
+                 arms=a[2].split(",") if len(a) > 2 else None, genes=genes,
+                 strata_test={g: v for g, v in LABELSEQ_PICKS_20261201.items() if not genes or g in genes})
     elif which in ("production", "production_standard"):
         # production <root> <components|none> "<scheme args>" [n_bootstraps=100]
         production(root, Path(sys.argv[3]), sys.argv[4], strata=which == "production",
