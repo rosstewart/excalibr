@@ -43,11 +43,19 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+# MV_LABELSEQ_REVIEW_RUN=<stage-1 bundle root> (hpc/build_v2_bundles.py labelseq): the
+# review stages read that run's arms (<root>/<arm>/labelseq/tau_0.1) instead of the
+# archived fits + old-fitter staged fits, write to MODEL_DEV_DIR/review_<root name>/,
+# and default the fits dir and ClinVar release to the run's (its marker).
+LABELSEQ_REVIEW_RUN = os.environ.get("MV_LABELSEQ_REVIEW_RUN")
+_RUN_STD = f"{LABELSEQ_REVIEW_RUN}/kmeans_standard/labelseq/tau_0.1" if LABELSEQ_REVIEW_RUN else None
+_RUN_RELEASE = (Path(LABELSEQ_REVIEW_RUN) / "kmeans_standard/labelseq/clinvar_release.txt").read_text().strip() \
+    if LABELSEQ_REVIEW_RUN else None
 LABELSEQ_FITS_DIR = os.environ.get(
-    "MV_LABELSEQ_FITS_DIR", "/data/ross/assay_calibration/multivariate/jobs_final_tau_100b_3f_101826/final")
+    "MV_LABELSEQ_FITS_DIR", _RUN_STD or "/data/ross/assay_calibration/multivariate/jobs_final_tau_100b_3f_101826/final")
 LABELSEQ_PKNN_DIR = os.environ.get("MV_LABELSEQ_PKNN_DIR", "/data/ross/assay_calibration/multivariate/pknn_tau01_102626")
 LABELSEQ_OUTPUT_DIR = Path(os.environ.get("MV_LABELSEQ_OUTPUT_DIR", "/data/ross/assay_calibration/labelseq/mv_outputs"))
-LABELSEQ_CLINVAR_RELEASE = os.environ.get("MV_LABELSEQ_CLINVAR_RELEASE", "2026")
+LABELSEQ_CLINVAR_RELEASE = os.environ.get("MV_LABELSEQ_CLINVAR_RELEASE", _RUN_RELEASE or "2026")
 
 if "mv_analysis.config" in sys.modules:
     raise RuntimeError("mv_analysis.labelseq_report sets the run's paths before mv_analysis.config is imported; "
@@ -1229,8 +1237,12 @@ def stage_kscreen(genes=None, workers=6):
     print(f"[kscreen] -> {out}", flush=True)
 
 
-REVIEW_DIR = MODEL_DEV_DIR / "review"
+REVIEW_DIR = MODEL_DEV_DIR / (f"review_{Path(LABELSEQ_REVIEW_RUN).name}" if LABELSEQ_REVIEW_RUN else "review")
 REVIEW_PERCENTILES = (5, 10, 15, 20, 25, 30, 35, 40, 45, 50)
+# stage-1 run arms: (arm directory, review family); the strata-test arms hold each
+# gene's pick at its own K with membership-combination strata (paired seeds)
+REVIEW_RUN_ARMS = (("kmeans_standard", "standard"), ("staged_allassayed", "staged all-assayed"),
+                   ("kmeans_standard_membstrata", "strata test"), ("staged_allassayed_membstrata", "strata test"))
 
 
 def _stored_boots(path, dataset, cfg):
@@ -1272,6 +1284,74 @@ def _review_extra_models(gene):
     return [e for e in extra if Path(e[3]).exists()]
 
 
+def _run_specs(gene):
+    """Review models of the stage-1 run (MV_LABELSEQ_REVIEW_RUN): dicts with name,
+    family, K, path (results JSON), dsn (dataset key), cfg, pool (all-assayed
+    component pool: score on the all-assayed rows), cond (condition dir).
+    Names: "standard <K>c_unc", "staged K<K>", "<base> · membership strata"."""
+    import gzip
+    out = []
+    dsn = f"{gene}_labelseq_mv"
+    for arm, fam in REVIEW_RUN_ARMS:
+        cond = Path(LABELSEQ_REVIEW_RUN) / arm / "labelseq" / "tau_0.1"
+        path = cond / "bootstrap_results.json.gz"
+        if not path.exists():
+            continue
+        with gzip.open(path, "rt") as f:
+            boots = json.load(f).get(dsn, {})
+        cfgs = sorted({c for e in boots.values() for c in e}, key=lambda c: int(c.split("c_")[0]))
+        pool = arm.startswith("staged")
+        for c in cfgs:
+            k = int(c.split("c_")[0])
+            base = f"staged K{k}" if pool else f"standard {c}"
+            out.append(dict(name=base if fam != "strata test" else f"{base} · membership strata", family=fam, K=k,
+                            path=str(path), dsn=dsn, cfg=c, pool=pool, cond=str(cond)))
+    return out
+
+
+def _run_ms(gene, meta, results_json, pool):
+    """The scoreset a stage-1 run fit was made on: the standard rows, or with
+    pool=True every assayed variant with the all-assayed extra sample (after
+    any phenotype samples), as prepare.py built it -- so stored weights and
+    out-of-bag rows line up."""
+    old = os.environ.get("MV_EXTRA_SAMPLE")
+    if pool:
+        os.environ["MV_EXTRA_SAMPLE"] = "all_assayed"
+    else:
+        os.environ.pop("MV_EXTRA_SAMPLE", None)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return config.build_ms_for_gene_cluster("labelseq", gene, cluster_idx=meta["cluster_idx"],
+                                                    results_json=results_json)
+    finally:
+        if old is None:
+            os.environ.pop("MV_EXTRA_SAMPLE", None)
+        else:
+            os.environ["MV_EXTRA_SAMPLE"] = old
+
+
+def _run_analyses(gene, meta, workers=2):
+    """{spec name: (spec, analysis result, ms)} for every stage-1 run model of
+    one gene; one analysis per results file (it scores every config in it)."""
+    from mv_analysis.gene_performance_scatter import fast_results_json
+    from mv_analysis.mv_cockpit import DEFAULT_RUN_KWARGS
+    from src.assay_calibration.multivariate_analysis.gene_set_analysis import build_gene_set_analysis
+    out, done = {}, {}
+    for s in _run_specs(gene):
+        key = s["path"]
+        if key not in done:
+            ms = _run_ms(gene, meta, s["path"], s["pool"])
+            with contextlib.redirect_stdout(io.StringIO()):
+                a = build_gene_set_analysis(ms, gene, s["path"], dataset_name=s["dsn"], gene_set="labelseq")
+                with fast_results_json(s["path"]):
+                    a.run(partial_pattern_mode="trust_global", n_jobs=workers, **DEFAULT_RUN_KWARGS)
+            done[key] = (a, ms)
+        a, ms = done[key]
+        if a.results.get(s["cfg"]) is not None:
+            out[s["name"]] = (s, a, ms)
+    return out
+
+
 def review_fig_slug(name):
     """File stem for a review model's fit figure (matches the page's JS)."""
     return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
@@ -1299,22 +1379,32 @@ def _review_fig_job(gene, models=None, workers=4):
     _, meta = RP.load_prep(f"labelseq__{gene}")
     rj = config.PAPER_RESULTS_JSON
     todo = []
-    with contextlib.redirect_stdout(io.StringIO()):
-        ms = config.build_ms_for_gene_cluster("labelseq", gene, cluster_idx=meta["cluster_idx"], results_json=rj)
-        m_s = config.build_multiscoresets_for_gene_set("labelseq", genes=[gene], regularization_type="all_assayed")
-    ms_s = m_s.get(gene) or next(iter(m_s.values()))
-    todo = [(f"standard {c}", ms, rj, meta["dataset_name"], c) for c in ("3c_unc", "4c_unc")]
-    todo += [(n, ms_s, p, f"{gene.upper()}_labelseq_mv", c) for n, _, _, p, c in _review_extra_models(gene)]
-    done = []
+    if LABELSEQ_REVIEW_RUN:
+        specs = [s for s in _run_specs(gene)
+                 if not (models and s["name"] not in models) and not (out / f"{review_fig_slug(s['name'])}.webp").exists()]
+        mss = {pool: _run_ms(gene, meta, next(s["path"] for s in specs if s["pool"] == pool), pool)
+               for pool in {s["pool"] for s in specs}}
+        todo = [(s["name"], mss[s["pool"]], s["path"], s["dsn"], s["cfg"]) for s in specs]
+    else:
+        with contextlib.redirect_stdout(io.StringIO()):
+            ms = config.build_ms_for_gene_cluster("labelseq", gene, cluster_idx=meta["cluster_idx"], results_json=rj)
+            m_s = config.build_multiscoresets_for_gene_set("labelseq", genes=[gene], regularization_type="all_assayed")
+        ms_s = m_s.get(gene) or next(iter(m_s.values()))
+        todo = [(f"standard {c}", ms, rj, meta["dataset_name"], c) for c in ("3c_unc", "4c_unc")]
+        todo += [(n, ms_s, p, f"{gene.upper()}_labelseq_mv", c) for n, _, _, p, c in _review_extra_models(gene)]
+    done, cache = [], {}
     for name, m, path, dsn, cfg in todo:
         dest = out / f"{review_fig_slug(name)}.webp"
         if (models and name not in models) or dest.exists():
             continue
         t = time.time()
         with contextlib.redirect_stdout(io.StringIO()):
-            a = build_gene_set_analysis(m, gene, path, dataset_name=dsn, gene_set="labelseq")
-            with fast_results_json(path):
-                a.run(partial_pattern_mode="trust_global", n_jobs=workers, **DEFAULT_RUN_KWARGS)
+            if (id(m), path) not in cache:  # one analysis per results file and scoreset (all its configs)
+                a = build_gene_set_analysis(m, gene, path, dataset_name=dsn, gene_set="labelseq")
+                with fast_results_json(path):
+                    a.run(partial_pattern_mode="trust_global", n_jobs=workers, **DEFAULT_RUN_KWARGS)
+                cache = {(id(m), path): a}
+            a = cache[(id(m), path)]
             if a.results.get(cfg) is None:
                 continue
             generate_gene_report(a, gene.upper(), str(tmp), configs=[cfg], cache_dir=False)
@@ -1436,9 +1526,21 @@ def stage_review_kdiag(genes=None):
     with gzip.open(config.PAPER_RESULTS_JSON, "rt") as f:
         prod = json.load(f)
     out = {}
+    raw = {}
     for gene in genes:
         rows = []  # (family, name, seed, val_ll, collapsed)
-        P = prod.get(f"{gene}_labelseq_mv", {})
+        if LABELSEQ_REVIEW_RUN:  # stage-1 run: production layout in every arm
+            for s in _run_specs(gene):
+                if s["path"] not in raw:
+                    with gzip.open(s["path"], "rt") as f:
+                        raw = {s["path"]: json.load(f)}
+                for b, by_cfg in raw[s["path"]].get(s["dsn"], {}).items():
+                    rec = by_cfg.get(s["cfg"])
+                    if isinstance(rec, dict) and "fit" in rec:
+                        e, sp, _, _ = collapse_signals(rec["fit"])
+                        fam = s["family"] if s["family"] != "strata test" else s["name"]
+                        rows.append((fam, s["name"], str(b), rec.get("val_ll"), e > 0, sp > 0))
+        P = {} if LABELSEQ_REVIEW_RUN else prod.get(f"{gene}_labelseq_mv", {})
         # production layout: {ds: {seed: {cfg: {fit, val_ll, ...}}}}
         for b, by_cfg in P.items():
             for cfg, rec in by_cfg.items():
@@ -1446,7 +1548,7 @@ def stage_review_kdiag(genes=None):
                     continue
                 e, s, _, _ = collapse_signals(rec["fit"])
                 rows.append(("standard", f"standard {cfg}", str(b), rec.get("val_ll"), e > 0, s > 0))
-        for name, fam, k, path, cfg in _review_extra_models(gene):
+        for name, fam, k, path, cfg in ([] if LABELSEQ_REVIEW_RUN else _review_extra_models(gene)):
             if fam == "gaussian basis":
                 continue
             with gzip.open(path, "rt") as f:
@@ -1496,13 +1598,23 @@ def _review_gene(gene, workers=2):
     warnings.filterwarnings("ignore")
     d, meta = RP.load_prep(f"labelseq__{gene}")
     rj = config.PAPER_RESULTS_JSON
-    with contextlib.redirect_stdout(io.StringIO()):
-        ms = config.build_ms_for_gene_cluster("labelseq", gene, cluster_idx=meta["cluster_idx"], results_json=rj)
-        an = build_gene_set_analysis(ms, gene, rj, dataset_name=meta["dataset_name"], gene_set="labelseq")
-        with fast_results_json(rj):
-            an.run(partial_pattern_mode="trust_global", n_jobs=workers, **DEFAULT_RUN_KWARGS)
-        m_s = config.build_multiscoresets_for_gene_set("labelseq", genes=[gene], regularization_type="all_assayed")
-    ms_s = m_s.get(gene) or next(iter(m_s.values()))
+    if LABELSEQ_REVIEW_RUN:
+        run = _run_analyses(gene, meta, workers)
+        ms = next((m for s, _, m in run.values() if not s["pool"]), None)
+        ms_s = next((m for s, _, m in run.values() if s["pool"]), None)
+        # a run with one model per gene (labelseq_tier bundles) has only one arm's
+        # scoreset: rebuild the other from the same stored fit
+        any_path = next(iter(run.values()))[0]["path"]
+        ms = ms if ms is not None else _run_ms(gene, meta, any_path, False)
+        ms_s = ms_s if ms_s is not None else _run_ms(gene, meta, any_path, True)
+    else:
+        with contextlib.redirect_stdout(io.StringIO()):
+            ms = config.build_ms_for_gene_cluster("labelseq", gene, cluster_idx=meta["cluster_idx"], results_json=rj)
+            an = build_gene_set_analysis(ms, gene, rj, dataset_name=meta["dataset_name"], gene_set="labelseq")
+            with fast_results_json(rj):
+                an.run(partial_pattern_mode="trust_global", n_jobs=workers, **DEFAULT_RUN_KWARGS)
+            m_s = config.build_multiscoresets_for_gene_set("labelseq", genes=[gene], regularization_type="all_assayed")
+        ms_s = m_s.get(gene) or next(iter(m_s.values()))
     ids = [str(v) for v in ms.kept_variants]
     pos = {str(v): i for i, v in enumerate(ms_s.kept_variants)}
     take = np.array([pos.get(v, -1) for v in ids])
@@ -1512,9 +1624,13 @@ def _review_gene(gene, workers=2):
     label = np.full(len(ids), -1)
     label[np.flatnonzero(ev)] = lab
     names = [B.readout_name(n) for n in ms.dataset_names]
-    models = [(f"standard {c}", "standard", int(c.split("c_")[0]), c == meta["config"], an.results[c], rj,
-               meta["dataset_name"], c, None) for c in an.results if an.results[c] is not None]
-    for name, fam, k, path, cfg in _review_extra_models(gene):
+    if LABELSEQ_REVIEW_RUN:
+        models = [(n, s["family"], s["K"], False, a.results[s["cfg"]], s["path"], s["dsn"], s["cfg"],
+                   take if s["pool"] else None) for n, (s, a, _) in run.items()]
+    else:
+        models = [(f"standard {c}", "standard", int(c.split("c_")[0]), c == meta["config"], an.results[c], rj,
+                   meta["dataset_name"], c, None) for c in an.results if an.results[c] is not None]
+    for name, fam, k, path, cfg in ([] if LABELSEQ_REVIEW_RUN else _review_extra_models(gene)):
         if not Path(path).exists():
             continue
         with contextlib.redirect_stdout(io.StringIO()):
@@ -1544,9 +1660,20 @@ def _review_gene(gene, workers=2):
                                       w_gnomad=round(float(W[2, c]), 4), w_syn=round(float(W[3, c]), 4) if len(W) > 3 else None,
                                       w_benign=round(float(wb[c]), 4)))
                 means.append([b, c] + np.round(mu, 4).tolist())
-        out_models.append(dict(name=name, family=fam, K=k, used=bool(used), points=pts, components=comps,
-                               component_means=means, median_prior=round(float(r["median_prior"]), 4),
-                               n_boots=len(boots)))
+        rec = dict(name=name, family=fam, K=k, used=bool(used), points=pts, components=comps,
+                   component_means=means, median_prior=round(float(r["median_prior"]), 4), n_boots=len(boots))
+        if LABELSEQ_REVIEW_RUN:
+            # out-of-bag p5/p95 points per control (bootscheme_compare score), on the review rows
+            f = Path(run[name][0]["cond"]) / "bootscheme_oob.csv"
+            if f.exists():
+                o = pd.read_csv(f).query("dataset == @dsn and config == @cfg")
+                n_rows = len(ms_s.kept_variants) if idx is not None else len(ids)
+                v = np.full(n_rows, np.nan)
+                v[o.row.to_numpy(int)] = o.points.to_numpy(float)
+                if idx is not None:
+                    v = np.where(idx >= 0, v[np.maximum(idx, 0)], np.nan)
+                rec["oob"] = [None if not np.isfinite(x) else int(x) for x in v]
+        out_models.append(rec)
     rows = dict(id=[i.split(":")[-1].strip("',()") for i in ids], X=[[None if np.isnan(v) else round(float(v), 4)
                                                                         for v in x] for x in X],
                 plp=sa[:, 0].astype(int).tolist(), blb=sa[:, 1].astype(int).tolist(),
@@ -1579,10 +1706,155 @@ def stage_review(genes=None, workers=11):
     print(f"[review] -> {REVIEW_DIR}", flush=True)
 
 
+# ---------------------------------------------------------------------------
+# Per-bootstrap model choice by held-out likelihood vs the picks (Ross 2026-12-03;
+# shared helpers in mv_analysis/bootstrap_select.py, MV's within-family version in
+# mv_analysis/bootstrap_model_choice.py)
+# ARCHIVED (Ross 2026-12-03): per-dataset model selection kept; per-bootstrap
+# choice weakened evidence for 7/11 genes. Outputs in
+# model_dev/archive_bootsel_stage1_120326/; kept runnable for reference.
+# ---------------------------------------------------------------------------
+
+# Ross's stage-1 picks (page db, 2026-12-02): (arm, K)
+BOOTSEL_PICKS = {"braf": ("std", 6), "craf": ("stg", 3), "egfr": ("stg", 4), "kras": ("stg", 3), "mek1": ("std", 4),
+                 "mek2": ("std", 3), "met": ("std", 4), "mras": ("stg", 4), "ret": ("stg", 6), "shp2": ("std", 6),
+                 "sos1": ("std", 3)}
+BOOTSEL_ARMS = {"std": "kmeans_standard", "stg": "staged_allassayed"}
+BOOTSEL_CONFIGS = ("pick", "bestll_std", "bestll_stg", "bestll_x", "meanll_x")
+
+
+def _bootsel_dir():
+    return MODEL_DEV_DIR / f"bootsel_{Path(LABELSEQ_REVIEW_RUN).name}"
+
+
+def _bootsel_splits():
+    """{(arm, dataset, seed): (held-out rows, their one-hot sample column)} of
+    the run's two arms, read once from its job pickles (cached)."""
+    import pickle
+    from mv_analysis import bootstrap_select as BS
+    f = _bootsel_dir() / "splits.pkl"
+    if f.exists():
+        return pickle.loads(f.read_bytes())
+    conds = {f"{a}/labelseq/tau_0.1": k for k, a in BOOTSEL_ARMS.items()}
+    out = {}
+    for g in PCORE_GENES:
+        for (cond, seed), (rows, s, _) in BS.job_heldout(Path(LABELSEQ_REVIEW_RUN) / "jobs", f"{g}_labelseq_mv",
+                                                         set(conds)).items():
+            out[(conds[cond], g, seed)] = (rows, s)
+        print(f"[bootsel] splits {g}", flush=True)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_bytes(pickle.dumps(out))
+    return out
+
+
+def _bootsel_gene(gene, splits, workers=4):
+    """Choices, common held-out scores, merged results file and in-sample
+    points per config for one gene (all candidates standard-shaped, scored on
+    the standard rows)."""
+    import gzip
+    from mv_analysis import bootstrap_select as BS
+    from mv_analysis.comparison_methods import pknn_runs as RP
+    from mv_analysis.gene_performance_scatter import fast_results_json
+    from mv_analysis.mv_cockpit import DEFAULT_RUN_KWARGS
+    from mv_analysis.report import _eval_labels
+    from src.assay_calibration.multivariate_analysis.gene_set_analysis import build_gene_set_analysis
+    warnings.filterwarnings("ignore")
+    _, meta = RP.load_prep(f"labelseq__{gene}")
+    dsn = f"{gene}_labelseq_mv"
+    path = {k: Path(LABELSEQ_REVIEW_RUN) / a / "labelseq" / "tau_0.1" / "bootstrap_results.json.gz"
+            for k, a in BOOTSEL_ARMS.items()}
+    ms = _run_ms(gene, meta, str(path["std"]), False)
+    ms_s = _run_ms(gene, meta, str(path["stg"]), True)
+    pos = {str(v): i for i, v in enumerate(ms.kept_variants)}
+    pool2std = np.array([pos.get(str(v), -1) for v in ms_s.kept_variants])
+    res = {}
+    for k, p in path.items():
+        with gzip.open(p, "rt") as f:
+            res[k] = json.load(f)[dsn]
+    X = np.asarray(ms.scores, float)
+    pick = f"{BOOTSEL_PICKS[gene][0]}__{BOOTSEL_PICKS[gene][1]}c_unc"
+    seeds = sorted(set(map(int, res["std"])) & set(map(int, res["stg"])))
+    table, cands_by_seed = [], {}
+    for seed in seeds:
+        vs, ss = splits[("std", gene, seed)]
+        vp, _ = splits[("stg", gene, seed)]
+        vp = pool2std[vp]
+        rows, S = BS.common_heldout_rows({"std": (vs, ss), "stg": (vp[vp >= 0], None)}, "std")
+        cands = {}
+        for k in ("std", "stg"):
+            for cfg, e in (res[k].get(str(seed)) or {}).items():
+                if e and e.get("val_ll") is not None and np.isfinite(e["val_ll"]):
+                    cands[f"{k}__{cfg}"] = BS.as_standard_fit(e)
+        for name, e in cands.items():
+            table.append(dict(seed=seed, model=name, arm=name[:3], K=int(name.split("__")[1].split("c")[0]),
+                              val_ll=float(e["val_ll"]), val_x=BS.heldout_ll(e, X[rows], S), n_common=len(rows)))
+        cands_by_seed[seed] = cands
+    T = pd.DataFrame(table)
+    ok = T.dropna(subset=["val_x"])
+    n_seed = ok.groupby("model").seed.nunique()
+    meanx = ok.groupby("model").val_x.mean()
+    meanll_x = meanx[n_seed >= 0.9 * n_seed.max()].idxmax()
+    merged, choice = {}, []
+    for seed, cands in cands_by_seed.items():
+        t = T[T.seed == seed]
+        row = {"seed": seed}
+        for name, sub, col in (("bestll_std", t[t.arm == "std"], "val_ll"), ("bestll_stg", t[t.arm == "stg"], "val_ll"),
+                               ("bestll_x", t.dropna(subset=["val_x"]), "val_x")):
+            row[name] = sub.loc[sub[col].idxmax(), "model"] if len(sub) else None
+        row["pick"] = pick if pick in cands else None
+        row["meanll_x"] = meanll_x if meanll_x in cands else None
+        merged[str(seed)] = {c: cands[row[c]] for c in BOOTSEL_CONFIGS if row.get(c)}
+        choice.append(row)
+    C = pd.DataFrame(choice)
+    out = _bootsel_dir()
+    mp = BS.write_merged(out / "merged" / f"{gene}.json.gz", dsn, merged)
+    with contextlib.redirect_stdout(io.StringIO()):
+        an = build_gene_set_analysis(ms, gene, str(mp), dataset_name=dsn, gene_set="labelseq")
+        with fast_results_json(str(mp)):
+            an.run(partial_pattern_mode="trust_global", n_jobs=workers, **DEFAULT_RUN_KWARGS)
+    ev, lab = _eval_labels(ms, 0, 1, "labelseq")
+    label = np.full(len(X), -1)
+    label[np.flatnonzero(ev)] = lab
+    pts = {c: [None if not np.isfinite(v) else int(v) for v in _points_at_percentile(an.results[c], 5)]
+           for c in BOOTSEL_CONFIGS if an.results.get(c) is not None}
+    rec = dict(gene=gene.upper(), pick=pick, meanll_x=meanll_x, label=label.tolist(),
+               n_readouts=(~np.isnan(X)).sum(1).astype(int).tolist(), points=pts,
+               median_prior={c: float(an.results[c]["median_prior"]) for c in pts},
+               choices=C.to_dict("records"), n_common_median=float(T.groupby("seed").n_common.first().median()))
+    T.to_csv(out / f"{gene}_val.csv", index=False)
+    (out / f"{gene}.json").write_text(json.dumps(rec, separators=(",", ":")))
+    return gene, C
+
+
+def stage_bootsel(genes=None, workers=11):
+    """Per-bootstrap model choice by held-out likelihood vs the picks, on the
+    review run (MV_LABELSEQ_REVIEW_RUN, both arms, K 3-6) -> MODEL_DEV_DIR/
+    bootsel_<run>/: merged results files (merged/<gene>.json.gz; never in the
+    fit roots), per-gene choices + common held-out scores (<gene>_val.csv) and
+    in-sample p5/p95 points per config (<gene>.json). Configs:
+      pick        Ross's stage-1 pick
+      bestll_std  per bootstrap, the standard fit (K 3-6) with the highest stored val_ll
+      bestll_stg  per bootstrap, the staged fit (K 3-6) with the highest stored val_ll
+                  (label-free pool likelihood)
+      bestll_x    per bootstrap, the best of all 8 by the common held-out score
+                  (bootstrap_select: labelled rows held out in both arms, each
+                  row under its own sample's weights; staged fits trimmed)
+      meanll_x    the single model with the best mean common score
+    """
+    from joblib import Parallel, delayed
+    if not LABELSEQ_REVIEW_RUN:
+        raise SystemExit("bootsel needs MV_LABELSEQ_REVIEW_RUN=<run root with kmeans_standard + staged_allassayed>")
+    genes = genes or PCORE_GENES
+    splits = _bootsel_splits()
+    for g, C in Parallel(n_jobs=min(workers, len(genes)))(delayed(_bootsel_gene)(g, splits, 2) for g in genes):
+        print(f"[bootsel] {g}: bestll_x picks {C.bestll_x.value_counts().to_dict()}", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("stage", choices=["oob", "attribution", "table", "sankeys", "figures", "bundle", "all",
-                                      "evidence3d", "kscreen", "review", "reviewfigs", "reviewkdiag", "reviewsupport", "reviewunsup"])
+                                      "evidence3d", "kscreen", "review", "reviewfigs", "reviewkdiag", "reviewsupport", "reviewunsup",
+                                      "bootsel"])
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--genes", nargs="*", default=None, help="kscreen / review: genes (default: the 11 with P/LP)")
     ap.add_argument("--sources", nargs="*", choices=list(SOURCES) + ["attribution"],
@@ -1615,6 +1887,8 @@ def main():
         stage_review_kdiag(a.genes or None)
     if a.stage == "reviewfigs":
         stage_review_figs(a.genes or None, workers=a.workers)
+    if a.stage == "bootsel":
+        stage_bootsel(a.genes or None, workers=a.workers)
 
 
 if __name__ == "__main__":

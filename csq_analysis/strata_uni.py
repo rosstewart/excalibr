@@ -89,6 +89,9 @@ EXTREME = dict(keep_extreme=True)
 ARMS = {
     # consequence-agnostic: ExCALIBR-equivalent composites
     "pool": (_pred(), None),
+    # pooled P/LP and benign reference with the gnomAD missense prior: separates the prior's effect (pool ->
+    # pool_gmis) from the P/LP composition's (pool_gmis -> mis_Ball) for missense evidence (2026-12-02)
+    "pool_gmis": (_pred(g=_csq("missense")), None),
     # missense arm (user spec): missense P/LP vs missense B/LB, missense prior
     "mis": (_pred(P=_csq("missense"), B=_csq("missense"), g=_csq("missense")), "benign"),
     # missense benign-reference variants
@@ -96,6 +99,15 @@ ARMS = {
     "mis_Bmis_syn": (_pred(P=_csq("missense"), B=_csq("missense"), g=_csq("missense")), "avg"),
     "mis_Ball_syn": (_pred(P=_csq("missense"), g=_csq("missense")), "avg"),
     "mis_proxy": (_pred(P=_csq("missense"), B="proxy", g=_csq("missense")), "benign"),
+    # benign-reference options (Ross 2026-12-02), missense P/LP or pooled P/LP, gnomAD missense prior:
+    # synonymous only (not splice-flagged, any label but P/LP), all B/LB without synonymous, and the B/LB-missense
+    # variants for pooled P/LP
+    "mis_syn": (_pred(P=_csq("missense"), B=NONE, g=_csq("missense")), "synonymous"),
+    "mis_Ball_b": (_pred(P=_csq("missense"), g=_csq("missense"), s=NONE), "benign"),
+    "pool_gmis_Bmis": (_pred(B=_csq("missense"), g=_csq("missense")), "benign"),
+    "pool_gmis_Bmis_syn": (_pred(B=_csq("missense"), g=_csq("missense")), "avg"),
+    "pool_gmis_syn": (_pred(B=NONE, g=_csq("missense")), "synonymous"),
+    "pool_gmis_Ball_b": (_pred(g=_csq("missense"), s=NONE), "benign"),
     # missense prior variants
     "mis_gall": (_pred(P=_csq("missense"), B=_csq("missense")), "benign"),
     "mis_gassayed": (_pred(P=_csq("missense"), B=_csq("missense"), g=_csq("missense")), "benign", ASSAYED),
@@ -215,10 +227,14 @@ def compose(fit_record, M):
 
 
 def arm_scoreset(us, arm):
-    """(BasicScoreset, row index, roles kept) for an arm: rows of any non-empty composite, columns = the non-empty
-    composites only (process_component_fits indexes fit weights by sample-name position, while
-    BasicScoreset.sample_assignments drops empty columns, so empty composites must not be columns at all).
-    Compose the fit weights with composition(arm)[rows of the kept roles]."""
+    """(BasicScoreset, row index, roles kept) for an arm: rows of any non-empty composite; columns = all four standard
+    samples (P, B, g, s) in order, empty ones as all-False columns, exactly like the production Scoreset.
+    process_component_fits finds each sample by name, skips empty columns, and shifts the later indices down past
+    each empty standard column to index the fit weights, which cover the non-empty columns only (as does
+    BasicScoreset.sample_assignments). Compose the fit weights with composition(arm)[rows of the kept roles].
+    Fixed 2026-12-02: the columns used to be the non-empty composites only, so an arm with no B/LB composite (e.g.
+    `mis` in a dataset without B/LB missense) had its indices shifted twice (gnomAD read as P/LP, synonymous as
+    gnomAD)."""
     from src.assay_calibration.data_utils.dataset import BasicScoreset
     r = us.rows
     recs = r.to_dict("records")
@@ -228,6 +244,5 @@ def arm_scoreset(us, arm):
         mask[:, i] = [_role_in(arm, rr, f, fitted=bool(fi)) for f, fi in zip(recs, fitted)]
     roles = [i for i in range(len(ROLES)) if mask[:, i].any()]
     keep = mask[:, roles].any(1)
-    ss = BasicScoreset(r.score.to_numpy(float)[keep], mask[keep][:, roles],
-                       sample_names=[ROLE_NAMES[ROLES[i]] for i in roles])
+    ss = BasicScoreset(r.score.to_numpy(float)[keep], mask[keep], sample_names=[ROLE_NAMES[x] for x in ROLES])
     return ss, np.flatnonzero(keep), roles

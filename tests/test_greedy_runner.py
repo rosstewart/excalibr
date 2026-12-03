@@ -114,6 +114,66 @@ def test_greedy_saves_every_bootstrap(tmp_path, monkeypatch, device):
             assert got == _expected_ll(bs, K)
 
 
+class _Kill(BaseException):
+    """Stands in for SIGKILL: not an Exception, so nothing in the runner catches it."""
+
+
+def _outputs(root):
+    d = root / "D_mv"
+    out = {}
+    for bs in range(4):
+        best = pickle.load(open(d / f"bootstrap_{bs}_best_fits.pkl", "rb"))
+        stats = json.loads((d / f"bootstrap_{bs}_restart_stats.json").read_text())
+        lls = json.loads((d / f"bootstrap_{bs}_restart_val_ll.json").read_text())
+        keys = [(r["label"], r["fit_idx"]) for r in stats]
+        assert len(keys) == len(set(keys)), "duplicate restart rows"
+        out[bs] = (best, sorted((r["label"], r["fit_idx"], r["val_ll"]) for r in stats),
+                   sorted((e["label"], e["fit_idx"], e["val_ll"]) for e in lls))
+    assert not list(d.glob("bootstrap_*_journal.pkl")), "journal left after the bootstrap was saved"
+    return out
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+@pytest.mark.parametrize("kills", [(1,), (7,), (40,), (3, 11, 25), (60, 1, 1, 90)])
+def test_greedy_resumes_after_kill(tmp_path, monkeypatch, capsys, device, kills):
+    """Killed just before its n-th atomic write (journal or result file), any
+    number of times, the task resumes from the fit journal and saves exactly
+    what an uninterrupted run saves."""
+    monkeypatch.setenv("EXCALIBR_SAVE_RESTART_LL", "1")
+    monkeypatch.setenv("SLURM_CPUS_PER_TASK", "2")
+    monkeypatch.setattr(rat.Fit, "execute_fit_job", staticmethod(_fake_execute))
+    import src.assay_calibration.fit_utils.jax_batch.interop as interop
+    monkeypatch.setattr(interop, "run_gpu", _fake_run_gpu, raising=False)
+    ref = _make_run(tmp_path / "ref")
+    rat.run_array_task(str(ref), 0, device=device, gpu_init="cpu")
+
+    root = _make_run(tmp_path / "killed")
+    capsys.readouterr()
+    real_write = rat._atomic_write
+    n_killed = 0
+    for n in kills:
+        calls = {"n": 0}
+
+        def _write(path, data, _n=n):
+            calls["n"] += 1
+            if calls["n"] == _n:
+                raise _Kill()
+            real_write(path, data)
+        monkeypatch.setattr(rat, "_atomic_write", _write)
+        try:
+            rat.run_array_task(str(root), 0, device=device, gpu_init="cpu")
+        except _Kill:
+            n_killed += 1
+    monkeypatch.setattr(rat, "_atomic_write", real_write)
+    rat.run_array_task(str(root), 0, device=device, gpu_init="cpu")
+    assert n_killed >= 1
+    # a run after a kill picked up journaled fits instead of refitting
+    # everything (a single kill before the very first write leaves nothing)
+    if kills != (1,):
+        assert "Resuming from fit journals" in capsys.readouterr().out
+    assert _outputs(root) == _outputs(ref)
+
+
 def test_greedy_gpu_rejects_gpu_init(tmp_path, monkeypatch):
     root = _make_run(tmp_path / "g")
     with pytest.raises(ValueError):

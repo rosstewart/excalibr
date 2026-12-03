@@ -25,6 +25,10 @@ Experiments (design(); frozen with the git hash in bundle.json):
     SF  minimum n: missense P/LP x missense B/LB counts
     SG  (opt-in, not in EXPERIMENTS) severity direction: PTVs LESS severe than missense (ptv_loc < 1, e.g. dominant-
         negative missense), the direction where pooling can overstate missense pathogenic evidence; SA has only > 1
+    SX  (opt-in) crossed design for LR- and posterior-level targets: true missense prior 0.03-0.6 (every other
+        experiment has 0.097) x detection, PTV severity and benign-missense shift (each in both directions), plus a
+        seeded space-filling block over all generative factors incl. skew-normal classes (fit with skew-normal
+        components), label noise, assay type, control mix and size
 
     python -m csq_analysis.sim make <out_dir> [--reps 20] [--B 50] [--R 8] [--experiments SA,SB,...]
                                     [--arms pool,mis_Ball] [--mappings tavtigian] [--no-std] [--variants]
@@ -81,6 +85,86 @@ def _blb(n_mis, n_syn=55):
                                                   PTV=0.0))
 
 
+SX_PRIORS = (0.02, 0.09, 0.2, 0.3, 0.45, 0.6)      # protein-pathogenic missense share (true prior adds splicing)
+SX_DETECTION = {"mis_less": (0.5, 0.95), "mis_mild_less": (0.8, 0.95), "similar": (0.95, 0.95),
+                "mis_more": (0.95, 0.5)}           # (missense measured share g, PTV LoF share tau)
+SX_LHS_N, SX_LHS_SEED = 150, 20261203
+
+
+def _design_sx():
+    """SX (opt-in): crossed design over the true missense prior, for LR- and posterior-level targets. Every earlier
+    experiment has a true missense prior of 0.097; here it varies 0.03-0.6, crossed with detection (both directions),
+    PTV severity (both directions) and the benign-missense shift (both directions), plus a seeded space-filling block
+    over every generative factor (prior, detection, severity, shift, kappa, size, label noise, skew-normal classes,
+    assay type, control mix, hypomorphs, B/LB-missense count)."""
+    out = []
+    pp = lambda p: dict(missense=p)                                             # noqa: E731
+    # 1. prior x detection x size
+    for p, (g, tau), size in itertools.product(SX_PRIORS, SX_DETECTION.values(), ("mid", "large")):
+        out.append(_cell("SX", size, kappa=3.5, pi_prot=pp(p), mis_mech=_mis_mech(g), tau_ptv=tau))
+    # 2. prior x PTV severity (PTVs less severe 0.5 / 0.75, more severe 1.5)
+    for p, loc in itertools.product(SX_PRIORS, (0.5, 0.75, 1.5)):
+        out.append(_cell("SX", "mid", kappa=3.5, pi_prot=pp(p), mis_mech=_mis_mech(0.8), ptv_loc=loc))
+    # 3. prior x benign-missense shift (toward abnormal > 0, toward normal < 0), 30 missense B/LB
+    for p, dl in itertools.product(SX_PRIORS, (-0.6, -0.3, 0.0, 0.3, 0.6)):
+        out.append(_cell("SX", "mid", kappa=3.5, pi_prot=pp(p), mis_mech=_mis_mech(0.8), blb_mis_shift=dl,
+                         **_blb(30)))
+    # 4. space-filling block (Latin hypercube on the continuous factors, seeded draws on the discrete ones)
+    rng = np.random.default_rng(SX_LHS_SEED)
+    n = SX_LHS_N
+    lhs = (np.argsort(rng.random((4, n)), axis=1) + rng.random((4, n))) / n
+    pri = np.exp(np.log(0.02) + lhs[0] * (np.log(0.6) - np.log(0.02)))          # log-uniform prior
+    g_ = 0.4 + 0.6 * lhs[1]
+    tau = 0.5 + 0.5 * lhs[2]
+    shift = np.where(rng.random(n) < 0.4, 0.0, -0.6 + 1.2 * lhs[3])
+    for i in range(n):
+        size = rng.choice(["small", "mid", "large"], p=[0.35, 0.5, 0.15])
+        over = dict(kappa=float(rng.choice([2.0, 3.5, 5.0])), pi_prot=pp(round(float(pri[i]), 3)),
+                    mis_mech=_mis_mech(round(float(g_[i]), 2)), tau_ptv=round(float(tau[i]), 2),
+                    assay=str(rng.choice(["fitness", "abundance"], p=[0.6, 0.4])))
+        loc = float(rng.choice([0.5, 0.75, 1.0, 1.0, 1.0, 1.25, 1.5, 2.0]))
+        if loc != 1.0:
+            over["ptv_loc"] = loc
+        if shift[i] != 0:
+            over["blb_mis_shift"] = round(float(shift[i]), 2)
+        eb = float(rng.choice([0.0, 0.0, 0.05, 0.15]))
+        if eb:
+            over["eta_b"] = eb
+        if rng.random() < 0.4:
+            over["shape"] = "skew"
+        if rng.random() < 0.15:
+            over["hypomorph"] = True
+        nb = int(rng.choice([0, 0, 10, 30]))                 # 0: the mix's own B/LB-missense share
+        mix = str(rng.choice(["balanced", "realistic", "extreme"], p=[0.25, 0.5, 0.25]))
+        if nb:
+            from analysis.consequence_cells_sim.generate import MIXES, SIZES
+            over.update(_blb(nb, n_syn=max(5, round(SIZES[str(size)][1] * MIXES[mix][0]))))
+        c = _make_cell_mix("SX", str(size), mix, **over)
+        c["sx_block"] = "lhs"
+        out.append(c)
+    for c in out:
+        c.setdefault("sx_block", "crossed")
+    # 5. missense P/LP n x detection x prior (20 PTV P/LP fixed): separates the sample-size artifact (small-n bias
+    #    of the missense arm's median, its bound width) from the true consequence shift
+    for nm, det, p in itertools.product((5, 10, 20, 40, 80), ("mis_less", "similar", "mis_more"), (0.09, 0.3)):
+        g, tau = SX_DETECTION[det]
+        out.append(dict(_cell("SX", "mid", kappa=3.5, pi_prot=pp(p), mis_mech=_mis_mech(g), tau_ptv=tau,
+                              n_plp=nm + 20, plp_mix=dict(synonymous=0.0, missense=nm / (nm + 20), PTV=20 / (nm + 20))),
+                         sx_block="n_x_detection"))
+    # 6. benign reference: splice-disrupting synonymous variants (d_hi synonymous 0 / default 0.146 / 0.3) x
+    #    splice-blind synonymous B/LB labels (rho_syn_blb 0 = clean, 1 = default): their abnormal mass in the
+    #    'avg' benign reference caps pathogenic LRs
+    for p, dh, rho in itertools.product((0.09, 0.3), (0.0, 0.146, 0.3), (0.0, 1.0)):
+        out.append(dict(_cell("SX", "mid", kappa=3.5, pi_prot=pp(p), mis_mech=_mis_mech(0.8),
+                              d_hi=dict(synonymous=dh), rho_syn_blb=rho), sx_block="benign_ref_splice"))
+    return out
+
+
+def _make_cell_mix(exp, size, mix, **over):
+    from analysis.consequence_cells_sim import generate as G
+    return G.make_cell(exp, size, mix, **over)
+
+
 def design(experiments=EXPERIMENTS):
     cells = []
     if "SA" in experiments:
@@ -108,6 +192,8 @@ def design(experiments=EXPERIMENTS):
         for nm, nb, g in itertools.product((3, 5, 10, 20, 40), (3, 10, 30), (0.6, 0.95)):
             cells.append(_cell("SF", "mid", mis_mech=_mis_mech(g), n_plp=nm + 20,
                                plp_mix=dict(synonymous=0.0, missense=nm / (nm + 20), PTV=20 / (nm + 20)), **_blb(nb)))
+    if "SX" in experiments:
+        cells += _design_sx()
     seen, out = set(), []
     for c in cells:
         if c["cell_id"] not in seen:
@@ -163,7 +249,6 @@ def to_rows(d, c, ds="sim"):
 
 def true_log_lr(x, c, csq):
     """generate.true_log_lr, with benign missense at -blb_mis_shift."""
-    from scipy.stats import norm
     from analysis.consequence_cells_sim import generate as G
     dl = float(c.get("blb_mis_shift", 0.0))
     if not dl or csq != "missense":
@@ -172,7 +257,7 @@ def true_log_lr(x, c, csq):
 
     def mix(shares, nor_loc):
         lc = G._comp_logpdf(x, c)
-        lc["nor"] = norm.logpdf(x, nor_loc, 1)
+        lc["nor"] = G._comp_logpdf(x - nor_loc, c)["nor"]  # normal class shifted (Gaussian or skew-normal)
         terms = [np.log(v) + lc[k] for k, v in shares.items() if v > 0]
         return np.logaddexp.reduce(np.vstack(terms), axis=0)
     return mix(t["P"], 0.0) - mix(t["B"], -dl)
@@ -186,7 +271,7 @@ def truth_row(c):
     grid = np.linspace(-k * max(c.get("ptv_loc", 1.0), 1.0) - 6, 6, 2001)
     r = {f"true_pi__{x}": G.truth(c, x)["pi"] for x in G.CONSEQUENCES} | sim_truth(c, grid)
     dl = float(c.get("blb_mis_shift", 0.0))
-    r["true_tv_B"] = float(2 * norm.cdf(dl / 2) - 1)        # TV of N(-dl, 1) vs N(0, 1)
+    r["true_tv_B"] = float(2 * norm.cdf(abs(dl) / 2) - 1)   # TV of N(-dl, 1) vs N(0, 1), either direction
     return r
 
 
@@ -314,7 +399,8 @@ def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT, arms=STRATA_ARMS, mappings=MAPPIN
             for k in ("plp", "blb", "syn"):
                 variants[f"train__{k}"] = rows[k].to_numpy(bool)[lab]
         us, kw = layout_rows("sim", rows, FIT_CONFIGS[cfgname])
-        kw = dict(kw, force_gaussian=True)
+        if c.get("shape") != "skew":                        # Gaussian truth: Gaussian components; skew-normal
+            kw = dict(kw, force_gaussian=True)              # truth (SX): production skew-normal components
         recs = fit_records(us, kw, K, list(range(B)), R, "sim", cfgname)
         row["strata_n_fits"] = sum(1 for r in recs.values() if f"{K}c" in r)
         row["n_strata"] = len(us.names)
@@ -325,6 +411,18 @@ def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT, arms=STRATA_ARMS, mappings=MAPPIN
             row.update({f"est_{k}": v for k, v in cr.items()})
             row.update({f"est_{k}": v for k, v in CR.flags(cr).items()})
             row["est_estimator"] = S["method"]
+            # the same criteria with each bootstrap's own in-bag P/LP scores (est_ib_*: bootstrap intervals that
+            # include the labeled sample's resampling), plus the KS over score bootstraps with those gammas
+            per_ib = [CR.one_fit(r[f"{K}c"]["fit"], S, CR.inbag_scores(us, kw, K, int(sd), S))
+                      for sd, r in recs.items() if f"{K}c" in r]
+            ci = CR.summarise(per_ib)
+            row.update({f"est_ib_{k}": v for k, v in ci.items()})
+            try:
+                row.update({f"est_ib_{k}": v for k, v in CR.ks_criteria(S["ks"], per_ib, ci.get("gamma_missense_med", np.nan),
+                                                                        ci.get("gamma_PTV_med", np.nan)).items()
+                            if isinstance(v, (int, float, np.floating))})
+            except Exception as e:                          # recorded, not raised
+                row["est_ib_ks_error"] = repr(e)[:200]
         st = dict(K=K, benign_method="avg", liberal_monotonicity=True, clinvar_release="2025")
         for mapping in mappings:
             pool_prior = None

@@ -140,7 +140,7 @@ def _bootstrap_job(fit_raw, scores, sa,
                    p_idx, b_idx, g_idx, s_idx, benign_method,
                    partial_patterns, reestimate_marginal_weights,
                    extra_p_indices=None, pathomechanism_method=None,
-                   partial_pattern_mode="trust_global"):
+                   partial_pattern_mode="trust_global", train_rows=None):
     """Process one bootstrap fit.  Standalone so joblib loky workers don't
     need to pickle the full MVCalibrationAnalysis object.
 
@@ -148,6 +148,12 @@ def _bootstrap_job(fit_raw, scores, sa,
     comparison -- NU/PU mode's population-unmixing math and the reestimated-
     weights branch are unchanged regardless of this parameter (see
     _PARTIAL_PATTERN_MODES for what each mode does).
+
+    ``train_rows`` (opt-in, re-estimated weights only): {sample index: scoreset
+    row indices, with repeats} of the rows this bootstrap's fit was trained on.
+    Given, the pattern weights are re-estimated (and the trigger rules
+    evaluated) on those rows only, as the fit's own weights were; a sample with
+    no training row on the pattern keeps the fit's weights. None = all rows.
     """
     if fit_raw is None:
         return None, "fit_raw is None"
@@ -588,28 +594,115 @@ def _bootstrap_job(fit_raw, scores, sa,
             return lfp, lfb
 
         if reestimate_marginal_weights and partial_patterns:
+            # Opt-in knobs (environment, read in the worker), defaults = the
+            # original behaviour: one E-step from the global weights, using
+            # any number of the sample's rows. MV_MARGINAL_WEIGHT_ITERS > 1
+            # iterates the weights-only EM (components fixed) towards the
+            # pattern-specific maximum; MV_MARGINAL_WEIGHT_MIN_ROWS keeps the
+            # global vector when a sample has fewer rows on the pattern.
+            #
+            # MV_MARGINAL_WEIGHT_RULE decides, per (pattern, sample), whether to
+            # re-estimate at all (else the global vector), with
+            # MV_MARGINAL_WEIGHT_THRESH:
+            #   all     always (default)
+            #   support share of the sample's rows measured on every dim of the
+            #           pattern < THRESH
+            #   gsupport share of ALL measured rows (any sample) measured on
+            #           every dim of the pattern < THRESH
+            #   mincov  the pattern's least-covered dim covers < THRESH of the
+            #           sample's rows
+            #   lrt     local weights fit the sample's pattern rows better than
+            #           the global ones: chi2 test, K-1 df, p < THRESH
+            # MV_MARGINAL_WEIGHT_LOO=1: a row of a re-estimated sample is scored
+            # with weights re-estimated without itself (in-sample bias check;
+            # with train_rows, without every copy of it in the resample).
+            from scipy.stats import chi2 as _chi2
+            em_iters = max(1, int(os.environ.get("MV_MARGINAL_WEIGHT_ITERS", "1")))
+            min_rows = max(1, int(os.environ.get("MV_MARGINAL_WEIGHT_MIN_ROWS", "1")))
+            mw_rule = os.environ.get("MV_MARGINAL_WEIGHT_RULE", "all")
+            mw_thresh = float(os.environ.get("MV_MARGINAL_WEIGHT_THRESH", "0"))
+            mw_loo = os.environ.get("MV_MARGINAL_WEIGHT_LOO", "0") == "1"
+
+            def _wem(log_dens, w0):
+                nw = w0
+                for _ in range(em_iters):
+                    lw = log_dens + np.log(nw + 1e-300)[:, None]
+                    resp = np.exp(lw - logsumexp(lw, axis=0))
+                    new = resp.mean(axis=1)
+                    new = new / new.sum()
+                    done = np.max(np.abs(new - nw)) < 1e-6
+                    nw = new
+                    if done:
+                        break
+                return nw
+
             S = weights.shape[0]
+            measured_any = (~np.isnan(scores)).any(axis=1)
             marginal_w = {}
+            loo_store = {}
             for pattern in partial_patterns:
                 obs_dims = np.array(sorted(pattern))
                 has_obs = np.all(~np.isnan(scores[:, obs_dims]), axis=1)
                 mw = np.zeros_like(weights)
                 for s in range(S):
-                    s_mask = sa[:, s] & has_obs
-                    if not s_mask.any():
+                    if train_rows is not None:
+                        # this fit's own resample of sample s (repeats kept)
+                        tr_s = np.asarray(train_rows.get(s, []), int)
+                        rows_s = tr_s[has_obs[tr_s]] if len(tr_s) else tr_s
+                        n_s = int(measured_any[tr_s].sum()) if len(tr_s) else 0
+                    else:
+                        rows_s = np.flatnonzero(sa[:, s] & has_obs)
+                        n_s = int((sa[:, s] & measured_any).sum())
+                    s_mask = rows_s  # row indices (with repeats under train_rows)
+                    if len(s_mask) < min_rows or n_s == 0:
                         mw[s] = weights[s]
                         continue
+                    if mw_rule == "support" and not len(s_mask) / n_s < mw_thresh:
+                        mw[s] = weights[s]
+                        continue
+                    if mw_rule == "gsupport" and not (has_obs.sum() / max(int(measured_any.sum()), 1)) < mw_thresh:
+                        mw[s] = weights[s]
+                        continue
+                    if mw_rule == "mincov":
+                        if train_rows is not None:
+                            cov = min(int((~np.isnan(scores[tr_s, d])).sum()) for d in obs_dims) / n_s
+                        else:
+                            cov = min((sa[:, s] & ~np.isnan(scores[:, d])).sum() for d in obs_dims) / n_s
+                        if not cov < mw_thresh:
+                            mw[s] = weights[s]
+                            continue
                     x_s = scores[s_mask]
-                    log_dens = np.zeros((K, s_mask.sum()))
+                    log_dens = np.zeros((K, len(s_mask)))
                     for c in range(K):
                         xm = np.full_like(x_s, np.nan)
                         xm[:, obs_dims] = x_s[:, obs_dims]
                         log_dens[c] = _comp_logpdf(xm, params, c)
-                    lw = log_dens + np.log(weights[s] + 1e-300)[:, None]
-                    resp = np.exp(lw - logsumexp(lw, axis=0))
-                    nw = resp.mean(axis=1)
-                    mw[s] = nw / nw.sum()
+                    nw = _wem(log_dens, weights[s])
+                    if mw_rule == "lrt":
+                        ll = lambda w: float(logsumexp(log_dens + np.log(w + 1e-300)[:, None], axis=0).sum())
+                        stat = 2.0 * (ll(nw) - ll(weights[s]))
+                        if not _chi2.sf(max(stat, 0.0), max(K - 1, 1)) < mw_thresh:
+                            mw[s] = weights[s]
+                            continue
+                    mw[s] = nw
+                    if mw_loo:
+                        loo_store.setdefault(pattern, {})[s] = (np.asarray(s_mask, int), log_dens)
                 marginal_w[pattern] = mw
+
+            def _loo_w(j, pattern):
+                """Pattern weights with row j left out of every re-estimated
+                sample it belongs to (None if it is in none)."""
+                st_ = loo_store.get(pattern)
+                if not st_:
+                    return None
+                w = marginal_w[pattern].copy()
+                hit = False
+                for s, (rows_s, log_dens) in st_.items():
+                    pos = np.flatnonzero(rows_s == j)  # every copy of row j
+                    if len(pos) and len(rows_s) > len(pos):
+                        w[s] = _wem(np.delete(log_dens, pos, axis=1), w[s])
+                        hit = True
+                return w if hit else None
 
             log_lr = np.full(N, np.nan)
             pat_groups = {}
@@ -649,6 +742,14 @@ def _bootstrap_job(fit_raw, scores, sa,
                     if lfp is None:
                         continue
                     log_lr[idx] = lfp - lfb
+                    if mw_loo and obs_key in loo_store:
+                        for j in idx:
+                            wj = _loo_w(j, obs_key)
+                            if wj is None:
+                                continue
+                            a, b = _lfp_lfb_standard(scores[[j]], obs_key, wj)
+                            if a is not None:
+                                log_lr[j] = (a - b)[0]
             lr = log_lr
         else:
             log_lr = np.full(N, np.nan)
@@ -1630,8 +1731,11 @@ class MVCalibrationAnalysis:
                     extra_p_indices=aux_eff_indices,
                     pathomechanism_method=pathomechanism_method,
                     partial_pattern_mode=partial_pattern_mode,
+                    # opt-in: {seed: {sample: training rows}} set on the
+                    # analysis (re-estimated weights only; see _bootstrap_job)
+                    train_rows=(getattr(self, "boot_train_rows", None) or {}).get(str(bk)),
                 )
-                for _, bd in boot_items
+                for bk, bd in boot_items
             )
 
             priors = []

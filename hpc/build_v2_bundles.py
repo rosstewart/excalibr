@@ -39,6 +39,9 @@
   labelseq    LABEL-seq stage 1: 11 genes with P/LP x {standard, staged all-assayed}
               (other arms: kmeans_allassayed, staged_standard) x K 3..6, SQUAREM, 3 fits:
               python hpc/build_v2_bundles.py labelseq <root> [n_boot=50] [Ks] [arms] [genes]
+  labelseq_tier  LABEL-seq near-final run, one bundle per tier (tier 1 = Ross's pick per
+              gene, then the next-best; LABELSEQ_TIERS_20261202), one model per gene:
+              python hpc/build_v2_bundles.py labelseq_tier <root> <tier> [n_boot=200]
   kdiag       Phase 3: component diagnostic. Every MV gene set of the paper
               (integrated, tp53, fgfr, tsc2, predictor-mv, combined) at K = 2..6,
               10 bootstraps, 3 fits, tau 0.1, strata, stratum x pattern (n_min 5).
@@ -61,7 +64,7 @@ COMMON = ["--constraints", "unc", "--init-strategy", "kmeans", "--num-fits", "3"
 STRATA = ["--strata"]
 
 
-def prep(out, pipelines, genes, components, n_boot, extra, strata=True):
+def prep(out, pipelines, genes, components, n_boot, extra, strata=True, env=None):
     cmd = ["nice", "-n", "19", sys.executable, f"{REPO}/hpc/prepare.py", "mv_all", "--output-dir", str(out),
            "--pipelines", *pipelines, "--components", *map(str, components), "--n-bootstraps", str(n_boot),
            *COMMON, *(STRATA if strata else []), *extra]
@@ -70,9 +73,14 @@ def prep(out, pipelines, genes, components, n_boot, extra, strata=True):
     log = Path(str(out) + ".log")
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "w") as f:
-        r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=REPO)
+        r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=REPO,
+                           env=None if env is None else {**os.environ, **env})
     if r.returncode:
         raise SystemExit(f"prepare failed for {out}: see {log}")
+    want = (env or {}).get("MV_CLINVAR_DEFAULT_RELEASE")
+    got = (out / "clinvar_release.txt").read_text().strip() if (out / "clinvar_release.txt").exists() else None
+    if want and got != want:
+        raise SystemExit(f"{out}: prepared with ClinVar {got}, expected {want}")
     print(f"prepared {out}")
 
 
@@ -379,12 +387,15 @@ def labelseq(root, ks=None, n_boot=50, arms=None, genes=None, strata_test=None):
     standard and staged all-assayed; the other LABELSEQ_ARMS on request)
     x K, n_boot bootstraps (seeds 0..n_boot-1), 3 fits, SQUAREM, tau 0.1,
     standard sample x pattern resampling. Conditions <root>/<arm>/labelseq/tau_0.1,
-    so each <root>/<arm> reads like a stage-1 root for k_choice / k_review."""
+    so each <root>/<arm> reads like a stage-1 root for k_choice / k_review.
+    Controls: ClinVar $MV_LABELSEQ_CLINVAR_RELEASE (default 2026; LABEL-seq is the
+    one exception to prepare.py's 2025 default -- Dec 2026 for the final refit)."""
+    env = {"MV_CLINVAR_DEFAULT_RELEASE": os.environ.get("MV_LABELSEQ_CLINVAR_RELEASE", "2026")}
     labels = []
     for arm in arms or LABELSEQ_DEFAULT_ARMS:
         lab = f"{arm}/labelseq"
         prep(root / lab, ["labelseq"], genes or LABELSEQ_GENES, ks or LABELSEQ_K, n_boot,
-             [*LABELSEQ_ARMS[arm], "--em-accelerator", "squarem"], strata=False)
+             [*LABELSEQ_ARMS[arm], "--em-accelerator", "squarem"], strata=False, env=env)
         labels.append(lab)
     # bootstrap-strata test: each pick at its own K (components file keyed by gene)
     for arm in sorted({a for a, _ in (strata_test or {}).values()}):
@@ -396,7 +407,50 @@ def labelseq(root, ks=None, n_boot=50, arms=None, genes=None, strata_test=None):
         cf.write_text(json.dumps(picks))
         prep(root / lab, ["labelseq"], sorted(picks), sorted({k for v in picks.values() for k in v}), n_boot,
              [*LABELSEQ_ARMS[arm], "--em-accelerator", "squarem", "--components-file", str(cf),
-              *LABELSEQ_STRATA_TEST], strata=False)
+              *LABELSEQ_STRATA_TEST], strata=False, env=env)
+        labels.append(lab)
+    merge(root, labels, n_boot)
+
+
+# Near-final LABEL-seq run (Ross 2026-12-02): tier 1 = Ross's pick per gene from the
+# stage-1 review (ClinVar 2025 development fits); tiers 2-3 = the next-best per gene
+# by out-of-bag MES, P/LP recall and errors (stage-1 page), the other family where
+# close. Each tier is its own bundle so tier 1 runs first.
+LABELSEQ_TIERS_20261202 = {
+    1: {"BRAF": ("kmeans_standard", 6), "CRAF": ("staged_allassayed", 3), "EGFR": ("staged_allassayed", 4),
+        "KRAS": ("staged_allassayed", 3), "MEK1": ("kmeans_standard", 4), "MEK2": ("kmeans_standard", 3),
+        "MET": ("kmeans_standard", 4), "MRAS": ("staged_allassayed", 4), "RET": ("staged_allassayed", 6),
+        "SHP2": ("kmeans_standard", 6), "SOS1": ("kmeans_standard", 3)},
+    2: {"BRAF": ("kmeans_standard", 5), "CRAF": ("kmeans_standard", 5), "EGFR": ("kmeans_standard", 3),
+        "KRAS": ("kmeans_standard", 6), "MEK1": ("kmeans_standard", 5), "MEK2": ("staged_allassayed", 3),
+        "MET": ("kmeans_standard", 5), "MRAS": ("staged_allassayed", 6), "RET": ("staged_allassayed", 5),
+        "SHP2": ("staged_allassayed", 3), "SOS1": ("kmeans_standard", 5)},
+    3: {"BRAF": ("staged_allassayed", 6), "CRAF": ("kmeans_standard", 6), "EGFR": ("staged_allassayed", 5),
+        "KRAS": ("staged_allassayed", 6), "MEK1": ("staged_allassayed", 3), "MEK2": ("staged_allassayed", 6),
+        "MET": ("staged_allassayed", 6), "MRAS": ("kmeans_standard", 3), "RET": ("kmeans_standard", 3),
+        "SHP2": ("kmeans_standard", 5), "SOS1": ("staged_allassayed", 6)},
+}
+
+
+def labelseq_tier(root, models, n_boot=200):
+    """One tier of the near-final LABEL-seq run: models {GENE: (arm, K)}, one per gene,
+    n_boot bootstraps (seeds 0..n_boot-1), 3 fits, SQUAREM, tau 0.1, standard sample x
+    pattern resampling, ClinVar $MV_LABELSEQ_CLINVAR_RELEASE (default 2026). Conditions
+    <root>/<arm>/labelseq/tau_0.1 as in stage 1; each arm's genes and K come from
+    <root>/<arm>_components.json; <root>/tier_models.json records the tier."""
+    import json
+    env = {"MV_CLINVAR_DEFAULT_RELEASE": os.environ.get("MV_LABELSEQ_CLINVAR_RELEASE", "2026")}
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "tier_models.json").write_text(json.dumps({g: list(v) for g, v in models.items()}, indent=1))
+    labels = []
+    for arm in sorted({a for a, _ in models.values()}):
+        sel = {g: [k] for g, (a, k) in sorted(models.items()) if a == arm}
+        cf = root / f"{arm}_components.json"
+        cf.write_text(json.dumps(sel))
+        lab = f"{arm}/labelseq"
+        prep(root / lab, ["labelseq"], sorted(sel), sorted({k for v in sel.values() for k in v}), n_boot,
+             [*LABELSEQ_ARMS[arm], "--em-accelerator", "squarem", "--components-file", str(cf)],
+             strata=False, env=env)
         labels.append(lab)
     merge(root, labels, n_boot)
 
@@ -445,6 +499,10 @@ if __name__ == "__main__":
         # staged <root> [n_bootstraps=50] [K,K,...=3,4,5,6]: staged all-assayed on the integrated MV datasets
         a = sys.argv[3:]
         staged(root, n_boot=int(a[0]) if a else 50, ks=[int(k) for k in a[1].split(",")] if len(a) > 1 else None)
+    elif which == "labelseq_tier":
+        # labelseq_tier <root> <tier> [n_bootstraps=200]
+        labelseq_tier(root, LABELSEQ_TIERS_20261202[int(sys.argv[3])],
+                      n_boot=int(sys.argv[4]) if len(sys.argv) > 4 else 200)
     elif which == "labelseq":
         # labelseq <root> [n_bootstraps=50] [K,K,...=3,4,5,6] [arm,arm,...=all] [GENE,GENE,...=the 11]
         a = sys.argv[3:]

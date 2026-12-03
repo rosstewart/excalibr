@@ -6,7 +6,8 @@ by default (pilots); --oob adds every control's out-of-bag points (production _c
 rows with the fits' stored splits), stored under "oob" in the same JSON.
 
 Per-dataset settings follow the production calibration: K (dataset config), benign_method (production, unless the
-arm fixes it), liberal_monotonicity; mappings tavtigian (clinician-facing) and lp_anchored (internal).
+arm fixes it), liberal_monotonicity; mappings tavtigian (clinician-facing) and lp_anchored (internal). A mapping
+label '<mapping>@p<p>' uses the p / 100 - p bootstrap percentiles instead of 5 / 95 (e.g. tavtigian@p50: medians).
 
     python -m csq_analysis.calibrate run <fit_dir> --configs S1_m5 --arms pool,mis [--mappings tavtigian,lp_anchored]
 """
@@ -80,6 +81,16 @@ def _oob(us, res, records, K, cfg, lg, kw=None):
                 n_oob=[int(pos[k]["n_oob"]) for k in keys])
 
 
+def split_mapping(mapping):
+    """'tavtigian' -> ('tavtigian', None); 'tavtigian@p50' -> ('tavtigian', 50.0): the mapping label may carry the
+    conservative bootstrap percentile (pathogenic side p, benign side 100 - p; default 5/95). The label is the
+    output folder, so metrics / compare take it as --mapping unchanged."""
+    if "@p" in mapping:
+        m, p = mapping.split("@p")
+        return m, min(float(p), 49.99)          # production needs pathogenic < benign percentile: p50 = 49.99 / 50.01
+    return mapping, None
+
+
 def calibrate_arm(us, records, arm, mapping, settings, manual_prior=None, n_jobs=8, oob=False, kw=None,
                   return_res=False):
     """records: {seed: {"<K>c": record}} from csq_analysis.fits. Returns a compact calibration dict, plus the
@@ -112,12 +123,14 @@ def _calibrate_arm(us, records, arm, mapping, settings, manual_prior=None, n_job
     if not fits:
         return dict(status="no fits"), None
     bm = _benign_method(arm, roles, settings["benign_method"])
+    acmg, pct = split_mapping(mapping)
     lg = logging.getLogger(f"csq.{us.dataset}.{arm}")
     lg.setLevel(logging.ERROR)
     with tempfile.TemporaryDirectory() as tmp:
         cfg = PipelineConfig(dataset_csv="", dataset_name=us.dataset, output_dir=tmp, components=[K], benign_method=bm,
                              use_median_prior=True, use_2c_equation=False, point_values=list(range(1, 9)),
-                             n_jobs=n_jobs, acmg_mapping_method=mapping, manual_prior=manual_prior,
+                             n_jobs=n_jobs, acmg_mapping_method=acmg, manual_prior=manual_prior,
+                             **({} if pct is None else dict(pathogenic_percentile=pct, benign_percentile=100 - pct)),
                              liberal_monotonicity=settings["liberal_monotonicity"],
                              clinvar_release=settings["clinvar_release"],
                              keep_extreme_prior_fits=bool(U.arm_options(arm).get("keep_extreme")))

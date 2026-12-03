@@ -229,20 +229,28 @@ def _gauss_marginal_logpdf(X, mu, cov):
 
 
 def staged_initial_params(X, membership, n_components, latent_q, rng, pathogenic_idx, benign_idx,
-                          candidate_mask=None, outlier_quantile=10.0):
+                          candidate_mask=None, outlier_quantile=10.0, lambda_index=0):
     """Staged starting point: 1 k-means component on the benign rows (B/LB +
     synonymous), K-1 on the P/LP rows. When there are fewer P/LP rows than
     max(10, d+2) per pathogenic component, the shortfall is filled from the
     candidate (unlabelled) rows in the bottom ``outlier_quantile`` % of benign
     log-density (Gaussian of the benign start, observed dims): the ones
     nearest a P/LP row (RMS over shared dims), so the padding stays where the
-    P/LP are and never outnumbers what is missing. Returns (params, info)."""
+    P/LP are and never outnumbers what is missing.
+    ``lambda_index``: the restart's skew-sign pattern, decoded as in
+    kmeans_init_mv over the K components (2**latent_q patterns per component):
+    digit 0 -> the benign component, the rest -> the K-1 P/LP components; 0
+    keeps every data-driven sign (the start before restarts searched signs).
+    Returns (params, info)."""
     from .cfusn.initializations import kmeans_init_mv
     membership = np.asarray(membership, dtype=bool)
     d = X.shape[1]
     ben = membership[:, list(benign_idx)].any(axis=1)
     pth = membership[:, pathogenic_idx]
-    benign_params, _ = kmeans_init_mv(X[ben], n_clusters=1, constrained=False, latent_q=latent_q, rng=rng)
+    n_sign = 2 ** int(latent_q)
+    lambda_index = int(lambda_index or 0)
+    benign_params, _ = kmeans_init_mv(X[ben], n_clusters=1, constrained=False, latent_q=latent_q, rng=rng,
+                                      lambdaIndex=lambda_index % n_sign)
     mu_b = np.asarray(benign_params[0][0], float)
     De = np.asarray(benign_params[0][1], float).reshape(d, -1)
     cov_b = np.asarray(benign_params[0][2], float) + De @ De.T
@@ -272,7 +280,7 @@ def staged_initial_params(X, membership, n_components, latent_q, rng, pathogenic
     params = list(benign_params)
     if n_components > 1:
         path_params, _ = kmeans_init_mv(P, n_clusters=n_components - 1, constrained=False,
-                                        latent_q=latent_q, rng=rng)
+                                        latent_q=latent_q, rng=rng, lambdaIndex=lambda_index // n_sign)
         params += list(path_params)
     info = {"benign_mu_init": mu_b.tolist(), "n_plp_rows": int(pth.sum()), "n_benign_rows": int(ben.sum()),
             "n_augmented_rows": n_aug, "n_needed_rows": int(need)}
@@ -297,7 +305,8 @@ def _pool_fit_inputs(job):
         rng = np.random.RandomState(None if kw.get("fit_seed") is None else int(kw["fit_seed"]) % (2 ** 32))
         cand = M[:, cfg["pool_idx"]] if cfg["pool_idx"] is not None else np.ones(len(X), bool)
         params, info = staged_initial_params(X, M, K, kw.get("latent_q", 2), rng, cfg["pathogenic_idx"],
-                                             cfg["benign_idx"], candidate_mask=cand)
+                                             cfg["benign_idx"], candidate_mask=cand,
+                                             lambda_index=kw.get("lambdaIndex", 0))
         if kw.get("force_gaussian"):
             params = [(mu, np.zeros_like(np.asarray(De, float)), G) for mu, De, G in params]
         kw["initial_params"] = params

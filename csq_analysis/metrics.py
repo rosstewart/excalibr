@@ -15,7 +15,7 @@ strategies need <fit_dir>/criteria/<criteria label>.csv (--criteria, default the
 
     python -m csq_analysis.metrics <fit_dir> --config S1_m5_R20 --mapping lp_anchored [--min 3] [--oob]
 
---std <calib_dir> scores the separate-sample standard refits instead (in-bag only), on the same rows: calib_dir holds
+--std <calib_dir> scores the separate-sample standard refits instead (--oob: run_igvf_batch --oob points by variant_id), on the same rows: calib_dir holds
 run_igvf_batch outputs <arm>_<mapping>/<dataset>/ for arm in std_pool / std_mis / std_misctl, and the strategies are
 pool (std_pool everywhere), mis:std_mis and mis:std_misctl (missense -> that refit, else std_pool).
     python -m csq_analysis.metrics <fit_dir> --std <calib_dir> --mapping lp_anchored
@@ -84,19 +84,34 @@ STD_STRATS = {"pool": {}, "mis:std_mis": {"missense": "std_mis"}, "mis:std_misct
               "mis:std_misctl_bref": {"missense": "std_misctl_bref"}}   # bref: --force-benign-reference (B/LB missense only)
 
 
-def std_loader(calib_dir, mapping):
-    """loader(arm, ds) for points() on run_igvf_batch outputs; arm "pool" is std_pool."""
+def std_loader(calib_dir, mapping, oob=False):
+    """loader(arm, ds) for points() on run_igvf_batch outputs; arm "pool" is std_pool (the final run: production
+    ExCALIBR fits recalibrated, = the ExCALIBR paper). Picks the dataset's configured K / benign method file (not the
+    first glob match). oob: adds "oob_by_id" {variant_id: oob_points} from the run's *_variants.csv (run_igvf_batch
+    --oob)."""
     import json
     from pathlib import Path
+    from csq_analysis import config as C
 
     def load(arm, ds):
         d = Path(calib_dir) / f"{'std_pool' if arm == 'pool' else arm}_{mapping}" / ds
-        f = sorted(d.glob("*_calibration.json")) if d.exists() else []
+        if not d.exists():
+            return None
+        f = sorted(d.glob("*_calibration.json"))
+        K, bm = C.dataset_k(ds)
+        pref = [x for x in f if x.name == f"{ds}_{K}c_{bm}_calibration.json"]
+        f = pref or f
         if not f:
             return None
         c = json.loads(f[0].read_text())
         ok = any(c.get("point_ranges", {}).values())
-        return dict(c, status="ok" if ok else "empty")   # empty: calibrated, but no score earns evidence
+        c = dict(c, status="ok" if ok else "empty")   # empty: calibrated, but no score earns evidence
+        if oob:
+            v = Path(str(f[0]).replace("_calibration.json", "_variants.csv"))
+            if v.exists():
+                t = pd.read_csv(v, usecols=["variant_id", "oob_points"]).dropna()
+                c["oob_by_id"] = dict(zip(t.variant_id, t.oob_points.astype(int)))
+        return c
     return load
 
 
@@ -135,10 +150,15 @@ def points(fit_dir, cfgname, mapping, rows, min_n=3, strats=None, oob=False, loa
             p = np.asarray(assign_points(x, v), int)
             if oob:
                 o = cals[a].get("oob")
-                if o is None:
-                    n_missing_oob += 1
-                else:
+                by_id = cals[a].get("oob_by_id")
+                if o is not None:
                     p[np.asarray(o["rows"], int)] = np.asarray(o["points"], int)
+                elif by_id is not None:     # standard refits: OOB points keyed by variant_id
+                    q = r.variant_id.map(by_id).to_numpy(float)
+                    has = np.isfinite(q) & (r.plp | r.blb).to_numpy()
+                    p[has] = q[has].astype(int)
+                else:
+                    n_missing_oob += 1
             pts[a] = p
         keep = ((r.plp ^ r.blb) | r.vus).to_numpy()
         r = r[keep]
@@ -154,7 +174,7 @@ def points(fit_dir, cfgname, mapping, rows, min_n=3, strats=None, oob=False, loa
                     sel = (r.csq == csq).to_numpy()
                     p[sel] = pts[a][sel]
             cols[name] = p
-        out.append(pd.DataFrame(dict(dataset=ds, csq=r.csq.to_numpy(), plp=r.plp.to_numpy(), blb=r.blb.to_numpy(),
+        out.append(pd.DataFrame(dict(dataset=ds, variant_id=r.variant_id.to_numpy(), csq=r.csq.to_numpy(), plp=r.plp.to_numpy(), blb=r.blb.to_numpy(),
                                      vus=r.vus.to_numpy(), flagged=_gated(gate, ds, "any"), **cols)))
     if oob and n_missing_oob:
         print(f"warning: {n_missing_oob} (dataset, arm) calibrations without OOB points scored in-bag")
@@ -197,6 +217,8 @@ def main():
     ap.add_argument("--gate", choices=("any", "signed"), default="any", help="flag rule of the |flag strategies")
     ap.add_argument("--dg", type=float, default=DG_FLAG, help="|d_gamma| flag threshold")
     ap.add_argument("--tv", type=float, default=TV_FLAG, help="tv_D flag threshold (inf: d_gamma only)")
+    ap.add_argument("--datasets-file", default=None, help="score only these datasets (one per line); adds a "
+                    "_<file stem> tag to the outputs")
     a = ap.parse_args()
     from pathlib import Path
     import json
@@ -204,12 +226,16 @@ def main():
     dss = json.loads((Path(a.fit_dir) / "bundle.json").read_text())["datasets"]
     rows = pd.read_pickle(Path(a.fit_dir) / ROWS_FILE)
     rows = rows[rows.dataset.isin(dss)]
+    if a.datasets_file:
+        keep = [l.strip() for l in Path(a.datasets_file).read_text().splitlines() if l.strip()]
+        rows = rows[rows.dataset.isin(keep)]
     gate = load_flags(a.fit_dir, a.criteria or a.config, a.gate, a.dg, a.tv)
     if a.std:
-        st, a.config, a.oob = dict(STD_STRATS), "std", False
+        st, a.config = dict(STD_STRATS), "std"
         if gate is not None:
             st.update({f"{k}|flag": v for k, v in STD_STRATS.items() if k != "pool"})
-        t = points(None, None, a.mapping, rows, a.min, st, loader=std_loader(a.std, a.mapping), gate=gate)
+        t = points(None, None, a.mapping, rows, a.min, st, oob=a.oob, loader=std_loader(a.std, a.mapping, a.oob),
+                   gate=gate)
     else:
         st = strategies(gated=gate is not None)
         if gate is None:
@@ -219,6 +245,8 @@ def main():
     out = Path(a.fit_dir) / "metrics"
     out.mkdir(exist_ok=True)
     tag = "oob" if a.oob else "inbag"
+    if a.datasets_file:
+        tag += "_" + Path(a.datasets_file).stem
     if (a.gate, a.dg, a.tv) != ("any", DG_FLAG, TV_FLAG):
         tag += f"_gate-{a.gate}_dg{a.dg:g}_tv{a.tv:g}"
     s.to_csv(out / f"summary_{a.config}_{a.mapping}_min{a.min}_{tag}.csv", index=False)

@@ -20,6 +20,22 @@ file already exists and which component keys (e.g. '2c', '3c') are already
 present.  Only missing components are fitted; completed ones are left intact
 and merged back into the saved file on write.
 
+Kill safety (fit journal): every finished restart is recorded at once in
+<save_dir>/bootstrap_<seed>_journal.pkl (its held-out log-likelihood and
+sign pattern, the best fit so far per component count, the run statistics),
+written atomically, so a task killed at any point (SLURM time limit,
+preemption, node failure) loses only the fits that were still running. A
+rerun of the task skips journaled restarts and replays each greedy
+sign-pattern search from its journaled results up to the first candidate
+that hadn't finished, so the resumed run picks exactly the fits an
+uninterrupted run would have (every fit is seeded by its own job, and the
+best fit is chosen by (held-out log-likelihood, -fit_idx), independent of
+order). A journal is only replayed for the same jobs (a fingerprint of each
+component count's restarts) and is removed once its bootstrap is saved. Result
+files (best fits, restart statistics) are written atomically too.
+EXCALIBR_FIT_JOURNAL=0 turns the journal off (resume per component count only,
+as before).
+
 Skip list
 ---------
 If <output_dir>/skip_datasets.txt exists, datasets listed there (one per
@@ -113,17 +129,75 @@ def _restart_stat(label, fit_idx, result):
     )
 
 
+def _atomic_write(path, data: bytes):
+    """Write `data` to `path` so that a kill at any moment leaves either the
+    old file or the new one, never a partly written file."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp{os.getpid()}")
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
 def _write_restart_stats(path, rows):
-    """Append this run's restart rows to any earlier ones (resumed tasks)."""
-    import json as _json
+    """Add this run's restart rows to any earlier ones (resumed tasks). A row
+    with the same (label, fit_idx) as an earlier one replaces it, so a restart
+    is listed once even if a task was killed after writing this file but
+    before saving the best fits."""
     old = []
     if path.exists():
         try:
-            old = _json.loads(path.read_text())
+            old = json.loads(path.read_text())
         except Exception:
             old = []
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(_json.dumps(old + list(rows)))
+    new_keys = {(r.get("label"), r.get("fit_idx")) for r in rows}
+    merged = [r for r in old if (r.get("label"), r.get("fit_idx")) not in new_keys] + list(rows)
+    _atomic_write(path, json.dumps(merged).encode())
+
+
+# ---------------------------------------------------------------------------
+# Fit journal (kill safety; see the module docstring)
+# ---------------------------------------------------------------------------
+
+JOURNAL_VERSION = 1
+USE_JOURNAL = os.environ.get("EXCALIBR_FIT_JOURNAL", "1") != "0"
+
+
+def _journal_path(save_dir, bs_seed):
+    return Path(save_dir) / f"bootstrap_{bs_seed}_journal.pkl"
+
+
+def _label_fingerprint(minimal_jobs):
+    """The restarts of one component count, as the job pickles define them: a
+    journal written for other jobs (e.g. a rebuilt bundle) is never replayed."""
+    fp = []
+    for j in minimal_jobs:
+        kw = j.get("kwargs") or {}
+        gm = j.get("greedy_meta") or {}
+        fp.append((j.get("fit_idx"), kw.get("lambdaIndex"), kw.get("fit_seed"), kw.get("latent_q"),
+                   bool(kw.get("force_gaussian")), gm.get("mode"), gm.get("n_slots"), gm.get("n_patterns")))
+    return tuple(fp)
+
+
+def _load_journal(path):
+    """The journal at `path`, or None when absent or unreadable."""
+    if not path.exists():
+        return None
+    try:
+        with open(path, "rb") as f:
+            j = pickle.load(f)
+    except Exception:
+        print(f"  ⚠ unreadable fit journal {path}: ignored")
+        return None
+    return j if isinstance(j, dict) and j.get("version") == JOURNAL_VERSION else None
+
+
+def _journal_val(entry):
+    v = entry.get("val_ll")
+    return -np.inf if v is None else v
 
 
 # ---------------------------------------------------------------------------
@@ -283,6 +357,11 @@ def run_array_task(output_dir: str, array_idx: int, device: str = "cpu",
     units: dict = {}                              # (bs_seed, label, save_dir, mode) → GreedyUnit
     seed_unit_key: dict = {}                       # (bs_seed, label, save_dir, fit_idx) → unit key, seeds only
     _next_dynamic_fit_idx: dict = defaultdict(lambda: 3)  # (bs_seed, label, save_dir) → next free fit_idx
+    label_fp: dict = {}                            # (bs_seed, label, save_dir) → restart fingerprint
+    spec_lambda: dict = {}                         # (bs_seed, label, save_dir, fit_idx) → lambdaIndex
+    resumed: dict = {}                             # (bs_seed, label, save_dir) → journal entry being resumed
+    resumed_extra: dict = {}                       # (bs_seed, save_dir) → (stats rows, all_ll rows) of resumed labels
+    n_replayed: dict = defaultdict(int)            # (bs_seed, save_dir) → fits done before (journal) or skipped
 
     for cjob in jobs:
         dataset_name = cjob["dataset_name"]
@@ -315,6 +394,7 @@ def run_array_task(output_dir: str, array_idx: int, device: str = "cpu",
             except Exception:
                 existing = {}
 
+        journal = _load_journal(_journal_path(save_dir, bs_seed)) if USE_JOURNAL else None
         nc_keys = sorted(k for k in cjob if k.startswith("jobs_") and isinstance(cjob[k], list))
         for nc_key in nc_keys:
             label = nc_key[len("jobs_"):]               # e.g. "2c", "3c"
@@ -322,6 +402,25 @@ def run_array_task(output_dir: str, array_idx: int, device: str = "cpu",
                 continue                                  # already complete
 
             sd_str = str(save_dir)
+            fp = _label_fingerprint(cjob[nc_key])
+            label_fp[(bs_seed, label, sd_str)] = fp
+            # A journal entry is replayed only for a component count the saved
+            # best fits don't hold yet (a label saved after the journal was
+            # written, e.g. as a failed None, is retried from scratch).
+            jl = None
+            if journal is not None and label not in existing:
+                e = journal["labels"].get(label)
+                if e is not None and e["fp"] == fp:
+                    jl = e
+                elif e is not None:
+                    print(f"  ⚠ journal of bootstrap {bs_seed} {label} ({save_dir.name}) "
+                          f"doesn't match these jobs: refitting it")
+            done = jl["fits"] if jl is not None else {}
+            if jl is not None:
+                resumed[(bs_seed, label, sd_str)] = jl
+                st, al = resumed_extra.setdefault((bs_seed, sd_str), ([], []))
+                st.extend(r for r in journal.get("stats", []) if r.get("label") == label)
+                al.extend(r for r in journal.get("all_ll", []) if r.get("label") == label)
             for minimal_job in cjob[nc_key]:
                 full_job = {**minimal_job, **shared,
                             "dataset_name": dataset_name,
@@ -333,7 +432,7 @@ def run_array_task(output_dir: str, array_idx: int, device: str = "cpu",
                     full_job["kwargs"].pop("multivariate", None)
 
                 fit_idx = full_job.get("fit_idx")
-                fit_specs.append((full_job, bs_seed, label, sd_str))
+                spec_lambda[(bs_seed, label, sd_str, fit_idx)] = (full_job.get("kwargs") or {}).get("lambdaIndex")
 
                 gm = minimal_job.get("greedy_meta")
                 if gm is not None and gm["mode"] != "gaussian" and gm.get("n_slots", 0) > 0:
@@ -343,18 +442,48 @@ def run_array_task(output_dir: str, array_idx: int, device: str = "cpu",
                     # before any of them have actually been generated.
                     ukey = (bs_seed, label, sd_str, gm["mode"])
                     fi_key = (bs_seed, label, sd_str)
-                    units[ukey] = GreedyUnit(
+                    unit = units[ukey] = GreedyUnit(
                         key=ukey, base_job=full_job,
                         n_patterns=gm["n_patterns"], n_slots=gm["n_slots"],
                         fit_idx_start=_next_dynamic_fit_idx[fi_key],
                     )
                     _next_dynamic_fit_idx[fi_key] += gm["n_slots"]
-                    seed_unit_key[(bs_seed, label, sd_str, fit_idx)] = ukey
                     fits_per_bootstrap[(bs_seed, sd_str)] += 1 + gm["n_slots"]
+                    if fit_idx not in done:
+                        fit_specs.append((full_job, bs_seed, label, sd_str))
+                        seed_unit_key[(bs_seed, label, sd_str, fit_idx)] = ukey
+                        continue
+                    # Resume: replay the search from its journaled results (the
+                    # same accept/reject decisions, hence the same candidates)
+                    # up to the first candidate that hadn't finished.
+                    unit.record_result(_journal_val(done[fit_idx]))
+                    n_replayed[(bs_seed, sd_str)] += 1
+                    while True:
+                        nxt = unit.next_spec()
+                        n_replayed[(bs_seed, sd_str)] += unit.take_skipped()
+                        if nxt is None:
+                            break
+                        job, fi = nxt
+                        lam = job["kwargs"]["lambdaIndex"]
+                        spec_lambda[(bs_seed, label, sd_str, fi)] = lam
+                        if fi in done:
+                            if done[fi].get("lambda") != lam:
+                                raise RuntimeError(f"journal replay diverged: bootstrap {bs_seed} {label} "
+                                                   f"fit {fi} journaled lambdaIndex {done[fi].get('lambda')} != {lam}")
+                            unit.record_result(_journal_val(done[fi]))
+                            n_replayed[(bs_seed, sd_str)] += 1
+                            continue
+                        fit_specs.append((job, bs_seed, label, sd_str))
+                        seed_unit_key[(bs_seed, label, sd_str, fi)] = ukey
+                        break
                 else:
                     fits_per_bootstrap[(bs_seed, sd_str)] += 1
+                    if fit_idx in done:
+                        n_replayed[(bs_seed, sd_str)] += 1
+                    else:
+                        fit_specs.append((full_job, bs_seed, label, sd_str))
 
-    if not fit_specs:
+    if not fit_specs and not n_replayed:
         print("All fits already completed — nothing to do.")
         return
 
@@ -382,6 +511,9 @@ def run_array_task(output_dir: str, array_idx: int, device: str = "cpu",
     print(f"Array task {array_idx}: {len(jobs)} bootstraps, {total_fits} fits "
           f"({len(fit_specs)} seeds{', greedy adaptive search' if is_greedy_run else ''}), "
           f"{n_cpus} CPUs")
+    if n_replayed:
+        print(f"Resuming from fit journals: {sum(n_replayed.values())} fits already done "
+              f"in {len(n_replayed)} bootstrap(s)")
     if is_greedy_run and device == "gpu" and gpu_init == "gpu":
         # jax_batch's batched init ignores lambdaIndex (it draws its own sign
         # pattern), so every candidate of the search would start alike.
@@ -411,6 +543,34 @@ def run_array_task(output_dir: str, array_idx: int, device: str = "cpu",
     # bootstrap_<seed>_restart_stats.json. Small; used for the iteration
     # distribution / cap-rate / scheduling analyses (docs/fit_speed_report.md).
     restart_stats: dict = defaultdict(list)      # (bs_seed, save_dir) -> [dict]
+    # Fit journals (kill safety), seeded with what earlier runs journaled for
+    # the component counts being resumed.
+    journals: dict = {}                          # (bs_seed, save_dir) -> journal dict
+    for (b, lbl, sd), jl in resumed.items():
+        if jl.get("best") is not None:
+            best[(b, lbl, sd)] = jl["best"]
+        if jl.get("cap"):
+            cap_hits[(b, lbl, sd)] = jl["cap"]
+        journals.setdefault((b, sd), {"version": JOURNAL_VERSION, "labels": {}})["labels"][lbl] = jl
+    for bs_key, (st, al) in resumed_extra.items():
+        restart_stats[bs_key].extend(st)
+        all_ll[bs_key].extend(al)
+
+    def _journal(bs_seed, label, save_dir, fit_idx, val_ll):
+        """Record a finished restart in its bootstrap's journal (atomic write)."""
+        if not USE_JOURNAL:
+            return
+        bs_key = (bs_seed, save_dir)
+        key = (bs_seed, label, save_dir)
+        j = journals.setdefault(bs_key, {"version": JOURNAL_VERSION, "labels": {}})
+        e = j["labels"].setdefault(label, {"fp": label_fp.get(key), "fits": {}, "best": None, "cap": 0})
+        e["fits"][fit_idx] = {"val_ll": float(val_ll) if np.isfinite(val_ll) else None,
+                              "lambda": spec_lambda.get((bs_seed, label, save_dir, fit_idx))}
+        e["best"] = best.get(key)
+        e["cap"] = cap_hits.get(key, 0)
+        j["stats"] = restart_stats[bs_key]
+        j["all_ll"] = all_ll[bs_key]
+        _atomic_write(_journal_path(save_dir, bs_seed), pickle.dumps(j, protocol=pickle.HIGHEST_PROTOCOL))
 
     def _finalize(bs_seed, label, save_dir, fit_idx, result):
         val_ll = (result.get("val_ll", -np.inf) if result else -np.inf)
@@ -426,6 +586,7 @@ def run_array_task(output_dir: str, array_idx: int, device: str = "cpu",
         if result and result.get("hit_cap", False):
             cap_hits[key] += 1
 
+        _journal(bs_seed, label, save_dir, fit_idx, val_ll)
         _count_done(bs_seed, save_dir, 1)
         return val_ll
 
@@ -440,9 +601,8 @@ def run_array_task(output_dir: str, array_idx: int, device: str = "cpu",
             save_path = Path(save_dir) / f"bootstrap_{bs_seed}_best_fits.pkl"
             save_path.parent.mkdir(parents=True, exist_ok=True)
             if save_all_ll:
-                import json as _json
-                (Path(save_dir) / f"bootstrap_{bs_seed}_restart_val_ll.json").write_text(
-                    _json.dumps(all_ll.pop(bs_key, [])))
+                _atomic_write(Path(save_dir) / f"bootstrap_{bs_seed}_restart_val_ll.json",
+                              json.dumps(all_ll.pop(bs_key, [])).encode())
             _write_restart_stats(Path(save_dir) / f"bootstrap_{bs_seed}_restart_stats.json",
                                  restart_stats.pop(bs_key, []))
             new_results = {}
@@ -466,9 +626,11 @@ def run_array_task(output_dir: str, array_idx: int, device: str = "cpu",
                 except Exception:
                     existing = {}
             existing.update(new_results)
-            save_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(save_path, "wb") as f:
-                pickle.dump(existing, f)
+            _atomic_write(save_path, pickle.dumps(existing))
+            # saved: the journal is no longer needed (and must not be replayed
+            # for a component count saved as failed, which a rerun retries)
+            journals.pop(bs_key, None)
+            _journal_path(save_dir, bs_seed).unlink(missing_ok=True)
             components = sorted(existing.keys())
             total_cap = sum(cap_hits.get((bs_seed, lbl, save_dir), 0) for lbl in new_results)
             cap_str = f"  ⚠ {total_cap} cap hits" if total_cap > 0 else ""
@@ -488,9 +650,19 @@ def run_array_task(output_dir: str, array_idx: int, device: str = "cpu",
             return None
         job, next_fit_idx = nxt
         unit_of[(bs_seed, label, save_dir, next_fit_idx)] = ukey
+        spec_lambda[(bs_seed, label, save_dir, next_fit_idx)] = job["kwargs"]["lambdaIndex"]
         return (job, bs_seed, label, save_dir)
 
     unit_of = dict(seed_unit_key)   # (bs_seed, label, save_dir, fit_idx) → unit key, all candidates
+
+    # Fits done before a kill (journal) or skipped while replaying a search:
+    # deduct them now -- a bootstrap they complete is saved here.
+    for (b, sd), n in n_replayed.items():
+        if n:
+            _count_done(b, sd, n)
+    if not fit_specs:
+        print("All remaining fits were already journaled — results saved.")
+        return
 
     if device == "gpu" and is_greedy_run:
         # ── GPU + greedy: one batched run_gpu call per round ──

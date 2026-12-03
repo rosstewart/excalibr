@@ -303,7 +303,14 @@ def restrict_to_both_modalities(ms) -> None:
     ms.combined_population = "intersection"
 
 
-def combined_calibration_clusters(observations, dataset_names, min_overlap_rows=30):
+# A joint (predictor + functional) model needs at least this many rows measured
+# on both modalities (Ross, 2026-12-02; BRCA2's Sahu 2023 exon-13 cluster had 36
+# and SCN5A 58, both dropped).
+MIN_BOTH_MODALITY_ROWS = 100
+
+
+def combined_calibration_clusters(observations, dataset_names, min_overlap_rows=30,
+                                  min_both_rows=MIN_BOTH_MODALITY_ROWS):
     """Disjoint fit clusters for a combined (predictor + functional) dataset:
     the functional readouts' own clusters (Fit._select_all_calibration_clusters
     on the functional columns alone, so exactly the functional panel's
@@ -312,10 +319,14 @@ def combined_calibration_clusters(observations, dataset_names, min_overlap_rows=
     variant -- chain functional readouts that never share a variant into one
     cluster whose cross-covariances have no data behind them (BRCA2: 15 of 21
     functional pairs never co-observed). A functional readout outside every
-    functional cluster is dropped, as in the functional panel. Genes without
-    a multi-readout functional cluster (a single functional readout, e.g.
-    JAG1/MSH2) keep the all-column clustering. Column indices returned
-    sorted, clusters most informative first."""
+    functional cluster is dropped, as in the functional panel. Genes with a
+    single functional readout (e.g. JAG1/MSH2) keep the all-column clustering.
+    Genes with several functional readouts but no multi-readout functional
+    cluster (SCN5A: Glazer 2020 and Ma 2024 share 2 variants) join each
+    readout to the predictors on its own, never several through the
+    predictors. Clusters with fewer than ``min_both_rows`` rows measured on
+    both a functional readout and a predictor are dropped (0 keeps all).
+    Column indices returned sorted, clusters most informative first."""
     from ..fit_utils.fit import Fit
     pred_names = set(PREDICTOR_DATASET_NAMES.values())
     P = [i for i, n in enumerate(dataset_names) if n in pred_names]
@@ -324,8 +335,22 @@ def combined_calibration_clusters(observations, dataset_names, min_overlap_rows=
     if P and len(F) > 1:
         functional = Fit._select_all_calibration_clusters(obs[:, F], min_overlap_rows=min_overlap_rows)
         if functional:
-            return [sorted(P + [F[i] for i in c]) for c in functional]
-    return Fit._select_all_calibration_clusters(obs, min_overlap_rows=min_overlap_rows)
+            clusters = [sorted(P + [F[i] for i in c]) for c in functional]
+        else:
+            overlap = Fit._overlap_matrix(obs)
+            clusters = [sorted(P + [f]) for f in F
+                        if max(overlap[f, p] for p in P) >= min_overlap_rows]
+            clusters.sort(key=lambda c: overlap[np.ix_(c, c)].sum(), reverse=True)
+    else:
+        clusters = Fit._select_all_calibration_clusters(obs, min_overlap_rows=min_overlap_rows)
+    if P and min_both_rows:
+        meas = ~np.isnan(obs)
+
+        def _both(c):
+            fc = [i for i in c if i not in P]
+            return int((meas[:, fc].any(axis=1) & meas[:, P].any(axis=1)).sum()) if fc else 0
+        clusters = [c for c in clusters if _both(c) >= min_both_rows]
+    return clusters
 
 
 def build_combined_multiscoreset(
