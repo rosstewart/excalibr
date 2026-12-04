@@ -75,7 +75,28 @@ SETTINGS = {"main": dict(pi=0.25, beta=1.0, syn_path=0.0, eps_P=0.0, eps_B=0.0),
             "ovl_high": dict(pi=0.25, beta=1.0, syn_path=0.0, eps_P=0.25, eps_B=0.10),
             "pi10": dict(pi=0.10, beta=1.0, syn_path=0.0, eps_P=0.0, eps_B=0.0),
             "indep": dict(pi=0.25, beta=0.0, syn_path=0.0, eps_P=0.0, eps_B=0.0),
-            "synmis": dict(pi=0.25, beta=1.0, syn_path=0.05, eps_P=0.0, eps_B=0.0)}
+            "synmis": dict(pi=0.25, beta=1.0, syn_path=0.05, eps_P=0.0, eps_B=0.0),
+            # pattern-weight simulation (2026-12-03): class densities differ
+            # between the rows of a sparse readout's "domain" and the rest
+            "subset": dict(pi=0.25, beta=1.0, syn_path=0.0, eps_P=0.0, eps_B=0.0, subset=True),
+            # the subset truth with ovl_mid's class contamination (Ross
+            # 2026-12-04): caps the true evidence near +4 / -3 points, so
+            # overstatement can show (TP53's clean truths sit at +-8)
+            "subset_ovl_mid": dict(pi=0.25, beta=1.0, syn_path=0.0, eps_P=0.10, eps_B=0.05, subset=True)}
+# The "subset" truth (pattern-specific sample weights, Ross 2026-12-03). In
+# "main", a class looks the same whichever readouts a variant was measured
+# on. Here each class has a domain part and a core part with their own
+# densities, both fitted to the real rows of that part: the domain is the
+# rows measured on a sparse readout (TP53 KawOligo: tetramerisation-domain
+# variants, WT-like on transactivation but monomeric) or the rows missing a
+# readout (PTEN: measured on Mighell but not Matreyek). The true LR of a row
+# is its part's P vs B. {dataset label prefix: (readout, domain = measured?)}
+SUBSET_SPLIT = {"TP53_tp53_mv": ("KawOligo", True), "PTEN_mv": ("PTEN_Matreyek_2018", False)}
+# Domain benign rows on a readout with (almost) no real benign rows there:
+# drawn from the reference rows above a threshold, i.e. benign variants are
+# WT-like on it (PTEN: 1 B/LB on Mighell; the alternative, the reference rows'
+# full distribution with its low tail, is what "main" does).
+SUBSET_B_CLEAN = {"PTEN_mv": ("PTEN_Mighell_2018", -1.0)}
 OVERLAP_SETTINGS = ("main", "ovl_mid", "ovl_high")
 ROLE = dict(P=0, B=1, g=2, s=3)
 
@@ -358,6 +379,56 @@ def fit_truth(dd, mult=1.0):
     return out, info
 
 
+def _subset_spec(ds, table):
+    return next((v for k, v in table.items() if ds.startswith(k)), None)
+
+
+def domain_rows(dims, X, spec):
+    """Rows in the domain: measured on (spec[1] True) or missing (False) the readout."""
+    j = list(map(str, dims)).index(spec[0])
+    m = ~np.isnan(X[:, j])
+    return m if spec[1] else ~m
+
+
+def fit_truth_subset(dd, ds, mult):
+    """The "subset" truth: per class, a core and a domain ClassDensity (see
+    SUBSET_SPLIT). A part with < 5 rows of a class falls back to the class
+    as a whole (per readout, ClassDensity's own fallbacks still apply)."""
+    spec = _subset_spec(ds, SUBSET_SPLIT)
+    if spec is None:
+        return None, {"subset": "no split readout for this dataset"}
+    X, c = dd["X"], classes(dd)
+    dom = domain_rows(dd["dims"], X, spec)
+    Pall = c["P_missense"] | c["P_null"]
+    ben = c["B"] if c["B"].sum() >= MIN_CLASS else c["B"] | (dd["S"][:, 3] & ~dd["S"][:, 0])
+    if Pall.sum() < MIN_CLASS or ben.sum() < MIN_CLASS:
+        return None, dict(n_P=int(Pall.sum()), n_B=int(ben.sum()))
+    refm = dd["S"][:, 2] | dd["S"][:, 3]
+    lv = categorical_levels(X)
+    out, info = {"_domain": spec, "_dims": [str(d) for d in dd["dims"]]}, {"split": list(spec)}
+    for part, pm in (("", ~dom), ("@dom", dom)):
+        ref = X[refm & pm] if (refm & pm).sum() >= 20 else X[refm] if refm.sum() >= 20 else X
+        def rows_for(r, fb):
+            return r & pm if (r & pm).sum() >= 5 else (fb & pm if (fb & pm).sum() >= 5 else r)
+        bX = X[rows_for(ben, ben)]
+        clean = _subset_spec(ds, SUBSET_B_CLEAN) if part == "@dom" else None
+        if clean is not None:
+            jj = list(map(str, dd["dims"])).index(clean[0])
+            nb = (~np.isnan(X[ben & pm, jj])).sum()
+            if nb < 5:  # too few real benign rows on it: WT-like reference rows instead
+                keep = refm & pm & (X[:, jj] > clean[1])
+                extra = np.full((int(keep.sum()), X.shape[1]), np.nan)
+                extra[:, jj] = X[keep, jj]
+                bX = np.vstack([bX, extra])
+                info["B@dom_clean"] = dict(readout=clean[0], above=clean[1], n_ref=int(keep.sum()), n_benign=int(nb))
+        out["B" + part] = ClassDensity(bX, X[ben], ref, mult, lv)
+        for k in ("P_missense", "P_null"):
+            r = c[k] if c[k].sum() >= MIN_CLASS else Pall
+            out[k + part] = ClassDensity(X[rows_for(r, Pall)], X[Pall], ref, mult, lv)
+        info.update({f"n_P{part}": int((Pall & pm).sum()), f"n_B{part}": int((ben & pm).sum())})
+    return out, info
+
+
 def choose_bandwidth(dd, ds):
     """Bandwidth multiplier whose simulated gnomAD rows best match the real
     gnomAD rows (mean two-sample KS distance over continuous readouts, at
@@ -416,9 +487,16 @@ def _gnomad_probs(dd, pi, beta, m=10.0):
 
 def true_log_lr(truth, X, mis, eps_P=0.0, eps_B=0.0):
     """Exact population log LR of each row's observed readouts (see the
-    module docstring for the overlap mixture)."""
+    module docstring for the overlap mixture; a "subset" truth uses the
+    row's own part, domain or core)."""
     kp = np.where(mis, truth["P_missense"].logpdf(X), truth["P_null"].logpdf(X))
     kb = truth["B"].logpdf(X)
+    if "_domain" in truth:
+        dom = domain_rows(truth["_dims"], X, truth["_domain"])
+        if dom.any():
+            Xd = X[dom]
+            kp[dom] = np.where(mis[dom], truth["P_missense@dom"].logpdf(Xd), truth["P_null@dom"].logpdf(Xd))
+            kb[dom] = truth["B@dom"].logpdf(Xd)
     if eps_P == 0 and eps_B == 0:
         return kp - kb
     with np.errstate(divide="ignore"):
@@ -451,9 +529,14 @@ def simulate_one(truth, dd, dataset, setting, rep):
             r = unl & (path == cls_is_p)
             look[r] = np.where(rng.random(r.sum()) < eps, not cls_is_p, cls_is_p)
     X = np.full(X0.shape, np.nan)
-    for key, rows in (("B", ~look), ("P_missense", look & mis), ("P_null", look & ~mis)):
-        if rows.any():
-            X[rows] = truth[key].sample(rng, int(rows.sum()))
+    parts = [("", np.ones(n, bool))]
+    if "_domain" in truth:  # "subset" truth: domain rows from the domain densities
+        dom = domain_rows(dd["dims"], X0, truth["_domain"])
+        parts = [("", ~dom), ("@dom", dom)]
+    for part, pm in parts:
+        for key, rows in (("B", ~look & pm), ("P_missense", look & mis & pm), ("P_null", look & ~mis & pm)):
+            if rows.any():
+                X[rows] = truth[key + part].sample(rng, int(rows.sum()))
     X[np.isnan(X0)] = np.nan
     true_llr = true_log_lr(truth, X, mis, cfg.get("eps_P", 0.0), cfg.get("eps_B", 0.0))
     evaluated = (c["P_missense"] | c["P_null"] | c["B"])
@@ -466,10 +549,20 @@ def simulate_one(truth, dd, dataset, setting, rep):
 def _simulate_dataset(f, out_dir, reps, settings):
     ds = f.stem
     dd = load_dump(f)
-    truth, info, _ = choose_bandwidth(dd, ds)
+    truth, info, mult = choose_bandwidth(dd, ds)
     if truth is None:
         print(f"{ds}: skipped (P/LP {info['n_P']}, benign {info['n_B']} < {MIN_CLASS})", flush=True)
         return ds, info
+    if any(SETTINGS[s].get("subset") for s in settings):
+        # one truth per output dir (oracle_for reads <out>/truth): simulate
+        # "subset" into its own directory
+        if not all(SETTINGS[s].get("subset") for s in settings):
+            raise ValueError("simulate the subset setting into its own output directory")
+        truth, sinfo = fit_truth_subset(dd, ds, mult)
+        if truth is None:
+            print(f"{ds}: skipped for subset ({sinfo})", flush=True)
+            return ds, sinfo
+        info = dict(info, **sinfo)
     (out_dir / "truth").mkdir(parents=True, exist_ok=True)
     with open(out_dir / "truth" / f"{ds}.pkl", "wb") as fh:
         pickle.dump(truth, fh)

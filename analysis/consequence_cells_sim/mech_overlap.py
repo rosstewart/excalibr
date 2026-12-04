@@ -187,7 +187,7 @@ def sim_truth(c, grid):
     from scipy.stats import norm
     from analysis.consequence_cells_sim import generate as G
     k = c["kappa"]
-    loc = dict(ptv=-k * c.get("ptv_loc", 1.0), abn=-k, int=-k / 2)
+    loc = {j: v for j, v in G.class_locs(c).items() if j != "nor"}
     out, f = {}, {}
     for csq, key in (("PTV", "ptv"), ("missense", "mis")):
         P = G.truth(c, csq)["P"]

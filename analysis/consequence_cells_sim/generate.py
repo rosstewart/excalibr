@@ -70,6 +70,9 @@ DEFAULTS = dict(
     # median sits 1.0x the P/LP missense distance from benign where PTV and missense overlap, 1.3x elsewhere and 4-6x
     # in LDLR, G6PD and CTCF (real_overlap/rel_yang_real.csv). Slices only; != 1 adds a component (K + 1).
     ptv_loc=1.0,
+    # intermediate (hypomorph) class location as a fraction of kappa: -int_loc * kappa (default 0.5 = -kappa / 2;
+    # 0.25 = mild, close to normal). Hypomorph cells only.
+    int_loc=0.5,
     # population consequence shares: median over the large-cell datasets (missense 0.75, synonymous 0.22, PTV 0.02)
     pop_share=dict(synonymous=0.22, missense=0.75, PTV=0.03),
     # control mixes among the modelled consequences: P/LP PTV 0.31, synonymous 0.001; B/LB synonymous 0.91
@@ -173,7 +176,8 @@ def design():
 
 
 def rng_for(cell, rep):
-    return np.random.default_rng([zlib.crc32(cell["cell_id"].encode()), int(rep)])
+    # seed_id (optional): cells that share it draw identical data (e.g. the same truth fitted at different K)
+    return np.random.default_rng([zlib.crc32(cell.get("seed_id", cell["cell_id"]).encode()), int(rep)])
 
 
 # ── exact truth by enumeration ───────────────────────────────────────────────────────────────────────────────────
@@ -242,15 +246,20 @@ def truth(c, csq):
     return dict(pi=pi, P=P, B=B)
 
 
+def class_locs(c):
+    """Score-class locations (sd 1): PTV LoF -ptv_loc kappa, abnormal -kappa, intermediate -int_loc kappa, normal 0."""
+    k = c["kappa"]
+    return dict(ptv=-k * c.get("ptv_loc", 1.0), abn=-k, int=-k * c.get("int_loc", 0.5), nor=0.0)
+
+
 def _comp_logpdf(x, c):
     k = c["kappa"]
     if c.get("shape") == "skew":   # misfit slice: standardized skew-normal components (a = 4), same locations
         a = 4.0
         dl = a / np.sqrt(1 + a * a); mu, sd = dl * np.sqrt(2 / np.pi), np.sqrt(1 - 2 * dl * dl / np.pi)
         f = lambda loc: sps.skewnorm.logpdf(x, a, loc=loc - mu / sd, scale=1 / sd)
-        return dict(ptv=f(-k * c.get("ptv_loc", 1.0)), abn=f(-k), int=f(-k / 2), nor=f(0.0))
-    return dict(ptv=sps.norm.logpdf(x, -k * c.get("ptv_loc", 1.0), 1), abn=sps.norm.logpdf(x, -k, 1),
-                int=sps.norm.logpdf(x, -k / 2, 1), nor=sps.norm.logpdf(x, 0, 1))
+        return {j: f(v) for j, v in class_locs(c).items()}
+    return {j: sps.norm.logpdf(x, v, 1) for j, v in class_locs(c).items()}
 
 
 def _mix_logpdf(x, c, shares):
@@ -270,7 +279,7 @@ def true_component_params(c):
     """True components in production (skew, loc, scale) format, abnormal first."""
     k = c["kappa"]
     comps = ([(0.0, -k * c["ptv_loc"], 1.0)] if c.get("ptv_loc", 1.0) != 1.0 else []) + [(0.0, -k, 1.0)] + \
-        ([(0.0, -k / 2, 1.0)] if c.get("hypomorph") else []) + [(0.0, 0.0, 1.0)]
+        ([(0.0, -k * c.get("int_loc", 0.5), 1.0)] if c.get("hypomorph") else []) + [(0.0, 0.0, 1.0)]
     return comps
 
 
@@ -296,8 +305,8 @@ def _draw(rng, c, csq, n, path=None, path_weight=None):
         z = (sps.skewnorm.rvs(a, size=n, random_state=rng) - mu) / sd
     else:
         z = rng.standard_normal(n)
-    loc = np.where(cls == "ptv", -k * c.get("ptv_loc", 1.0),
-                   np.where(cls == "abn", -k, np.where(cls == "int", -k / 2, 0.0)))
+    L = class_locs(c)
+    loc = np.where(cls == "ptv", L["ptv"], np.where(cls == "abn", L["abn"], np.where(cls == "int", L["int"], 0.0)))
     return loc + z, hi, pth, cls
 
 

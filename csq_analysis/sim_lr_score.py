@@ -97,6 +97,33 @@ def combine(bsrc, psrc):
     return np.where(conflict, 0, ben + pat), conflict
 
 
+def cllr_metrics(med, cons, tl, isp, pi):
+    """Weight-free proper scores of the estimated log LR against the draws' true labels (Ross 2026-12-04):
+        cllr        log-likelihood-ratio cost (Brummer): 0.5 [mean_P log2(1 + 1/LR) + mean_B log2(1 + LR)], classes
+                    weighted equally whatever the prior; _P / _B its two class halves (x 0.5 each)
+        xent        the same cross-entropy with the classes weighted by the true prior (posterior log loss at the
+                    true prior, so prior error is excluded), bits
+    for the median LR (med) and the conservative 5/95 LR (cons); _x = minus the same score of the true LR (the true
+    LR minimises both in expectation, so _x is the excess over the best achievable, >= 0 up to sampling noise)."""
+    out = {}
+    if not (isp.any() and (~isp).any()):
+        return out
+    L2 = np.log(2)
+    for lab, l in (("med", med), ("cons", cons), ("true", tl)):
+        p_term = np.logaddexp(0, -l[isp]).mean() / L2          # pathogenic draws: log2(1 + 1/LR)
+        b_term = np.logaddexp(0, l[~isp]).mean() / L2          # benign draws: log2(1 + LR)
+        lp = _logit(pi)
+        xp = np.logaddexp(0, -(l[isp] + lp)).mean() / L2
+        xb = np.logaddexp(0, l[~isp] + lp).mean() / L2
+        out[f"cllr_{lab}"], out[f"cllr_{lab}_P"], out[f"cllr_{lab}_B"] = 0.5 * (p_term + b_term), 0.5 * p_term, 0.5 * b_term
+        out[f"xent_{lab}"] = pi * xp + (1 - pi) * xb
+    for lab in ("med", "cons"):
+        for k in ("", "_P", "_B"):
+            out[f"cllr_{lab}{k}_x"] = out[f"cllr_{lab}{k}"] - out[f"cllr_true{k}"]
+        out[f"xent_{lab}_x"] = out[f"xent_{lab}"] - out["xent_true"]
+    return out
+
+
 def score_option(z, arms, pi, tl_pts, masks, mappings, truth50):
     """arms: (benign-side arm, pathogenic-side arm). Metrics dict for one option of one run."""
     ab, ap = arms
@@ -109,6 +136,7 @@ def score_option(z, arms, pi, tl_pts, masks, mappings, truth50):
     cons, conflict = combine(conservative(lb), conservative(lp))
     out |= _summ("lr", split_error(cons / PT_UNIT, tl_pts), masks)
     out["conflict"] = float(conflict.mean())
+    out |= cllr_metrics(med, cons, z["missense__true_llr"].astype(float), z["missense__is_path"].astype(bool), pi)
     # posterior level: log odds relative to the true prior (prior error included)
     prior_used = np.where(cons < 0, prb, prp)
     shift = np.where(cons < 0, _logit(prb), _logit(prp)) - _logit(pi)
@@ -168,7 +196,7 @@ def score_run(npz, row, cell, pool="pool", mis="mis_Ball"):
         for s in side_specs():
             ub, up = choose(s, crit)
             arm_pair = (mis if ub else pool, mis if up else pool)
-            res.append(dict(option=f"side:{s['bgate']}{_t(s['bthr'])}|{s['pgate']}{_t(s['pthr'])}", use_b=ub,
+            res.append(dict(option=f"side:{s['bgate']}{_t(s['bthr'])}|{s['pgate']}{_t(s['pthr'])}{s.get('tag', '')}", use_b=ub,
                             use_p=up, **score_option(z, arm_pair, pi, tl_pts, masks, mappings, truth50)))
     if pool in arms and mis in arms:
         res.append(dict(option="decomposition", **decompose(z, cell, pool, mis, masks)))
@@ -271,7 +299,8 @@ def _one(args):
                 blb_mis_shift=float(cell.get("blb_mis_shift", 0.0)), kappa=cell["kappa"],
                 shape=cell.get("shape", "gauss"), assay=cell["assay"], eta_b=float(cell.get("eta_b", 0.0)),
                 n_plp_mis=row["n_plp_mis"], true_ks_mis_sev=crit.get("true_ks_mis_sev", np.nan),
-                true_ks_ptv_sev=crit.get("true_ks_ptv_sev", np.nan))
+                true_ks_ptv_sev=crit.get("true_ks_ptv_sev", np.nan), sx_block=cell.get("sx_block", ""),
+                cell_id=cell.get("cell_id", ""))
     return [dict(r, **meta) for r in res], dict(meta, **crit)
 
 
@@ -283,7 +312,7 @@ def conditions(df):
 
 
 def summarise(df, by):
-    num = [c for c in df.columns if c.startswith(("lr", "post", "pts__", "pts50__", "dec_", "conflict", "use_",
+    num = [c for c in df.columns if c.startswith(("lr", "post", "pts__", "pts50__", "dec_", "conflict", "use_", "cllr", "xent",
                                                    "prior_"))]
     g = df.groupby(["option"] + list(by), dropna=False, observed=True)
     t = g[num].mean()
@@ -313,8 +342,9 @@ def run(sim_dir, workers=16, pool="pool", mis="mis_Ball", only=None):
     out = sim / "analysis_lr"
     out.mkdir(exist_ok=True)
     df.to_pickle(out / "per_run.pkl.gz")
+    pd.DataFrame([c for _, c in res]).to_pickle(out / "criteria.pkl.gz")     # per-run routing criteria
     tabs = [summarise(df, [by]).rename(columns={by: "condition"}).assign(by=by)
-            for by in ("cond_gamma", "cond_sev", "cond_benign", "cond_prior", "size", "experiment")]
+            for by in ("cond_gamma", "cond_sev", "cond_benign", "cond_prior", "size", "experiment", "sx_block")]
     t = pd.concat(tabs + [summarise(df, []).assign(by="all", condition="all")], ignore_index=True)
     t.to_csv(out / "by_condition.csv", index=False)
     print(f"{len(df)} rows, {len(errs)} run errors -> {out}")

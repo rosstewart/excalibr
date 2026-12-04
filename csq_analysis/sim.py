@@ -25,6 +25,9 @@ Experiments (design(); frozen with the git hash in bundle.json):
     SF  minimum n: missense P/LP x missense B/LB counts
     SG  (opt-in, not in EXPERIMENTS) severity direction: PTVs LESS severe than missense (ptv_loc < 1, e.g. dominant-
         negative missense), the direction where pooling can overstate missense pathogenic evidence; SA has only > 1
+    SM  (opt-in) misspecification: the fitted K below the true class count (mild / moderate intermediate pathogenic
+        classes, PTV LoF at its own location), next to the correctly specified fit and one K + 1 fit; every other
+        experiment fits K = the true class count
     SX  (opt-in) crossed design for LR- and posterior-level targets: true missense prior 0.03-0.6 (every other
         experiment has 0.097) x detection, PTV severity and benign-missense shift (each in both directions), plus a
         seeded space-filling block over all generative factors incl. skew-normal classes (fit with skew-normal
@@ -160,6 +163,68 @@ def _design_sx():
     return out
 
 
+SM_HYPO_NU, SM_INT_LOC, SM_PTV_LOC = (0.2, 0.4), (0.25, 0.5), (0.5, 0.75, 1.5)
+
+
+def _design_sm():
+    """SM (opt-in, Ross 2026-12-04): fits with too few components for mild or moderate shifts, as seen in some real
+    assays; the fit-based (real-data) simulation cannot test this because its truth is itself a K-component fit.
+    Crossed with size (mid, large) and true missense prior (0.09, 0.3); kappa 3.5, fitness assay. Blocks (sx_block):
+        misspec_hypo      intermediate pathogenic class (hypomorph share nu 0.2 / 0.4 of protein-pathogenic missense,
+                          and the PTV partial share) at -int_loc kappa, mild 0.25 / moderate 0.5; fit K 2 (one too
+                          few) vs 3 (true)
+        misspec_ptvloc    PTV LoF at -ptv_loc kappa (0.5 / 0.75 less severe, 1.5 more severe than abnormal missense);
+                          fit K 2 vs 3 (true)
+        misspec_hypo_det  the moderate hypomorph (nu 0.3) with missense detected less (g 0.5) or PTVs detected less
+                          (tau 0.5); fit K 2 vs 3
+        overfit           no intermediate class (true K 2), missense detected less (g 0.5), similar (0.8) or more
+                          (PTV tau 0.5), fit at K 2 (true) vs 3 vs 4
+        overfit_k3        true K 3 fit at K 4: moderate hypomorph nu 0.4 (pairs with misspec_hypo K 3) and PTV LoF at
+                          1.5x (pairs with misspec_ptvloc K 3)
+        n_ptv             missense P/LP n 5 / 10 / 20 / 40 x PTV P/LP n 0 / 5 / 20 / 80 x detection (similar, missense
+                          detected less, more), true prior 0.09, mid size, K = true: separates what extra (PTV) P/LP
+                          add to the shared component shapes (missense arm; PTV n 0 = missense-only shapes) from what
+                          they add to the pooled P/LP count (pooled arm), at matched missense n (Ross 2026-12-04);
+                          detection also mildly less (g 0.8) / PTVs mildly less (tau 0.8) for moderate shifts
+        n_blb             the benign-side mirror: missense B/LB n 5 / 10 / 20 / 40 x synonymous B/LB n 0 / 5 / 20 / 80
+                          x benign-missense shift (-0.6 / -0.3 more normal, 0, +0.3 / +0.6 toward abnormal; truly benign missense
+                          in every sample) at the default mid P/LP, prior 0.09, K = true. Compare mis (missense B/LB
+                          only) with mis_Ball (all B/LB) and mis_Bmis_syn; synonymous B/LB n 0 = missense-only shapes
+                          on the benign side (Ross 2026-12-04)
+    fit_K is set on every SM cell (in its cell_id); seed_id (the cell_id without fit_K) makes the fits of one truth at
+    different K use identical data and bootstrap draws, so the K comparisons are paired."""
+    out = []
+    for size, p in itertools.product(("mid", "large"), (0.09, 0.3)):
+        base = dict(kappa=3.5, pi_prot=dict(missense=p), mis_mech=_mis_mech(0.8))
+        add = (lambda blk, **o: out.append(dict(_cell("SM", size, **base | o), sx_block=blk)))   # noqa: E731
+        for nu, il, k in itertools.product(SM_HYPO_NU, SM_INT_LOC, (2, 3)):
+            add("misspec_hypo", hypomorph=True, nu=nu, int_loc=il, fit_K=k)
+        for loc, k in itertools.product(SM_PTV_LOC, (2, 3)):
+            add("misspec_ptvloc", ptv_loc=loc, fit_K=k)
+        for (g, tau), k in itertools.product(((0.5, 0.95), (0.95, 0.5)), (2, 3)):
+            add("misspec_hypo_det", hypomorph=True, nu=0.3, mis_mech=_mis_mech(g), tau_ptv=tau, fit_K=k)
+        for (g, tau), k in itertools.product(((0.5, 0.95), (0.8, 0.95), (0.95, 0.5)), (2, 3, 4)):
+            add("overfit", mis_mech=_mis_mech(g), tau_ptv=tau, fit_K=k)
+        add("overfit_k3", hypomorph=True, nu=0.4, int_loc=0.5, fit_K=4)
+        add("overfit_k3", ptv_loc=1.5, fit_K=4)
+    det_sm = dict(SX_DETECTION, mis_mild_more=(0.95, 0.8))     # + mild PTVs-detected-less (missense detected more)
+    for nm, npt, det in itertools.product((5, 10, 20, 40), (0, 5, 20, 80),
+                                          ("similar", "mis_less", "mis_mild_less", "mis_more", "mis_mild_more")):
+        g, tau = det_sm[det]
+        out.append(dict(_cell("SM", "mid", kappa=3.5, pi_prot=dict(missense=0.09), mis_mech=_mis_mech(g), tau_ptv=tau,
+                              n_plp=nm + npt, plp_mix=dict(synonymous=0.0, missense=nm / (nm + npt), PTV=npt / (nm + npt)),
+                              fit_K=2), sx_block="n_ptv"))
+    for nb, ns, dl in itertools.product((5, 10, 20, 40), (0, 5, 20, 80), (-0.6, -0.3, 0.0, 0.3, 0.6)):
+        over = dict(kappa=3.5, pi_prot=dict(missense=0.09), mis_mech=_mis_mech(0.8), fit_K=2,
+                    n_blb=nb + ns, blb_mix=dict(synonymous=ns / (nb + ns), missense=nb / (nb + ns), PTV=0.0))
+        if dl:
+            over["blb_mis_shift"] = dl
+        out.append(dict(_cell("SM", "mid", **over), sx_block="n_blb"))
+    for c in out:                      # the same truth at every fitted K draws identical data (paired comparisons)
+        c["seed_id"] = c["cell_id"].replace(f"_fit_K{c['fit_K']}", "")
+    return out
+
+
 def _make_cell_mix(exp, size, mix, **over):
     from analysis.consequence_cells_sim import generate as G
     return G.make_cell(exp, size, mix, **over)
@@ -194,6 +259,8 @@ def design(experiments=EXPERIMENTS):
                                plp_mix=dict(synonymous=0.0, missense=nm / (nm + 20), PTV=20 / (nm + 20)), **_blb(nb)))
     if "SX" in experiments:
         cells += _design_sx()
+    if "SM" in experiments:
+        cells += _design_sm()
     seen, out = set(), []
     for c in cells:
         if c["cell_id"] not in seen:
@@ -381,7 +448,8 @@ def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT, arms=STRATA_ARMS, mappings=MAPPIN
     t0 = time.time()
     row = {k: (v if not isinstance(v, dict) else json.dumps(v, sort_keys=True)) for k, v in c.items()}
     row.update(rep=int(rep), B=B, R=R, **truth_row(c))
-    K = G.n_components(c)
+    K = int(c.get("fit_K") or G.n_components(c))           # fit_K (SM): fitted K differs from the true class count
+    row.update(true_K=G.n_components(c), fit_K=K)
     cfgname = c.get("fit_config", "S1_m5")
     try:
         d = make_data(c, rep)

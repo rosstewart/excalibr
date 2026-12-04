@@ -269,6 +269,53 @@ def summarise(rows):
     return r
 
 
+def jeffreys(per, n, q=(0.05, 0.95), boot=None, draws=20000, seed=0):
+    """OPT-IN (not used by any default path; Ross 2026-12-03: not a default without his approval). Jeffreys
+    (Beta(1/2, 1/2)) treatment of gamma as a proportion of an effective count, for the boundary problem at gamma
+    near 1 (a small P/LP sample with no undetected variants gives gamma-hat = 1 in every bootstrap, so the bootstrap
+    interval collapses to [1, 1]).
+        per   per-bootstrap one_fit dicts (in-bag, criteria.inbag_scores); n: {consequence: P/LP count}
+        point gamma_c = (n gamma-hat + 1/2) / (n + 1), gamma-hat the bootstrap median; d_gamma from the shrunk gammas
+        interval union of the bootstrap q-interval and the Jeffreys interval Beta(n g + 1/2, n (1 - g) + 1/2)
+              (d_gamma: Monte Carlo difference of the two consequences' Jeffreys Betas, union with its bootstrap
+              interval). n g is an effective count (overlap variants count fractionally): an approximation.
+    Returns {<key>_jf_med, <key>_jf_q05, <key>_jf_q95} for gamma_missense, gamma_PTV, d_gamma."""
+    df = pd.DataFrame(per)
+    summ = {}
+    for k in ("gamma_missense", "gamma_PTV", "d_gamma"):
+        a = df[k].to_numpy(float) if k in df else np.array([])
+        a = a[np.isfinite(a)]
+        if len(a):
+            summ[k] = (float(np.median(a)), *(float(v) for v in np.quantile(a, q)))
+    return jeffreys_summary(summ, n, q, draws, seed)
+
+
+def jeffreys_summary(summ, n, q=(0.05, 0.95), draws=20000, seed=0):
+    """jeffreys() from bootstrap summaries only: summ = {gamma_missense / gamma_PTV / d_gamma: (median, lo, hi)} with
+    lo / hi the bootstrap q-quantiles (e.g. the est_ib_* columns of a sim results row). OPT-IN, as jeffreys()."""
+    from scipy.stats import beta
+    rng = np.random.default_rng(seed)
+    out, sims = {}, {}
+    for c in ("missense", "PTV"):
+        k, nn = f"gamma_{c}", n.get(c)
+        s = summ.get(k)
+        if s is None or not np.all(np.isfinite(s)) or not nn:
+            continue
+        g, lo_b, hi_b = s
+        A, B = nn * g + 0.5, nn * (1 - g) + 0.5
+        lo_j, hi_j = beta.ppf(q, A, B)
+        out[f"{k}_jf_med"] = (nn * g + 0.5) / (nn + 1)
+        out[f"{k}_jf_q05"], out[f"{k}_jf_q95"] = float(min(lo_b, lo_j)), float(max(hi_b, hi_j))
+        sims[c] = beta.rvs(A, B, size=draws, random_state=rng)
+    if len(sims) == 2:
+        dj = np.quantile(sims["missense"] - sims["PTV"], q)
+        s = summ.get("d_gamma")
+        db = s[1:] if s is not None and np.all(np.isfinite(s)) else dj
+        out["d_gamma_jf_med"] = out["gamma_missense_jf_med"] - out["gamma_PTV_jf_med"]
+        out["d_gamma_jf_q05"], out["d_gamma_jf_q95"] = float(min(db[0], dj[0])), float(max(db[1], dj[1]))
+    return out
+
+
 def flags(r, dg=DG_FLAG, tv=TV_FLAG):
     """Provisional pooling flags on bootstrap medians (thresholds to be set in simulation)."""
     d, t = r.get("d_gamma_med", np.nan), r.get("tv_D_med", np.nan)

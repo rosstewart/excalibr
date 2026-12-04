@@ -82,7 +82,7 @@ def true_ks(c, grid_n=4001):
     from scipy.stats import norm
     from analysis.consequence_cells_sim import generate as G
     k = c["kappa"]
-    loc = dict(ptv=-k * c.get("ptv_loc", 1.0), abn=-k, int=-k / 2)
+    loc = {j: v for j, v in G.class_locs(c).items() if j != "nor"}
     g = np.linspace(-k * max(c.get("ptv_loc", 1.0), 1.0) - 6, 6, grid_n)
     F = {}
     for csq in ("missense", "PTV"):
@@ -146,25 +146,62 @@ def rule_specs():
 BGATES = (("none", np.nan), ("always", np.nan), ("absdg", 0.05), ("absdg", 0.1), ("absdg", 0.15), ("absdg", 0.2),
           ("negdg", 0.1), ("posdg", 0.1), ("bbias", 0.25), ("bbias", 0.5), ("bbias", 1.0),
           ("dgci", 0.0), ("dgci", 0.05), ("dgci", 0.1), ("posci", 0.0), ("posci", 0.1), ("negci", 0.0), ("negci", 0.1))
+# the same d_gamma gates on other d_gamma sources (Ross 2026-12-04: does the Jeffreys correction give a better gate?):
+# @ib = each bootstrap's gamma from its own in-bag P/LP (est_ib_*), @jf = Jeffreys on the in-bag summaries
+# (criteria.jeffreys_summary, opt-in). Rows without est_ib_* (sim_routing) never route on these.
+BGATES += tuple((f"{g}@{src}", t) for src in ("ib", "jf")
+                for g, t in (("absdg", 0.05), ("absdg", 0.1), ("absdg", 0.2), ("negdg", 0.1), ("posdg", 0.1),
+                             ("dgci", 0.0), ("dgci", 0.1), ("posci", 0.0), ("posci", 0.1), ("negci", 0.0),
+                             ("negci", 0.1)))
 PGATES = (("none", np.nan), ("always", np.nan), ("ks1", 0.2), ("ks1", 0.3), ("ks1", 0.4), ("ks2", 0.3),
           ("ksptv", 0.3), ("pbias", 0.1), ("pbias", 0.25), ("pbias2", 0.25))
+# consistency gates (Ross 2026-12-04: n-aware gates): route a side when the pooled median LR lies outside the missense
+# arm's own 5-95% LR interval for more than a share thr of that side's variants (benign side: pooled LR < 1,
+# pathogenic side: pooled LR > 1). The missense interval widens at small n, so the gate pools there by itself; it
+# weighs the routed arm's own precision cost, which the d_gamma gates do not. crit cons_b / cons_p (run_criteria).
+BGATES += (("consist", 0.2), ("consist", 0.35), ("consist", 0.5), ("consist", 0.7))
+PGATES += (("consist", 0.2), ("consist", 0.35), ("consist", 0.5), ("consist", 0.7))
 COMBOS = ((("absdg", 0.1), ("ks1", 0.3)), (("absdg", 0.1), ("ks2", 0.3)), (("absdg", 0.1), ("pbias", 0.1)),
           (("always", np.nan), ("always", np.nan)))
 
 
-def side_specs(nmin=5, nptv=5):
+# per-consequence n floors crossed with the main gates (Ross 2026-12-04: n terms in the gate, one per consequence,
+# both sides). Benign side: missense P/LP n >= nmin and PTV P/LP n >= nptv_b; pathogenic side: missense P/LP n >= nmin
+# and PTV P/LP n >= nptv (the KS gates already need it). Options carry the floors in their tag (" n<m>/<p>").
+N_MIS_GRID, N_PTV_GRID = (5, 10, 20, 40), (0, 5, 10, 20)
+N_BGATES = (("always", np.nan), ("absdg", 0.1), ("absdg", 0.2), ("posdg", 0.1), ("negdg", 0.1), ("dgci@jf", 0.0),
+            ("consist", 0.35), ("consist", 0.5))
+N_PGATES = (("always", np.nan), ("ks1", 0.3), ("pbias", 0.1), ("consist", 0.35), ("consist", 0.5))
+
+
+def side_specs(nmin=5, nptv=5, n_grid=True):
+    """The side-by-side option menu. Base options (floors nmin / nptv, no PTV floor on the benign side) keep their
+    names; with n_grid, every (missense floor, PTV floor) pair of N_MIS_GRID x N_PTV_GRID is added for the main gates
+    of each side, tagged ' n<missense>/<PTV>'."""
     sp = [dict(bgate=b, bthr=bt, pgate="none", pthr=np.nan) for b, bt in BGATES]
     sp += [dict(bgate="none", bthr=np.nan, pgate=p, pthr=pt) for p, pt in PGATES if p != "none"]
     sp += [dict(bgate=b[0], bthr=b[1], pgate=p[0], pthr=p[1]) for b, p in COMBOS]
-    return [dict(rule="side", nmin=nmin, nptv=nptv, bounds="5/95", **s) for s in sp]
+    out = [dict(rule="side", nmin=nmin, nptv=nptv, nptv_b=0, tag="", bounds="5/95", **s) for s in sp]
+    if n_grid:
+        for m, q in itertools.product(N_MIS_GRID, N_PTV_GRID):
+            tag = f" n{m}/{q}"
+            out += [dict(rule="side", nmin=m, nptv=q, nptv_b=q, tag=tag, bounds="5/95", bgate=b, bthr=bt,
+                         pgate="none", pthr=np.nan) for b, bt in N_BGATES]
+            out += [dict(rule="side", nmin=m, nptv=q, nptv_b=q, tag=tag, bounds="5/95", bgate="none",
+                         bthr=np.nan, pgate=p, pthr=pt) for p, pt in N_PGATES]
+    return out
 
 
 def gate_benign(gate, thr, crit):
     """Benign side from the missense arm? crit: dg, ben_bias_pts (estimated), dg_q05 / dg_q95 (bootstrap 5-95%
     interval of d_gamma: dgci routes when the interval lies beyond +-thr, posci / negci one direction only). n checks
-    are the caller's."""
-    dg, bb = crit.get("dg", np.nan), crit.get("ben_bias_pts", np.nan)
-    lo, hi = crit.get("dg_q05", np.nan), crit.get("dg_q95", np.nan)
+    are the caller's. gate@src reads d_gamma from crit dg_<src>, dg_<src>_q05, dg_<src>_q95 instead."""
+    sfx = ""
+    if "@" in gate:
+        gate, src = gate.split("@")
+        sfx = f"_{src}"
+    dg, bb = crit.get(f"dg{sfx}", np.nan), crit.get("ben_bias_pts", np.nan)
+    lo, hi = crit.get(f"dg{sfx}_q05", np.nan), crit.get(f"dg{sfx}_q95", np.nan)
     if gate in ("dgci", "posci", "negci"):             # bootstrap 5-95% interval of d_gamma beyond +-thr
         pos, neg = bool(np.isfinite(lo) and lo > thr), bool(np.isfinite(hi) and hi < -thr)
         return {"dgci": pos or neg, "posci": pos, "negci": neg}[gate]
@@ -172,6 +209,9 @@ def gate_benign(gate, thr, crit):
         return False
     if gate == "always":
         return True
+    if gate == "consist":
+        v = crit.get("cons_b", np.nan)
+        return bool(np.isfinite(v) and v > thr)
     if gate == "absdg":
         return bool(np.isfinite(dg) and abs(dg) > thr)
     if gate == "negdg":
@@ -191,6 +231,9 @@ def gate_path(gate, thr, crit, ks_ok):
         return False
     if gate == "always":
         return True
+    if gate == "consist":
+        v = crit.get("cons_p", np.nan)
+        return bool(np.isfinite(v) and v > thr)
     if gate in ("ks1", "ks2", "ksptv"):
         k = crit.get({"ks1": "ks_mis_sev", "ks2": "ks_two", "ksptv": "ks_ptv_sev"}[gate], np.nan)
         return bool(ks_ok and np.isfinite(k) and k > thr)
@@ -206,8 +249,10 @@ def choose(s, crit):
     if s["rule"] == "side":
         enough = crit["n_mis"] >= s["nmin"]
         ks_ok = crit["n_ptv"] >= s["nptv"]
-        return (enough and gate_benign(s["bgate"], s["bthr"], crit),
-                enough and gate_path(s["pgate"], s["pthr"], crit, ks_ok))
+        ptv_b = crit["n_ptv"] >= s.get("nptv_b", 0)
+        p_floor = ks_ok if s.get("tag") else True           # tagged options: PTV floor on every pathogenic gate
+        return (enough and ptv_b and gate_benign(s["bgate"], s["bthr"], crit),
+                enough and p_floor and gate_path(s["pgate"], s["pthr"], crit, ks_ok))
     dg, n, npt = crit["dg"], crit["n_mis"], crit["n_ptv"]
     enough = n >= s["nmin"]
     r = s["rule"]
@@ -266,6 +311,36 @@ def _metrics(est, tru, is_path, pi, conflict):
     return {k: float(v) for k, v in m.items()}
 
 
+def consistency(z, pool=ARM_P, mis=ARM_M):
+    """Share of variants whose pooled median log LR lies outside the missense arm's 5-95% log LR interval, among
+    the variants the pooled arm puts on the benign side (cons_b) and on the pathogenic side (cons_p). Computed on
+    the run's evaluation draws of missense (in real data: the assayed missense variants); uses estimates only."""
+    kp, km = f"missense__{pool}__tavtigian__llr", f"missense__{mis}__tavtigian__llr"
+    if kp not in z or km not in z:
+        return dict(cons_b=np.nan, cons_p=np.nan)
+    lp, lm = z[kp].astype(float), z[km].astype(float)
+    med = lp[PCT_IDX["50"]]
+    out = (med < lm[PCT_IDX["5"]]) | (med > lm[PCT_IDX["95"]])
+    b, p = med < 0, med > 0
+    return dict(cons_b=float(out[b].mean()) if b.any() else np.nan, cons_p=float(out[p].mean()) if p.any() else np.nan)
+
+
+def inbag_dgamma(row):
+    """d_gamma sources for the @ib / @jf gates: in-bag bootstrap median and 5-95% interval (est_ib_d_gamma_*), and
+    Jeffreys (criteria.jeffreys_summary, opt-in) on the in-bag gamma summaries with n = P/LP count per consequence.
+    NaN when the row has no in-bag columns."""
+    from csq_analysis.criteria import jeffreys_summary
+    g = (lambda k: float(row.get(k, np.nan)))
+    out = dict(dg_ib=g("est_ib_d_gamma_med"), dg_ib_q05=g("est_ib_d_gamma_q05"), dg_ib_q95=g("est_ib_d_gamma_q95"),
+               dg_jf=np.nan, dg_jf_q05=np.nan, dg_jf_q95=np.nan)
+    summ = {k: tuple(g(f"est_ib_{k}_{s}") for s in ("med", "q05", "q95")) for k in ("gamma_missense", "gamma_PTV",
+                                                                                     "d_gamma")}
+    j = jeffreys_summary(summ, {"missense": int(row["n_plp_mis"]), "PTV": int(row["n_plp_ptv"])}, draws=5000)
+    if "d_gamma_jf_med" in j:
+        out.update(dg_jf=j["d_gamma_jf_med"], dg_jf_q05=j["d_gamma_jf_q05"], dg_jf_q95=j["d_gamma_jf_q95"])
+    return out
+
+
 def run_criteria(z, row, cell):
     """The run's estimated (and true) routing criteria from its saved training scores and its results row."""
     tr = dict(score=z["train__score"].astype(float), csq=z["train__csq"], plp=z["train__plp"],
@@ -273,6 +348,8 @@ def run_criteria(z, row, cell):
     crit = dict(dg=float(row.get("est_d_gamma_med", np.nan)), n_mis=int(row["n_plp_mis"]),
                 n_ptv=int(row["n_plp_ptv"]), dg_q05=float(row.get("est_d_gamma_q05", np.nan)),
                 dg_q95=float(row.get("est_d_gamma_q95", np.nan)))
+    crit.update(inbag_dgamma(row))
+    crit.update(consistency(z))
     crit["path_bias_pts"], crit["ben_bias_pts"] = implied_bias(float(row.get("est_gamma_all_med", np.nan)),
                                                                float(row.get("est_gamma_missense_med", np.nan)))
     e = empirical_ks(**tr, g_mis=row.get("est_gamma_missense_med", np.nan), g_ptv=row.get("est_gamma_PTV_med", np.nan))
@@ -334,7 +411,7 @@ def _mcc(tp, fn, fp, tn):
 
 
 KEYS = ["mapping", "rule", "dg", "ks", "pb", "bb", "nmin", "nptv", "ksrc", "bounds"]
-SIDE_KEYS = ["mapping", "bgate", "bthr", "pgate", "pthr"]
+SIDE_KEYS = ["mapping", "bgate", "bthr", "pgate", "pthr", "tag"]
 MEANS = ["use_b", "use_p", "over", "over_path", "over_ben", "under_ben", "under_path", "err", "det", "conflict",
          "mes_plp", "mes_blb", "mes21", "mes21_x2"]
 

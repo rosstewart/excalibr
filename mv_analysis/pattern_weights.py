@@ -12,9 +12,10 @@ pattern, on the sample's rows measured on every readout of that pattern
     global   production (no re-estimation)
     onestep  existing option: one E-step from the global weights
     em       weights-only EM to convergence
-    em_min10 em, but keep the global vector when a sample has < 10 rows on the pattern
+    em_min<n> em, but keep the global vector when a sample has < n rows on the pattern
     support<X> / mincov<X> / lrt<p>   em only where the trigger rule fires (per sample)
-    *_min10  the rule, and only for samples with >= 10 rows measured on the pattern
+    *_min<n> the rule, and only for samples with >= n rows measured on the pattern
+             (n in MIN_ROWS; with _train, n counts the fit's training rows)
     *_loo    the same, each row scored with weights re-estimated without itself
     *_train  re-estimated from each bootstrap fit's own training resample only
 
@@ -37,25 +38,28 @@ import numpy as np
 import pandas as pd
 
 _EM = {"MV_MARGINAL_WEIGHT_ITERS": "1000"}
-MODES = {"global": None, "onestep": {"MV_MARGINAL_WEIGHT_ITERS": "1"}, "em": dict(_EM),
-         "em_min10": dict(_EM, MV_MARGINAL_WEIGHT_MIN_ROWS="10")}
+# Row guards (Ross 2026-12-04: 10 was ad hoc; compare several, on the same fits)
+MIN_ROWS = ("3", "5", "10", "20")
+MODES = {"global": None, "onestep": {"MV_MARGINAL_WEIGHT_ITERS": "1"}, "em": dict(_EM)}
+MODES.update({f"em_min{_n}": dict(_EM, MV_MARGINAL_WEIGHT_MIN_ROWS=_n) for _n in MIN_ROWS})
 # Trigger rules (per pattern x sample; mv_calibration's MV_MARGINAL_WEIGHT_RULE),
 # each also leave-one-out (_loo) so a control never sets its own weights.
 for _r, _ts in (("support", ("0.05", "0.1", "0.2", "0.3")), ("mincov", ("0.05", "0.1", "0.2", "0.3")),
                 ("lrt", ("0.05", "0.001")), ("gsupport", ("0.02", "0.05", "0.1"))):
     for _t in _ts:
         MODES[f"{_r}{_t}"] = dict(_EM, MV_MARGINAL_WEIGHT_RULE=_r, MV_MARGINAL_WEIGHT_THRESH=_t)
-# _min10: the same rules, but a sample keeps its global weights when fewer than
-# 10 of its rows are measured on the pattern (PTEN: the B/LB weights of the
+# _min<n>: the same rules, but a sample keeps its global weights when fewer than
+# n of its rows are measured on the pattern (PTEN: the B/LB weights of the
 # Mighell-only pattern were otherwise re-estimated from 1 B/LB row)
 for _k in [k for k in MODES if k.startswith(("support", "mincov", "lrt", "gsupport"))]:
-    MODES[f"{_k}_min10"] = dict(MODES[_k], MV_MARGINAL_WEIGHT_MIN_ROWS="10")
+    for _n in MIN_ROWS:
+        MODES[f"{_k}_min{_n}"] = dict(MODES[_k], MV_MARGINAL_WEIGHT_MIN_ROWS=_n)
 for _k in [k for k in MODES if k != "global"]:
     MODES[f"{_k}_loo"] = dict(MODES[_k], MV_MARGINAL_WEIGHT_LOO="1")
 # _train: re-estimate each bootstrap's weights from that fit's own training
 # resample (job pickles), not from every row of the sample (Ross 2026-12-03:
 # using rows the fit never saw is leakage)
-for _k in [k for k in MODES if k.endswith("_loo") and "min10" not in k]:
+for _k in [k for k in MODES if k.endswith("_loo")]:
     MODES[f"{_k}_train"] = dict(MODES[_k], MV_MARGINAL_WEIGHT_TRAIN="1")
 
 
@@ -139,16 +143,32 @@ def one(cond, ds, mode, out):
     ev, lab = report._eval_labels(an.ms, an.p_idx, an.b_idx, gene_set=gs)
     label = np.full(len(X), -1)
     label[np.flatnonzero(ev)] = lab
-    res = {}
+    res, lrq, prior = {}, {}, {}
+    keep_lr = os.environ.get("PW_KEEP_LR") == "1" or bool(os.environ.get("MV_SIM_SCORES"))
     for cfg in an.configs:
         r = an.results.get(cfg)
         if r is None:
             continue
         p = _points_at_percentile(r, 5)
         res[cfg] = [None if not np.isfinite(v) else int(v) for v in p]
+        prior[cfg] = float(r["median_prior"])
+        if keep_lr:  # per row p5 / p95 / median log LR+ over the fits (simulation scoring)
+            L = np.asarray(r["lr_matrix"], float)
+            with np.errstate(all="ignore"), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                q = np.nanpercentile(L, [5, 95, 50], axis=0)
+            lrq[cfg] = [[None if not np.isfinite(v) else round(float(v), 4) for v in row] for row in q]
+    oracle = None
+    if os.environ.get("MV_SIM_SCORES"):  # bootstrap-design simulation: the truth for every row
+        from analysis.bootstrap_design_sim.real_scenarios import oracle_for
+        o = oracle_for(ds, an.ms, os.environ["MV_SIM_SCORES"])
+        oracle = dict(true_class=o.true_class.astype(int).tolist(), gnomad=o.gnomad.astype(int).tolist(),
+                      true_log_lr=[None if not np.isfinite(v) else round(float(v), 4) for v in o.true_log_lr],
+                      true_prior=float(o.true_prior.iat[0]))
     json.dump(dict(dataset=ds, cond=str(cond), mode=mode, readouts=list(an.ms.dataset_names),
                    measured=(~np.isnan(X)).astype(int).tolist(), label=label.tolist(), points=res,
-                   train_counts=tr_counts, train_unmatched=tr_miss,
+                   train_counts=tr_counts, train_unmatched=tr_miss, median_prior=prior,
+                   lr_q=lrq or None, oracle=oracle,
                    sample_names=list(getattr(an.ms, "sample_names", []) or []),
                    seconds=round(time.time() - t0)), open(out, "w"))
 

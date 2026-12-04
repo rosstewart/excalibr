@@ -654,7 +654,9 @@ def _bootstrap_job(fit_raw, scores, sa,
                         rows_s = np.flatnonzero(sa[:, s] & has_obs)
                         n_s = int((sa[:, s] & measured_any).sum())
                     s_mask = rows_s  # row indices (with repeats under train_rows)
-                    if len(s_mask) < min_rows or n_s == 0:
+                    # the row guard counts distinct variants: a resampled
+                    # row's repeats are not independent evidence
+                    if len(np.unique(s_mask)) < min_rows or n_s == 0:
                         mw[s] = weights[s]
                         continue
                     if mw_rule == "support" and not len(s_mask) / n_s < mw_thresh:
