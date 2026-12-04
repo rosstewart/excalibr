@@ -118,7 +118,7 @@ def plot(t, path, vmax=0.6):
             ax.tick_params(length=0)
     sm = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
     cb = fig.colorbar(sm, ax=axes, shrink=0.6, pad=0.01)
-    cb.set_label(f"routed − pooled |log LR error| vs true LR (points; colour capped at ±{vmax:g})\n"
+    cb.set_label(f"routed − pooled |log LR error| vs true LR (evidence units; colour capped at ±{vmax:g})\n"
                  "blue: routing closer to truth · red: pooled closer",
                  fontsize=9, color=ink)
     cb.outline.set_visible(False)
@@ -179,19 +179,10 @@ def story(sim_dir, boot=2000, seed=0):
             ax.fill_between(ns, lo, hi, color=col, alpha=0.18, lw=0, zorder=2)
             ax.plot(ns, m, color=col, lw=2, marker="o", ms=6, mec="white", mew=1.5, zorder=3)
             ends[det] = (ns[-1], m[-1])
-        if lv == "lr":                                        # direct labels at the line ends, spread apart
-            ys = sorted(ends.items(), key=lambda kv: kv[1][1])
-            prev = -np.inf
-            for det, (xe, ye) in ys:
-                yl = max(ye, prev + 0.13)
-                prev = yl
-                ax.annotate(det, (xe, ye), xytext=(xe * 1.12, yl), textcoords="data", va="center", fontsize=9.5,
-                            color=ink, arrowprops=dict(arrowstyle="-", color=ink2, lw=0.6) if abs(yl - ye) > 0.02
-                            else None)
         ax.set_xscale("log")
         ax.set_xticks([5, 10, 20, 40, 80], ["5", "10", "20", "40", "80"])
         ax.minorticks_off()
-        ax.set_xlim(4.3, 160 if lv == "lr" else 95)
+        ax.set_xlim(4.3, 95)
         ax.set_ylim(-1.15, 1.15)
         ax.set_xlabel("missense P/LP variants in the truth set", fontsize=10, color=ink)
         ax.set_title(titles[lv], fontsize=11, color=ink, loc="left")
@@ -201,7 +192,7 @@ def story(sim_dir, boot=2000, seed=0):
         ax.tick_params(colors=ink2)
         ax.text(4.6, 1.08, "↑ pooling closer to the truth", fontsize=8.5, color=ink2, va="top")
         ax.text(4.6, -1.08, "↓ routing closer to the truth", fontsize=8.5, color=ink2, va="bottom")
-    axes[0].set_ylabel("routed − pooled error vs the true LR\n(|log LR| error, points)", fontsize=10, color=ink)
+    axes[0].set_ylabel("routed − pooled error vs the true LR\n(|log LR| error, evidence units)", fontsize=10, color=ink)
     hs = [plt.Line2D([], [], color=c, lw=2, marker="o", ms=6, mec="white") for c in DET.values()]
     axes[0].legend(hs, list(DET), frameon=False, fontsize=9, loc="lower right")
     out = Path(sim_dir) / "analysis_lr" / "route_story_n"

@@ -78,7 +78,7 @@ N_FITS = 3             # restarts per bootstrap: Gaussian, q1, q2 (never fewer)
 BASE = dict(D=3, n_p=25, n_b=100, n_g=500, n_s=200, n_a=1000, kappa=1.5, info="equal", rho=0.3,
             miss="mcar", missfrac=0.1, gamma=1.0, pi=0.25)
 SLICES = {
-    "D": (1, 2, 3, 4, 6, 8),
+    "D": (2, 3, 4, 6, 8),       # D = 1 has no MV fit (production sends it to univariate ExCALIBR)
     "n_p": (5, 10, 25, 50, 100),
     "n_b": (25, 100, 300),
     "kappa": (1.0, 1.5, 2.5),
@@ -372,13 +372,14 @@ def mv_bootstrap_lr(ms, arm, K, B, Xe, restarts="gaussian"):
 
 # ── univariate reference ─────────────────────────────────────────────────
 
-def univariate_reference(data, c, B, R, lc):
-    """Each readout alone, production univariate pipeline at p5/p95 and the
-    true prior; metrics vs that readout's own exact LR."""
+def univariate_reference(data, c, B, R, lc, readouts=None):
+    """Each readout alone (or those in `readouts`), production univariate
+    pipeline at p5/p95 and the true prior; metrics vs that readout's own
+    exact LR."""
     from analysis.calibration_quality.run import build_scoreset, calibrate, fit_arm, points_of
     rows = []
     s, X = data["sample"], data["X"]
-    for j in range(c["D"]):
+    for j in (range(c["D"]) if readouts is None else readouts):
         samples = [X[(s == k) & ~np.isnan(X[:, j]), j] for k in range(4)]
         ss, _ = build_scoreset(samples)
         fits, seeds = fit_arm(ss, B, R)
@@ -394,7 +395,7 @@ def univariate_reference(data, c, B, R, lc):
 
 # ── one replicate ────────────────────────────────────────────────────────
 
-def run_cell(cell, rep, B=100, R=4, arms=None, ks=None, univariate=True, restarts="gaussian"):
+def run_cell(cell, rep, B=100, R=4, arms=None, ks=None, univariate=True, restarts="gaussian", readouts=None):
     from src.assay_calibration.fit_utils.evidence_thresholds import get_tavtigian_constant
     warnings.filterwarnings("ignore")
     t0 = time.time()
@@ -420,7 +421,7 @@ def run_cell(cell, rep, B=100, R=4, arms=None, ks=None, univariate=True, restart
                     m = cls == k
                     out.append(dict(base, eval=k, q=q, spread=float(spread), **evidence_metrics(pts[m], ref[m])))
     if univariate:
-        out += univariate_reference(data, cell, B, R, lc)
+        out += univariate_reference(data, cell, B, R, lc, readouts)
     for r in out:
         r.update(cell_id=cell["cell_id"], factor=cell.get("factor"), rep=int(rep), B=B,
                  **{k: cell[k] for k in BASE}, seconds=round(time.time() - t0, 1))
@@ -430,25 +431,25 @@ def run_cell(cell, rep, B=100, R=4, arms=None, ks=None, univariate=True, restart
 # ── task runner (as analysis.bootstrap_design_sim.tasks) ─────────────────
 
 def _task_id(t):
-    tail = "" if t["part"] == "univariate" else f"_{t.get('restarts', 'gaussian')}"
+    tail = "" if t["part"].startswith("univariate") else f"_{t.get('restarts', 'gaussian')}"
     return f"{t['cell']['cell_id']}__rep{t['rep']}__{t['part']}{tail}"
 
 
-def _parts():
-    return [f"{a}_K{k}" for a in ARMS for k in KS] + ["univariate"]
+def _parts(cell):
+    """MV parts (arm x K) and one univariate part per readout."""
+    return [f"{a}_K{k}" for a in ARMS for k in KS] + [f"univariate_r{j}" for j in range(cell["D"])]
 
 
 def make(out_dir, reps, B, R, restarts="gaussian"):
     """One task per cell x replicate x part (each arm x K, and the
     univariate reference); every part sees the same data. Replicate-major
     order, so a partial run covers every cell."""
-    parts = _parts()
     tasks = [dict(cell=c, rep=r, B=B, R=R, part=p, restarts=restarts) for r in range(reps) for c in design()
-             for p in parts]
+             for p in _parts(c)]
     out = Path(out_dir)
     (out / "runs").mkdir(parents=True, exist_ok=True)
     (out / "tasks.json").write_text(json.dumps(tasks))
-    print(f"{len(tasks)} tasks ({len(design())} cells x {reps} reps x {len(parts)} parts) -> {out / 'tasks.json'}")
+    print(f"{len(tasks)} tasks ({len(design())} cells x {reps} reps; per cell 4 MV parts + 1 per readout) -> {out / 'tasks.json'}")
 
 
 def _run_one(out_dir, t):
@@ -457,8 +458,10 @@ def _run_one(out_dir, t):
     f = Path(out_dir) / "runs" / f"{_task_id(t)}.csv"
     if f.exists():
         return
-    if t["part"] == "univariate":
-        rows = run_cell(t["cell"], t["rep"], t["B"], t["R"], arms=[], univariate=True)
+    if t["part"].startswith("univariate"):
+        j = t["part"].rsplit("_r", 1)
+        rows = run_cell(t["cell"], t["rep"], t["B"], t["R"], arms=[], univariate=True,
+                        readouts=[int(j[1])] if len(j) == 2 else None)
     else:
         arm, k = t["part"].rsplit("_K", 1)
         rows = run_cell(t["cell"], t["rep"], t["B"], t["R"], arms=[arm], ks=[int(k)], univariate=False,
@@ -471,6 +474,7 @@ def _run_one(out_dir, t):
 def run(out_dir, index, per_index, workers):
     from joblib import Parallel, delayed
     tasks = json.loads((Path(out_dir) / "tasks.json").read_text())
+    (Path(out_dir) / "runs").mkdir(exist_ok=True)
     mine = tasks[index * per_index:(index + 1) * per_index]
     Parallel(n_jobs=workers or 1, verbose=5)(delayed(_run_one)(out_dir, t) for t in mine)
 
@@ -500,7 +504,7 @@ def pilot(out_dir, cells=None, reps=1, B=20, R=4, workers=1, restarts=("gaussian
     out = Path(out_dir)
     (out / "runs").mkdir(parents=True, exist_ok=True)
     tasks = [dict(cell=c, rep=r, B=B, R=R, part=p, restarts=rs) for c in pick for r in range(reps)
-             for rs in restarts for p in _parts() if not (p == "univariate" and rs != restarts[0])]
+             for rs in restarts for p in _parts(c) if not (p.startswith("univariate") and rs != restarts[0])]
     (out / "tasks.json").write_text(json.dumps(tasks))
     Parallel(n_jobs=workers, verbose=5)(delayed(_run_one)(out_dir, t) for t in tasks)
     return collect(out_dir)
