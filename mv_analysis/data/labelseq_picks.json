@@ -1,0 +1,24 @@
+{
+ "doc": "LABEL-seq paper picks: one model per gene, read by mv_analysis/labelseq_paper.py. Per gene: run (key of runs), arm (kmeans_standard | staged_allassayed), K, and optionally q (pathogenic percentile of log LR+, default default_q), q_ben (benign percentile, default 100 - q), q_phenotype (phenotype evidence, default q), condition / config / dataset (override the default layout <run>/<arm>/labelseq/tau_0.1, <K>c_unc, <gene>_labelseq_mv). clinvar_release is checked against every condition's clinvar_release.txt. Changing one gene's pick reruns only that gene and the aggregates.",
+ "status": "PLACEHOLDER (2026-12-05): tier 1 models (Ross's 2026-12-02 picks) at q = 5 on ClinVar 2026 labels. Final picks wait for q* (percentile simulation) and the Dec 2026 run.",
+ "clinvar_release": "2026",
+ "default_q": 5,
+ "runs": {
+  "tier1": "/data/ross/assay_calibration/labelseq/jobs_labelseq_tier1_200b_3f_120226",
+  "tier2": "/data/ross/assay_calibration/labelseq/jobs_labelseq_tier2_200b_3f_120226",
+  "tier3": "/data/ross/assay_calibration/labelseq/jobs_labelseq_tier3_100b_3f_120226"
+ },
+ "genes": {
+  "braf": {"run": "tier1", "arm": "kmeans_standard", "K": 6},
+  "craf": {"run": "tier1", "arm": "staged_allassayed", "K": 3},
+  "egfr": {"run": "tier1", "arm": "staged_allassayed", "K": 4},
+  "kras": {"run": "tier1", "arm": "staged_allassayed", "K": 3},
+  "mek1": {"run": "tier1", "arm": "kmeans_standard", "K": 4},
+  "mek2": {"run": "tier1", "arm": "kmeans_standard", "K": 3},
+  "met": {"run": "tier1", "arm": "kmeans_standard", "K": 4},
+  "mras": {"run": "tier1", "arm": "staged_allassayed", "K": 4},
+  "ret": {"run": "tier1", "arm": "staged_allassayed", "K": 6},
+  "shp2": {"run": "tier1", "arm": "kmeans_standard", "K": 6},
+  "sos1": {"run": "tier1", "arm": "kmeans_standard", "K": 3}
+ }
+}

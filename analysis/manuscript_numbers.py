@@ -188,9 +188,13 @@ def _excnum_definition(color: str) -> str:
 
 class ManuscriptRegistry:
     def __init__(self, tex_paths: Sequence[Path], out_dir: Path, repo_root: Path,
-                 strict: Optional[bool] = None, waivers: Optional[Dict[str, str]] = None):
+                 strict: Optional[bool] = None, waivers: Optional[Dict[str, str]] = None,
+                 meta_dir: Optional[Path] = None):
         self.tex_paths = [Path(p) for p in tex_paths]
         self.out_dir = Path(out_dir)
+        # manifest.json + build_report.md (provenance, not paper files); default
+        # next to macros.tex, or elsewhere to keep the paper folder clean
+        self.meta_dir = Path(meta_dir) if meta_dir is not None else self.out_dir
         self.tables_dir = self.out_dir / "tables"
         self.repo_root = Path(repo_root)
         self.strict = (os.environ.get("EXCALIBR_STRICT", "0") == "1") if strict is None else strict
@@ -514,12 +518,13 @@ class ManuscriptRegistry:
             "carried_over_from": self.carried_from,
             "carried_macros": sorted(n for n, e in self.macros.items() if e.part == "carried"),
         }
-        (self.out_dir / "manifest.json").write_text(json.dumps(manifest, indent=1, default=str))
+        self.meta_dir.mkdir(parents=True, exist_ok=True)
+        (self.meta_dir / "manifest.json").write_text(json.dumps(manifest, indent=1, default=str))
         self._write_report(uses, unregistered, missing_includes, nature_checks or {}, old_values or {})
-        print(f"  Wrote {self.out_dir / 'macros.tex'} ({len(self.macros)} macros), manifest.json, build_report.md")
+        print(f"  Wrote {self.out_dir / 'macros.tex'} ({len(self.macros)} macros); manifest.json, build_report.md in {self.meta_dir}")
         problems = len(unregistered) + len(missing_includes) + sum(bool(t["issues"]) for t in self.tables.values())
         if self.strict and problems:
-            raise ManuscriptBuildError(f"{problems} manuscript wiring problem(s); see {self.out_dir / 'build_report.md'}")
+            raise ManuscriptBuildError(f"{problems} manuscript wiring problem(s); see {self.meta_dir / 'build_report.md'}")
         return manifest
 
     def _fail_soft(self, kind: str, msg: str):
@@ -574,7 +579,7 @@ class ManuscriptRegistry:
                 r.append(f"- Part {o['part']}: `{o['path']}` {'' if o.get('exists') else '**MISSING**'} {o['what']}")
         if self.notes:
             r += ["", "## Warnings", ""] + [f"- {n}" for n in self.notes]
-        (self.out_dir / "build_report.md").write_text("\n".join(r) + "\n")
+        (self.meta_dir / "build_report.md").write_text("\n".join(r) + "\n")
 
 
 def _strip_tex(s: str) -> str:

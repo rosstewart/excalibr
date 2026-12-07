@@ -85,6 +85,14 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+# Paper pipeline mode (--status / --build / --force, see paper_pipeline_main):
+# the paper is built from the picks-merged fit root, so point config at it
+# before it is imported.
+_PIPELINE_FLAGS = ("--status", "--build", "--force")
+if __name__ == "__main__" and any(a in sys.argv for a in _PIPELINE_FLAGS):
+    from mv_analysis import paper_models as _pm
+    os.environ.setdefault("MV_PAPER_FITS_DIR", str(_pm.MODELS_ROOT / "final"))
+
 from mv_analysis import config
 from mv_analysis import mv_cockpit as cockpit
 from mv_analysis import report
@@ -1785,7 +1793,7 @@ def _register_strength_macros(REG):
                         source=f"{p.name}: wrong-direction calls below strong (|points| < 4)")
 
 
-def run_manuscript(ret_counts=None, ret_ev=None, strict=False):
+def run_manuscript(ret_counts=None, ret_ev=None, strict=None):
     """Register every manuscript number from the canonical outputs on disk,
     write Figures/generated/macros.tex, and export the included figures."""
     import shutil
@@ -1794,7 +1802,8 @@ def run_manuscript(ret_counts=None, ret_ev=None, strict=False):
 
     REG = ManuscriptRegistry(
         tex_paths=[config.MANUSCRIPT_MAIN_TEX, config.MANUSCRIPT_SUPP_TEX],
-        out_dir=config.MANUSCRIPT_GENERATED_DIR, repo_root=_ROOT, strict=strict)
+        out_dir=config.MANUSCRIPT_GENERATED_DIR, repo_root=_ROOT, strict=strict,
+        meta_dir=Path(config.PAPER_FITS_DIR) / "manuscript_meta")  # provenance stays out of the paper folder
     figs = Path(config.PAPER_FIGURES_DIR)
 
     # -- run configuration ------------------------------------------------
@@ -1802,16 +1811,36 @@ def run_manuscript(ret_counts=None, ret_ev=None, strict=False):
     with gzip.open(config.PAPER_RESULTS_JSON, "rt") as f:
         raw = json.load(f)
     n_boot = {k: len(v) for k, v in raw.items()}
-    REG.num("MethNumBootstraps", int(np.median(list(n_boot.values()))), kind="method",
-            source="median bootstrap count per dataset in PAPER_RESULTS_JSON", inputs=[config.PAPER_RESULTS_JSON])
+    if config.PAPER_MODELS:
+        # picks-merged root: the final runs' bootstrap count; provisional data
+        # sets (fewer bootstraps until their final fit lands) are flagged in
+        # the models table and the build report
+        from mv_analysis import paper_models
+        fin = [m["n_boot"] for m in config.PAPER_MODELS.values() if not m["provisional"]]
+        REG.num("MethNumBootstraps", max(fin or n_boot.values()), kind="method",
+                source="paper_models: bootstraps of the final (non-provisional) fits",
+                inputs=[config.PAPER_RESULTS_JSON])
+        prov = sorted(ds for ds, m in config.PAPER_MODELS.items() if m["provisional"])
+        if prov:
+            REG.notes.append(f"PROVISIONAL models ({len(prov)}; final 100-bootstrap fit pending): "
+                             + ", ".join(prov))
+        paper_models.register(REG, Path(config.MANUSCRIPT_GENERATED_DIR) / "tables", config.PAPER_MODELS)
+    else:
+        REG.num("MethNumBootstraps", int(np.median(list(n_boot.values()))), kind="method",
+                source="median bootstrap count per dataset in PAPER_RESULTS_JSON", inputs=[config.PAPER_RESULTS_JSON])
     ks = set()
     for k, boots in raw.items():
         if k.startswith("TP53_tp53"):
             continue
         b0 = next(iter(boots.values()))
         ks |= {int(c.split("c_")[0]) for c in b0 if b0[c] is not None and _re.match(r"\d+c_", c)}
-    REG.num("MethComponentsLow", min(ks), kind="method", source="configs in PAPER_RESULTS_JSON")
-    REG.num("MethComponentsHigh", max(ks), kind="method", source="configs in PAPER_RESULTS_JSON")
+    if config.PAPER_MODELS:  # the grid fitted for every data set, not just the picked configs
+        from mv_analysis.paper_models import GRID as _GRID
+        REG.num("MethComponentsLow", _GRID["standard"][0], kind="method", source="paper_models.GRID")
+        REG.num("MethComponentsHigh", _GRID["standard"][1], kind="method", source="paper_models.GRID")
+    else:
+        REG.num("MethComponentsLow", min(ks), kind="method", source="configs in PAPER_RESULTS_JSON")
+        REG.num("MethComponentsHigh", max(ks), kind="method", source="configs in PAPER_RESULTS_JSON")
     tp53_ks = set()
     for k, boots in raw.items():
         if k.startswith("TP53_tp53"):
@@ -2468,12 +2497,12 @@ def run_manuscript(ret_counts=None, ret_ev=None, strict=False):
 
 
 def _link_figure(src, link):
-    """Point the manuscript at the pipeline's own output file -- one copy of
-    every figure, so the manuscript can never hold a stale duplicate."""
-    link = Path(link)
-    if link.is_symlink() or link.exists():
-        link.unlink()
-    link.symlink_to(Path(src).resolve())
+    """Copy the pipeline's output file into the manuscript folder as a real
+    file (2026-12-05: the paper folder is uploaded to Overleaf as is). Its
+    freshness is checked against the fits (_record_linked_figure) and the
+    copy is rewritten on every manuscript build."""
+    from analysis.paper_pipeline import copy_figure
+    copy_figure(src, link)
 
 
 def _prune_unreferenced_figures(REG, dest):
@@ -2486,7 +2515,7 @@ def _prune_unreferenced_figures(REG, dest):
     used |= {n + ext for n in used for ext in (".pdf", ".png")}  # extensionless \includegraphics
     removed = []
     for f in Path(dest).iterdir():
-        if f.is_symlink() and f.name not in used:
+        if (f.is_symlink() or f.suffix in (".pdf", ".png")) and f.is_file() and f.name not in used:
             f.unlink()
             removed.append(f.name)
     REG.figures = {k: v for k, v in REG.figures.items() if k not in removed}
@@ -2509,7 +2538,7 @@ def _record_linked_figure(REG, name, src):
         REG._fail_soft("stale-figure", f"{name}: {src} is older than {config.PAPER_RESULTS_JSON}")
 
 
-TP53_CONFIG = config.FIXED_MV_CONFIGS[("TP53", "tp53")]  # 4 components throughout (author decision, 2026-10-07)
+TP53_CONFIG = config.tp53_config()  # the picked model, or 4 components (author decision, 2026-10-07)
 
 
 def _tp53_best_config():
@@ -2573,7 +2602,7 @@ def main():
                               "confusion", "ret", "card11", "tp53", "vus-brnich",
                               "vus-points-by-panel", "per-gene-diagnostics", "summary",
                               "cartoons", "correlation", "ret-phenotype", "figures", "manuscript",
-                              "predictor-baselines", "pknn", "production-oob", "readout-split", "variant-tables", "strength", "component-selection", "dependence", "percentile-sweep"])
+                              "predictor-baselines", "pknn", "pknn-runs", "pknn-compare", "production-oob", "readout-split", "variant-tables", "strength", "component-selection", "dependence", "percentile-sweep"])
     ap.add_argument("--path-percentile", type=float, default=RUN_KWARGS["path_percentile"],
                      help="Percentile of the bootstrap LR+ distribution a pathogenic call must clear "
                           "(ben_percentile derives as 100 - this, matching analysis.run()'s own "
@@ -2688,7 +2717,7 @@ def main():
 
     # P-KNN's prep stage re-scores each canonical joint model, which the
     # out-of-bag evaluation and the comparison tables both read
-    if run_all or "pknn" in sections:
+    if run_all or "pknn" in sections or "pknn-runs" in sections:
         run_pknn_analyses()
 
     if run_all or "production-oob" in sections:
@@ -2704,7 +2733,7 @@ def main():
         from mv_analysis import variant_tables
         variant_tables.run()
 
-    if run_all or "pknn" in sections:
+    if run_all or "pknn" in sections or "pknn-compare" in sections:
         run_pknn_comparison()
 
     if run_all or "strength" in sections:
@@ -2737,9 +2766,152 @@ def main():
                                   functional_pooled, predictor_pooled, combined_pooled)
 
 
+# %% [markdown]
+# ## Paper pipeline: staged, cached, staleness-checked build
+#
+#     python -m mv_analysis.analyze_mv_pipeline_output --status
+#     python -m mv_analysis.analyze_mv_pipeline_output --build [STAGE ...] [--strict]
+#
+# Every stage is one section above, run in its own process against the
+# picks-merged fit root (mv_analysis/paper_models.py). A stage reruns only
+# when its inputs, code or parameters changed, an upstream stage reran, or
+# an output is missing (analysis/paper_pipeline.py). Changing a pick (or a
+# new final root in MV_PAPER_FINAL_ROOTS) reruns the merge, which drops the
+# changed data sets' cached scoring, P-KNN and out-of-bag outputs, so the
+# downstream stages redo only those data sets.
+
+# %%
+_SRC = _ROOT / "src" / "assay_calibration"
+_CORE_CODE = [_SRC / "multivariate_analysis" / "mv_calibration.py",
+              _SRC / "multivariate_analysis" / "gene_set_analysis.py",
+              _ROOT / "mv_analysis" / "config.py", _ROOT / "mv_analysis" / "report.py",
+              _ROOT / "mv_analysis" / "mv_cockpit.py"]  # paper_models.py acts through the merged root
+
+
+def _invalidate_changed_models(old, new, fits_dir):
+    """Drop cached per-data-set outputs of data sets whose model changed (or
+    were added/removed): results-table / scoring caches, P-KNN prep and
+    production out-of-bag outputs. Returns the changed data sets."""
+    import shutil
+    keep = ("config", "source", "n_boot", "extra_sample")
+    changed = sorted(ds for ds in set(old) | set(new)
+                     if {k: old.get(ds, {}).get(k) for k in keep} != {k: new.get(ds, {}).get(k) for k in keep})
+    figs = Path(config.PAPER_FIGURES_DIR)
+    for ds in changed:
+        m = new.get(ds) or old.get(ds)
+        gs, gene = m["gene_set"], m["gene"]
+        for f in list((figs / ".cache").rglob(f"*_{gs}_*_{gene}_cluster*")) if (figs / ".cache").exists() else []:
+            f.unlink()
+        for sub in ("prep", "production_oob"):
+            d = Path(fits_dir) / "pknn" / sub
+            for f in list(d.glob(f"{gs}__{gene}*")) if d.exists() else []:
+                shutil.rmtree(f) if f.is_dir() else f.unlink()
+    return changed
+
+
+def paper_pipeline_main(argv=None):
+    from analysis.paper_pipeline import Pipeline, Stage, cli, compile_check, run_module
+    from mv_analysis import paper_models as pm
+    fits = Path(config.PAPER_FITS_DIR)
+    rj = fits / "bootstrap_results.json.gz"
+    pknn = fits / "pknn"
+    env = {"MV_PAPER_FITS_DIR": str(fits)}
+    gen = Path(config.MANUSCRIPT_GENERATED_DIR)
+    me = Path(__file__)
+
+    def _merge():
+        old = pm.load_merged_models(fits)
+        pm.merge(fits.parent)
+        changed = _invalidate_changed_models(old, pm.load_merged_models(fits), fits)
+        print(f"  models changed: {len(changed)} {changed[:12]}")
+
+    def _section(name, clear=()):
+        def run(why=()):
+            if any(w in ("never built", "forced") or w.startswith(("code", "params")) for w in why):
+                import shutil  # code or settings changed: no per-data-set cache can be trusted
+                for d in clear:
+                    if Path(d).exists():
+                        shutil.rmtree(d)
+            run_module("mv_analysis.analyze_mv_pipeline_output", ["--sections", name], env=env,
+                       log=fits / "pipeline_logs" / f"{name}.log")
+        return run
+
+    def _compile():
+        r = compile_check(Path(config.MANUSCRIPT_DIR), ["ExCALIBR_MV", "ExCALIBR_MV_supp", "ExCALIBR_MV"],
+                          fits / "pipeline_logs" / "compile")
+        print(f"  compile: {r}")
+        if any(v["errors"] or not v["pdf"] for v in r.values()):
+            raise RuntimeError(f"LaTeX compile failed: {r}")
+        import shutil
+        meta = fits / "manuscript_meta"  # Claude's reference copies; the paper folder keeps no PDFs (Ross)
+        meta.mkdir(exist_ok=True)
+        for doc in ("ExCALIBR_MV", "ExCALIBR_MV_supp"):
+            shutil.copy2(fits / "pipeline_logs" / "compile" / f"{doc}.pdf", meta / f"{doc}.pdf")
+
+    fn = lambda *names: [globals()[n] for n in names]  # section functions (hashed by source)
+    cache = Path(config.PAPER_FIGURES_DIR) / ".cache"
+    S = lambda name, code, **kw: Stage(name, run=_section(name, kw.pop("clear", ())), deps=kw.pop("deps", ["merge"]),
+                                       inputs=[rj], code=_CORE_CODE + code, **kw)
+    stages = [
+        Stage("merge", run=_merge, code=[me.parent / "paper_models.py"],
+              inputs=lambda: [pm.PICKS] + [(r, "**/tau_0.1/bootstrap_results.json.gz")
+                                           for r in pm.FINAL_ROOTS + list(pm.PROVISIONAL_ROOTS.values())],
+              params=[str(r) for r in pm.FINAL_ROOTS],
+              outputs=[rj, fits / "paper_models.json", fits / "conditions.json"],
+              doc="Ross's picks -> one paper fit root"),
+        S("results-tables", fn("run_functional_results", "run_gene_set_results") + [me.parent / "gene_performance_scatter.py"],
+          clear=[cache / "results_cache"],
+          outputs=[Path(config.PAPER_FUNCTIONAL_DIR) / "functional_all_results_table.csv",
+                   Path(config.PAPER_PREDICTOR_DIR) / "predictor_results_table.csv",
+                   Path(config.PAPER_COMBINED_DIR) / "combined_results_table.csv"]),
+        S("scatter", fn("run_gene_performance_scatter_all") + [me.parent / "gene_performance_scatter.py"]),
+        S("predictor-individual", fn("run_predictor_individual_comparison")),
+        S("confusion", fn("run_confusion_matrices_for_gene_set")),
+        S("vus-points-by-panel", fn("run_clinvar_vus_points_by_panel")),
+        S("predictor-baselines", fn("run_predictor_baseline_comparison", "run_combined_single_predictor_comparison")),
+        S("pknn-runs", fn("run_pknn_analyses") + [me.parent / "comparison_methods" / "pknn_runs.py"],
+          clear=[pknn / "prep"], outputs=[pknn / "prep"]),
+        S("production-oob", fn("run_production_oob_evaluation") + [me.parent / "production_oob.py"],
+          deps=["merge", "pknn-runs"], clear=[pknn / "production_oob"], outputs=[pknn / "production_oob"]),
+        S("tp53", fn("run_tp53_special_figures") + [me.parent / "tp53_rpv_report.py", me.parent / "tp53_rpv_validation.py"],
+          deps=["merge", "production-oob"]),  # RPV validation reads production_oob/tp53__TP53
+        S("readout-split", [me.parent / "readout_split.py"], deps=["merge", "production-oob"]),
+        S("variant-tables", [me.parent / "variant_tables.py"], deps=["merge", "production-oob"]),
+        S("pknn-compare", fn("run_pknn_comparison"), deps=["merge", "production-oob"]),
+        S("strength", fn("run_strength_distributions"), deps=["merge", "results-tables"]),
+        S("component-selection", fn("run_component_selection")),
+        S("dependence", fn("run_conflict_and_agreement"), deps=["merge", "results-tables"]),
+        S("cartoons", fn("run_cartoons")),
+        S("correlation", fn("run_correlation_and_conflict")),
+        S("figures", fn("run_manuscript_figures") + [me.parent / "figures"],
+          deps=["merge", "results-tables", "pknn-compare", "tp53", "strength", "dependence"]),
+        Stage("manuscript", run=_section("manuscript"), inputs=[rj, Path(config.MANUSCRIPT_MAIN_TEX),
+                                                                 Path(config.MANUSCRIPT_SUPP_TEX)],
+              code=_CORE_CODE + fn("run_manuscript", "_write_performance_tables", "_register_revision_macros")
+              + [me.parent / "paper_models.py"],
+              deps=["merge", "results-tables", "scatter", "predictor-individual", "confusion", "tp53",
+                    "vus-points-by-panel", "predictor-baselines", "production-oob", "readout-split",
+                    "variant-tables", "pknn-compare", "strength", "component-selection", "dependence",
+                    "cartoons", "correlation", "figures"],
+              outputs=[gen / "macros.tex", fits / "manuscript_meta" / "manifest.json", gen / "tables" / "mv_models.tex"]),
+        Stage("compile", run=_compile, deps=["manuscript"], always=True,
+              doc="Tectonic compile check of the paper folder; copies the PDFs there"),
+    ]
+    p = Pipeline("ExCALIBR-MV", stages, state_path=fits / "pipeline_state.json")
+    cli(p, argv)
+    if fits.exists():  # the build's provenance, kept out of the paper folder
+        (fits / "manuscript_meta").mkdir(exist_ok=True)
+        (fits / "manuscript_meta" / "pipeline_state.json").write_text(json.dumps(
+            {"fits": str(fits), "picks": str(pm.PICKS), "picks_sha": pm.picks_hash(),
+             "stages": p.provenance()}, indent=1))
+
+
 # %%
 if __name__ == "__main__" and not _running_as_notebook():
-    main()
+    if any(a in sys.argv for a in _PIPELINE_FLAGS):
+        paper_pipeline_main(sys.argv[1:])
+    else:
+        main()
 
 # %% [markdown]
 # ## Jupyter cells-mode playground

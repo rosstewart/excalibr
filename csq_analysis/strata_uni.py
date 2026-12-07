@@ -124,6 +124,12 @@ ARMS = {
     "syn": (_pred(P=_csq("synonymous")), None),
     "splice": (_pred(P=_csq("splice")), None),
     "intronic": (_pred(P=_csq("intronic")), None),
+    # simple per-dataset comparison (Ross 2026-12-04): P/LP composition only (pooled / missense / PTV), production
+    # benign reference, one fixed prior for all three = the mis_Ball median prior (gnomAD missense), so point
+    # differences come from the LR alone
+    "pool_mp": (_pred(), None, dict(manual_prior_from="mis_Ball")),
+    "mis_mp": (_pred(P=_csq("missense")), None, dict(manual_prior_from="mis_Ball")),
+    "ptv_mp": (_pred(P=_csq("PTV")), None, dict(manual_prior_from="mis_Ball")),
 }
 
 

@@ -34,7 +34,10 @@ def production_settings(ds):
     cal = json.load(open(f[0])) if f else {}
     return dict(K=K, benign_method=cal.get("benign_method", bm),
                 liberal_monotonicity=bool(cal.get("liberal_monotonicity", 1)),
-                clinvar_release="2018" if (cal.get("clinvar_2018") or ds.endswith("_clinvar_2018")) else "2025")
+                clinvar_release="2018" if (cal.get("clinvar_2018") or ds.endswith("_clinvar_2018")) else "2025",
+                # the dataset's production score direction, so composed arms don't re-guess it from their own P/LP
+                # mean (e.g. RHO Wan PTV P/LP: 5 of 9 score above the benign mean -> PTV arm inverted; 2026-12-07)
+                flipped=None if cal.get("scoreset_flipped") is None else bool(cal["scoreset_flipped"]))
 
 
 def _benign_method(arm, roles, prod_bm):
@@ -100,6 +103,22 @@ def calibrate_arm(us, records, arm, mapping, settings, manual_prior=None, n_jobs
     return out if return_res else out[0]
 
 
+def _lr_side(res, frac=0.02):
+    """Side of the score range ('low' / 'high') where the median-over-bootstraps log LR+ is higher, averaged over the
+    outer `frac` of the score grid at each end; None if no curve or a tie."""
+    if res is None or res.get("score_range") is None:
+        return None
+    sr = np.asarray(res["score_range"], float)
+    llr = np.nanmedian(np.asarray(res["log_fp"], float) - np.asarray(res["log_fb"], float), axis=0)
+    o = np.argsort(sr)
+    llr = llr[o]
+    k = max(1, int(frac * len(llr)))
+    lo, hi = np.nanmean(llr[:k]), np.nanmean(llr[-k:])
+    if not (np.isfinite(lo) and np.isfinite(hi)) or lo == hi:
+        return None
+    return "low" if lo > hi else "high"
+
+
 def _calibrate_arm(us, records, arm, mapping, settings, manual_prior=None, n_jobs=8, oob=False, kw=None):
     import tempfile
     from src.assay_calibration.fit_utils.strata import compose_weights
@@ -133,15 +152,25 @@ def _calibrate_arm(us, records, arm, mapping, settings, manual_prior=None, n_job
                              **({} if pct is None else dict(pathogenic_percentile=pct, benign_percentile=100 - pct)),
                              liberal_monotonicity=settings["liberal_monotonicity"],
                              clinvar_release=settings["clinvar_release"],
-                             keep_extreme_prior_fits=bool(U.arm_options(arm).get("keep_extreme")))
+                             keep_extreme_prior_fits=bool(U.arm_options(arm).get("keep_extreme")),
+                             scoreset_flipped_override=settings.get("flipped"))
         res = process_component_fits(fits=fits, scoreset=ss, config=cfg, n_c=K, logger=lg,
                                      bootstrap_seeds=np.asarray(seeds))
+        # Score direction (2026-12-07): every arm uses the dataset's production direction (settings["flipped"]);
+        # production's own mean-score guess fails on bimodal P/LP (RHO Wan PTV P/LP: 5 of 9 above the benign mean ->
+        # inverted points). Diagnostic only: the end of the score range where this arm's median LR+ curve is higher.
+        # A consequence whose curve points the other way (TP53 Giacomelli WT Nutlin PTV P/LP score low while missense
+        # score high) is flagged, not flipped (Ross decides whether arms may have their own direction).
+        lr_side = _lr_side(res)
         oob_pts = _oob(us, res, records, K, cfg, lg, kw) if (oob and res is not None) else None
     if res is None:
         return dict(status="no valid priors", dataset=us.dataset, arm=arm, mapping=mapping, n_fits=len(fits)), None
     pri = np.asarray(res.get("priors"), float) if res.get("priors") is not None else np.array([])
     pri = pri[np.isfinite(pri)]
     return dict(status="ok", dataset=us.dataset, arm=arm, mapping=mapping, K=K, benign_method=bm,
+                scoreset_flipped=settings.get("flipped"), lr_side=lr_side,
+                direction_conflict=(lr_side is not None and settings.get("flipped") is not None
+                                    and lr_side != ("high" if settings["flipped"] else "low")),
                 manual_prior=manual_prior,
                 n_composite={U.ROLES[i]: int(M[j].sum()) for j, i in enumerate(roles)},
                 prior=float(res["prior"]), prior_p5=float(np.percentile(pri, 5)) if len(pri) else None,

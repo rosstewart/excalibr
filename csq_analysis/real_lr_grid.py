@@ -16,6 +16,7 @@ criteria.jeffreys_summary, KS, n per consequence) and, for the consistency gate,
 arm's 5-95% interval on the dataset's OOB missense controls.
 
     python -m csq_analysis.real_lr_grid <fit_dir> [--criteria S1_m5_R20_full_20261204] [--mis mis_Ball] [--tag ..]
+    python -m csq_analysis.real_lr_grid <fit_dir> --refs     # benign-reference options -> lr_refs_<tag>.csv.gz
 
 Writes <fit_dir>/metrics/recommend/lr_grid_<mis>_<tag>.csv.gz (dataset x option x bounds) and
 lr_grid_<mis>_<tag>_summary.csv (mean d_cllr over datasets, dataset-bootstrap 95% CI, datasets better / worse).
@@ -135,6 +136,35 @@ def summary(df, by=("bounds", "option"), nboot=2000, seed=0, tol=1e-3):
     return pd.DataFrame(out)
 
 
+REFS = {"pooled P/LP": ("pool", {"B/LB missense only": "pool_gmis_Bmis", "synonymous only": "pool_gmis_syn",
+                                 "B/LB missense + synonymous": "pool_gmis_Bmis_syn", "all B/LB, no synonymous": "pool_gmis_Ball_b"}),
+        "missense P/LP": ("mis_Ball", {"B/LB missense only": "mis", "synonymous only": "mis_syn",
+                                       "B/LB missense + synonymous": "mis_Bmis_syn", "all B/LB, no synonymous": "mis_Ball_b"})}
+
+
+def ref_compare(fit_dir, cfg="S1_m5_R20"):
+    """Benign-reference options vs the production reference with the same P/LP (pool_gmis has pool's LR), on each
+    dataset's OOB missense controls: Cllr at every bounds. One row per dataset x P/LP x reference x bounds; d_* vs
+    the production reference. Caveat: B/LB-missense references are scored on B/LB missense controls that also
+    define them (OOB, but the reference is fit to them in the other bootstraps)."""
+    sel = (lambda t: t[t.csq.eq("missense") & (t.plp ^ t.blb) & t.llr_p50.notna()] if "csq" in t.columns else t.iloc[:0])
+    rows = []
+    for plp, (base_arm, refs) in REFS.items():
+        base = sel(RL.load(fit_dir, cfg, base_arm))
+        for ref, arm in refs.items():
+            alt = sel(RL.load(fit_dir, cfg, arm))
+            j = base.merge(alt, on=["dataset", "row"], suffixes=("", "_a"), validate="one_to_one")
+            for ds, g in j.groupby("dataset", sort=True):
+                isp = g.plp.to_numpy(bool)
+                ga = g[[c for c in g.columns if c.endswith("_a")]].rename(columns=lambda c: c[:-2])
+                for bname, (lo, hi) in BOUNDS.items():
+                    b, a = cllr(conservative(g, lo, hi), isp), cllr(conservative(ga, lo, hi), isp)
+                    rows.append(dict(dataset=ds, plp=plp, ref=ref, bounds=bname, n_P=int(isp.sum()), n_B=int((~isp).sum()),
+                                     cllr=a[0], cllr_base=b[0], d_cllr=a[0] - b[0], d_cllr_P=a[1] - b[1], d_cllr_B=a[2] - b[2],
+                                     prior=float(ga.prior.iloc[0]), prior_base=float(g.prior.iloc[0])))
+    return pd.DataFrame(rows)
+
+
 def main():
     from csq_analysis.recommend import load_crit
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -142,7 +172,14 @@ def main():
     ap.add_argument("--criteria", default="S1_m5_R20_full_20261204")
     ap.add_argument("--mis", default="mis_Ball")
     ap.add_argument("--tag", default="oob_full_20261204")
+    ap.add_argument("--refs", action="store_true", help="benign-reference comparison instead of the gate grid")
     a = ap.parse_args()
+    if a.refs:
+        out = Path(a.fit_dir) / "metrics" / "recommend" / f"lr_refs_{a.tag}.csv.gz"
+        r = ref_compare(a.fit_dir)
+        r.to_csv(out, index=False)
+        print(r.dataset.nunique(), "datasets ->", out)
+        return
     crit = load_crit(a.fit_dir, a.criteria)
     df, cr = grid(a.fit_dir, crit, a.mis)
     out = Path(a.fit_dir) / "metrics" / "recommend"

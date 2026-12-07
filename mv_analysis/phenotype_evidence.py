@@ -435,3 +435,113 @@ def _ret_evidence_3d_static_body(X, complete, classes, values, masks, labels, pn
     fig.savefig(png_path, dpi=300)
     plt.close(fig)
     print(f"wrote {png_path}")
+
+
+# ---------------------------------------------------------------------------
+# Generic phenotype evidence (any gene in PHENOTYPE_SAMPLE_GROUPS), from stored
+# points -- the LABEL-seq paper pipeline (mv_analysis/labelseq_paper.py). The
+# RET-specific functions above stay as the ExCALIBR-MV driver calls them.
+# ---------------------------------------------------------------------------
+PHENOTYPE_PALETTE = ("#8B0000", "#800080", "#b35806", "#1b7837", "#01665e")
+PHENOTYPE_LABELS = {"MEN2": "MEN2A/B"}  # display names of registry groups
+
+
+def phenotype_colors(groups):
+    """{group: colour}: RET's own colours where they apply, else the palette in order."""
+    free = [c for c in PHENOTYPE_PALETTE if c not in RET_PHENOTYPE_COLORS.values()]
+    return {g: RET_PHENOTYPE_COLORS.get(g) or free[i % len(free)] for i, g in enumerate(groups)}
+
+
+def phenotype_classes(points, aux_points: Dict[str, np.ndarray], aux_lr_median: Dict[str, np.ndarray]):
+    """Each variant's evidence class, as plot_ret_phenotype_evidence_3d colours
+    it, for any number of phenotype groups: "benign" when its P/LP-vs-B/LB
+    points are negative; otherwise the group giving it the most phenotype
+    points (ties: larger median log LR+), if those points are positive;
+    otherwise "none". Returns an object array of class names."""
+    groups = list(aux_points)
+    P = np.column_stack([np.nan_to_num(aux_points[g]) for g in groups])
+    M = np.column_stack([np.nan_to_num(aux_lr_median[g], nan=-np.inf) for g in groups])
+    rows = np.arange(len(P))
+    order = np.zeros(len(P), int)  # first group wins a full tie, as MEN2 does in the RET figure
+    for j in range(1, len(groups)):
+        b = order.copy()
+        better = (P[:, j] > P[rows, b]) | ((P[:, j] == P[rows, b]) & (M[:, j] > M[rows, b]))
+        order[better] = j
+    best = P[rows, order]
+    out = np.where(best > 0, np.asarray(groups, dtype=object)[order], "none").astype(object)
+    out[np.nan_to_num(np.asarray(points, float)) < 0] = "benign"
+    return out
+
+
+def plot_phenotype_evidence_static(X, axis_labels, points, aux_points, aux_lr_median, members, png_path,
+                                   title=None, max_pt=8, elev=18, azim=-55):
+    """Static (matplotlib) phenotype evidence figure for any gene with
+    phenotype groups, from stored points: every variant drawn once, coloured
+    by its class (phenotype_classes) with shade by points; curated group
+    members drawn larger and outlined. X has 2 or 3 columns (2-D or 3-D
+    panel). Saves png_path and the same stem as .pdf. Returns per-class counts
+    over the drawn (complete-case) variants."""
+    from matplotlib.colors import LinearSegmentedColormap, Normalize
+    X = np.asarray(X, float)
+    groups = list(aux_points)
+    cols = phenotype_colors(groups)
+    cls = phenotype_classes(points, aux_points, aux_lr_median)
+    complete = ~np.isnan(X).any(axis=1)
+    curated = np.zeros(len(X), bool)
+    for g in groups:
+        curated |= np.asarray(members[g], bool)
+    cmaps = {"benign": LinearSegmentedColormap.from_list("ben", ["#deebf7", "#08306b"])}
+    vals = {"benign": -np.nan_to_num(np.asarray(points, float))}
+    for g in groups:
+        cmaps[g] = LinearSegmentedColormap.from_list(g, ["#f7f0f0", cols[g]])
+        vals[g] = np.nan_to_num(np.asarray(aux_points[g], float))
+    norm = Normalize(0, max_pt)
+    d3 = X.shape[1] == 3
+    with plt.rc_context({"font.size": 7, "font.family": "sans-serif",
+                         "font.sans-serif": ["DejaVu Sans", "Arial", "Helvetica"], "pdf.fonttype": 42}):
+        fig = plt.figure(figsize=(6.4, 3.8))
+        ax = fig.add_axes([-0.02, 0.0, 0.72, 1.0], projection="3d") if d3 else fig.add_axes([0.09, 0.12, 0.58, 0.8])
+        kw3 = dict(depthshade=False) if d3 else {}
+
+        def _sc(m, **kw):
+            ax.scatter(*X[m].T, **kw, **kw3)
+        _sc((cls == "none") & complete & ~curated, s=3, c="#c8c8c8", alpha=0.6, linewidths=0)
+        for key in ["benign"] + groups:
+            m = (cls == key) & complete & ~curated
+            if m.any():
+                _sc(m, s=6, c=cmaps[key](norm(np.clip(vals[key][m], 0, max_pt))), alpha=0.85, linewidths=0.15,
+                    edgecolors="#555555")
+        for g in groups:
+            m = np.asarray(members[g], bool) & complete
+            if m.any():
+                _sc(m, s=28, c=cmaps[g](norm(np.clip(vals[g][m], 0, max_pt))), alpha=1.0, linewidths=0.8,
+                    edgecolors="#111111")
+        ax.set_xlabel(axis_labels[0], labelpad=2)
+        ax.set_ylabel(axis_labels[1], labelpad=2)
+        if d3:
+            ax.set_zlabel(axis_labels[2], labelpad=2)
+            ax.tick_params(labelsize=6, pad=0)
+            ax.view_init(elev=elev, azim=azim)
+        else:
+            ax.tick_params(labelsize=6)
+        if title:
+            fig.text(0.36, 0.97, title, ha="center", va="top", fontsize=8)
+        keys = ["benign"] + groups
+        fig.text(0.855, 0.8, "Evidence points", ha="center", fontsize=7)
+        w = min(0.09, 0.27 / len(keys))
+        for i, key in enumerate(keys):
+            cax = fig.add_axes([0.745 + w * i, 0.22, 0.014, 0.48])
+            cb = fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmaps[key]), cax=cax)
+            cax.set_title("Benign" if key == "benign" else
+                          PHENOTYPE_LABELS.get(key, key).replace("Hirschsprung", "Hirsch-\nsprung"),
+                          fontsize=6.5, pad=4)
+            cb.ax.tick_params(labelsize=6, length=2)
+            ticks = list(range(0, max_pt + 1, 2))
+            cb.set_ticks(ticks)
+            if key == "benign":
+                cb.set_ticklabels(["0"] + [f"-{t}" for t in ticks[1:]])
+        Path(png_path).parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(png_path, dpi=300)
+        fig.savefig(Path(png_path).with_suffix(".pdf"))
+        plt.close(fig)
+    return {k: int(((cls == k) & complete).sum()) for k in ["benign", "none"] + groups}

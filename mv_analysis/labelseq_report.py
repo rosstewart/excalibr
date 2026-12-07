@@ -1850,16 +1850,173 @@ def stage_bootsel(genes=None, workers=11):
         print(f"[bootsel] {g}: bestll_x picks {C.bestll_x.value_counts().to_dict()}", flush=True)
 
 
+# ---------------------------------------------------------------- paper model (labelseq_paper.py)
+
+def _points_at(r, q, q_ben=None):
+    """_points_at_percentile with its own benign percentile: pathogenic points
+    from the q-th percentile of log LR+, benign from the q_ben-th (default
+    100 - q), against the result's thresholds."""
+    q_ben = 100 - q if q_ben is None else q_ben
+    L = np.asarray(r["lr_matrix"], float)
+    with warnings.catch_warnings(), np.errstate(all="ignore"):
+        warnings.simplefilter("ignore")
+        lo, hi = np.nanpercentile(L, q, axis=0), np.nanpercentile(L, q_ben, axis=0)
+    tp, tb = np.asarray(r["tau_p_log"]), np.asarray(r["tau_b_log"])
+    pts = np.zeros(L.shape[1])
+    for pv in range(1, len(tp) + 1):
+        pts[lo >= tp[pv - 1]] = pv
+    for pv in range(1, len(tb) + 1):
+        pts[hi <= tb[pv - 1]] = -pv
+    return np.where(np.isfinite(lo) & np.isfinite(hi), pts, np.nan)
+
+
+def stage_paper_model(gene, spec, out_dir, workers=4):
+    """One picked LABEL-seq model, scored for the paper pipeline
+    (mv_analysis/labelseq_paper.py), from its stored fits only.
+
+    spec (labelseq_paper.resolve_pick): condition (fit directory with
+    bootstrap_results.json.gz), dataset, config, pool (fitted with the
+    all-assayed component pool), q / q_ben (percentiles of log LR+ for the
+    pathogenic / benign bound), q_phenotype (the same for phenotype evidence),
+    clinvar_release (expected; checked against the run's marker).
+
+    Rows are every assayed variant of the gene (the all-assayed scoreset), for
+    either arm: a standard-arm fit is scored on them too, and its scores on
+    its own rows are checked to be unchanged. std_row marks the standard
+    model's rows, eval_label the controls as the review pages count them
+    (report._eval_labels: 1 P/LP, 0 B/LB, -1 not a control).
+
+    Writes <out_dir>/<gene>.npz (per-fit log LR+ L, thresholds, points at
+    q / q_ben and at 5 / 95, out-of-bag p5/p95 points of the controls, and per
+    phenotype group of PHENOTYPE_SAMPLE_GROUPS its own L, thresholds, prior,
+    points at q_phenotype and member rows) and <gene>.json (spec, counts,
+    checks), plus uv_points: the univariate nonconflicting comparator on the
+    standard rows."""
+    from mv_analysis import brnich_regions as B
+    from mv_analysis.gene_performance_scatter import fast_results_json
+    from mv_analysis.mv_cockpit import DEFAULT_RUN_KWARGS
+    from mv_analysis.phenotype_samples import phenotype_masks, phenotype_roles
+    from mv_analysis.report import _eval_labels, _uv_nonconflicting_points
+    from src.assay_calibration.multivariate_analysis.gene_set_analysis import build_gene_set_analysis
+    warnings.filterwarnings("ignore")
+    t0 = time.time()
+    cond = Path(spec["condition"])
+    rj = str(cond / "bootstrap_results.json.gz")
+    assert Path(config.PAPER_RESULTS_JSON).resolve() == Path(rj).resolve(), \
+        f"{gene}: run with MV_LABELSEQ_FITS_DIR={cond} (got {config.PAPER_RESULTS_JSON})"
+    marker = cond.parent / "clinvar_release.txt"
+    got = marker.read_text().strip() if marker.exists() else None
+    if got != spec["clinvar_release"] or LABELSEQ_CLINVAR_RELEASE != spec["clinvar_release"]:
+        raise RuntimeError(f"{gene}: ClinVar marker {marker} says {got!r}; picks expect "
+                           f"{spec['clinvar_release']!r} (process: {LABELSEQ_CLINVAR_RELEASE!r})")
+    cfg, dsn, meta = spec["config"], spec["dataset"], {"cluster_idx": 0}
+    roles = phenotype_roles("labelseq", gene)
+    groups = sorted(roles, key=roles.get)
+
+    def _score(ms, aux):
+        with contextlib.redirect_stdout(io.StringIO()):
+            an = build_gene_set_analysis(ms, gene, rj, dataset_name=dsn, gene_set="labelseq",
+                                         auxiliary_pathogenic_indices=sorted(roles.values()) if aux else None)
+            an.configs = [cfg]
+            with fast_results_json(rj):
+                an.run(partial_pattern_mode="trust_global", n_jobs=workers, **DEFAULT_RUN_KWARGS)
+        r = an.results.get(cfg)
+        if r is None:
+            raise RuntimeError(f"{gene}: no result for {dsn} {cfg} in {rj}")
+        return r
+
+    ms_a = _run_ms(gene, meta, rj, True)  # every assayed variant (+ all_assayed sample)
+    ms_s = _run_ms(gene, meta, rj, False)  # the standard model's rows
+    r = _score(ms_a, bool(roles))
+    ids = [str(v) for v in ms_a.kept_variants]
+    pos = {v: i for i, v in enumerate(ids)}
+    std_ids = [str(v) for v in ms_s.kept_variants]
+    take = np.array([pos.get(v, -1) for v in std_ids])
+    assert (take >= 0).all(), f"{gene}: standard rows missing from the all-assayed rows"
+    L = np.asarray(r["lr_matrix"], float)
+    native = ms_a if spec["pool"] else ms_s
+    if not spec["pool"]:  # the fit's own rows must score the same on the all-assayed rows
+        r_s = _score(ms_s, False)
+        assert np.allclose(np.asarray(r_s["lr_matrix"], float), L[:, take], equal_nan=True), \
+            f"{gene}: standard fit scores its rows differently on the all-assayed rows"
+        assert np.isclose(r_s["median_prior"], r["median_prior"]), f"{gene}: prior differs on the all-assayed rows"
+    p5 = np.asarray(r["points"], float)
+    assert np.array_equal(np.nan_to_num(_points_at(r, 5)), np.nan_to_num(p5)), f"{gene}: q = 5 does not give the points"
+    ev, lab = _eval_labels(ms_s, 0, 1, "labelseq")
+    std_row = np.zeros(len(ids), bool)
+    std_row[take] = True
+    eval_label = np.full(len(ids), -1)
+    eval_label[take[np.flatnonzero(ev)]] = lab
+    # the comparator: each readout calibrated alone (univariate ExCALIBR), combined by the
+    # nonconflicting rule, on the standard rows (as the P-KNN prep / gene performance scatter)
+    with contextlib.redirect_stdout(io.StringIO()):
+        uv = _uv_nonconflicting_points(gene, "labelseq", ms_s)
+    uv_points = np.full(len(ids), np.nan)
+    if uv is not None:
+        uv_points[take] = np.nan_to_num(np.asarray(uv, float))
+    # out-of-bag p5/p95 points of the controls (bootscheme_compare score), rows of the fit's own scoreset
+    oob = np.full(len(ids), np.nan)
+    f = cond / "bootscheme_oob.csv"
+    n_oob = 0
+    if f.exists():
+        o = pd.read_csv(f).query("dataset == @dsn and config == @cfg")
+        nat_ids = [str(v) for v in native.kept_variants]
+        rows = np.array([pos[nat_ids[i]] for i in o.row.to_numpy(int)])
+        oob[rows] = o.points.to_numpy(float)
+        n_oob = len(o)
+    X = np.asarray(ms_a.scores, float)
+    sa = np.asarray(ms_a._sample_assignments, bool)
+    out = dict(ids=np.asarray(ids), dims=np.asarray([B.readout_name(n) for n in ms_a.dataset_names]), X=X, sa=sa,
+               sample_names=np.asarray([str(n) for n in getattr(ms_a, "_sample_names", ms_a.sample_names)]),
+               std_row=std_row, eval_label=eval_label, L=L.astype(np.float32),
+               priors=np.asarray(r["priors"], float), median_prior=float(r["median_prior"]),
+               tau_p_log=np.asarray(r["tau_p_log"], float), tau_b_log=np.asarray(r["tau_b_log"], float),
+               points_p5=p5, points_q=_points_at(r, spec["q"], spec["q_ben"]), oob_points_p5=oob, uv_points=uv_points,
+               groups=np.asarray(groups))
+    pm = phenotype_masks(ms_a, "labelseq", gene) if roles else {}
+    for g in groups:
+        a = r["aux_results"][roles[g]]
+        out[f"aux_L__{g}"] = np.asarray(a["lr_matrix"], float).astype(np.float32)
+        out[f"aux_tau_p__{g}"] = np.asarray(a["tau_p_log"], float)
+        out[f"aux_tau_b__{g}"] = np.asarray(a["tau_b_log"], float)
+        out[f"aux_prior__{g}"] = float(a["median_prior"])
+        out[f"aux_points__{g}"] = _points_at(a, spec["q_phenotype"])
+        out[f"aux_points_p5__{g}"] = np.asarray(a["points"], float)
+        out[f"members__{g}"] = pm[g]
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp = out_dir / f"{gene}.tmp{os.getpid()}.npz"
+    np.savez_compressed(tmp, **out)
+    os.replace(tmp, out_dir / f"{gene}.npz")
+    info = dict(gene=gene, spec=spec, results_json=rj, clinvar_marker=got, n_rows=len(ids), n_std_rows=int(std_row.sum()),
+                n_boots=int(L.shape[0]), n_valid=int(r.get("n_valid", L.shape[0])), n_oob_rows=n_oob,
+                n_plp=int((eval_label == 1).sum()), n_blb=int((eval_label == 0).sum()),
+                median_prior=round(float(r["median_prior"]), 4), readouts=out["dims"].tolist(),
+                groups={g: dict(role=roles[g], n=int(pm[g].sum()), prior=round(out[f"aux_prior__{g}"], 4)) for g in groups},
+                seconds=round(time.time() - t0, 1))
+    (out_dir / f"{gene}.json").write_text(json.dumps(info, indent=1))
+    print(f"[paper-model] {gene}: {info['n_rows']} rows ({info['n_std_rows']} standard), {info['n_boots']} fits, "
+          f"P/LP {info['n_plp']} B/LB {info['n_blb']}, prior {info['median_prior']}, groups {list(info['groups'])} "
+          f"[{info['seconds']}s]", flush=True)
+    return info
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("stage", choices=["oob", "attribution", "table", "sankeys", "figures", "bundle", "all",
                                       "evidence3d", "kscreen", "review", "reviewfigs", "reviewkdiag", "reviewsupport", "reviewunsup",
-                                      "bootsel"])
+                                      "bootsel", "paper-model"])
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--genes", nargs="*", default=None, help="kscreen / review: genes (default: the 11 with P/LP)")
     ap.add_argument("--sources", nargs="*", choices=list(SOURCES) + ["attribution"],
                     help="sankeys: only these sankey sources (and/or the attribution figures)")
+    ap.add_argument("--spec", help="paper-model: the gene's resolved pick (JSON file from labelseq_paper)")
+    ap.add_argument("--out", help="paper-model: output directory")
     a = ap.parse_args()
+    if a.stage == "paper-model":  # one gene, run by mv_analysis/labelseq_paper.py
+        spec = json.loads(Path(a.spec).read_text())
+        stage_paper_model(spec["gene"], spec, a.out, workers=a.workers)
+        return
     LABELSEQ_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     if a.stage in ("oob", "all"):
         stage_oob(a.workers)

@@ -253,7 +253,7 @@ def assay_context(datasets):
     return out
 
 
-def benign_groups(fit_dir, config="S1_m5_R20", mapping="tavtigian", min_n=3):
+def benign_groups(fit_dir, config="S1_m5_R20", mapping="tavtigian", min_n=3, datasets=None):
     """Per dataset: raw-score comparisons of the candidate benign anchors, and how often each group scores in the
     pooled calibration's pathogenic range (a symptom of mislabelled or splice-affected benign controls).
     Groups (never P/LP; conflicts dropped): BLB_mis, BLB_syn (non-splice-flagged), BLB_other (other non-missense
@@ -266,7 +266,7 @@ def benign_groups(fit_dir, config="S1_m5_R20", mapping="tavtigian", min_n=3):
     from csq_analysis.fits import ROWS_FILE
     from csq_analysis import strata_uni as U
     rows = pd.read_pickle(Path(fit_dir) / ROWS_FILE)
-    keep = [l.strip() for l in (Path(fit_dir) / "complete_20261202.txt").read_text().splitlines() if l.strip()]
+    keep = datasets or [l.strip() for l in (Path(fit_dir) / "complete_20261202.txt").read_text().splitlines() if l.strip()]
     ctx = assay_context(keep)
     out = []
     for ds in keep:

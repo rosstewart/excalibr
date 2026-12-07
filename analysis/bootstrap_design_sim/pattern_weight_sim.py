@@ -58,6 +58,8 @@ the median (bias, mean absolute error), each split by the true class.
     python -m analysis.bootstrap_design_sim.pattern_weight_sim fit <root> --workers 4 --cpus 16
   or, for the cluster (one bundle at <root>/fits; results copied back there):
     python -m analysis.bootstrap_design_sim.pattern_weight_sim bundle <root> --reps 3 --boots 50
+    (copy the returned results into <root>/fits, then)
+    python -m analysis.bootstrap_design_sim.pattern_weight_sim aggregate <root> --boots 50
     python -m analysis.bootstrap_design_sim.pattern_weight_sim score <root> --workers 6
     python -m analysis.bootstrap_design_sim.pattern_weight_sim evaluate <root>
 
@@ -158,9 +160,23 @@ def fit(root, workers=4, cpus=16):
             cmds.append((["nice", "-n", "19", sys.executable, str(REPO / "hpc" / "run_array_task.py"), str(b), str(i)],
                          str(b / f"fit_{i:04d}.log"), {"SLURM_CPUS_PER_TASK": str(cpus), "OMP_NUM_THREADS": "1"}))
     _pool(cmds, workers)
-    for cond in _conditions(root, need_results=False):
+    aggregate(root)
+
+
+def aggregate(root, boots=None):
+    """hpc/aggregate_results.py on each condition (tau_0.1) dir separately:
+    every condition holds the same dataset name, so one run over fits/ would
+    collide them. Reports the seeds per condition (and short ones vs boots)."""
+    conds = _conditions(root, need_results=False)
+    for cond in conds:
+        seeds = sorted({int(p.stem.split("_")[1]) for p in cond.glob("*/bootstrap_*_best_fits.pkl")})
+        short = boots is not None and len(seeds) < boots
+        print(f"{cond.relative_to(Path(root, 'fits'))}: {len(seeds)} seeds{'  << SHORT' if short else ''}", flush=True)
+        if not seeds:
+            continue
         subprocess.run(["nice", "-n", "19", sys.executable, str(REPO / "hpc" / "aggregate_results.py"), str(cond)],
-                       cwd=str(REPO), stdout=subprocess.DEVNULL)
+                       cwd=str(REPO), stdout=subprocess.DEVNULL, check=True)
+    print(f"{len(conds)} conditions", flush=True)
 
 
 def _conditions(root, need_results=True):
@@ -255,7 +271,7 @@ def evaluate(root):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["simulate", "build", "bundle", "fit", "score", "evaluate"])
+    ap.add_argument("cmd", choices=["simulate", "build", "bundle", "fit", "aggregate", "score", "evaluate"])
     ap.add_argument("root")
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--boots", type=int, default=10)
@@ -270,6 +286,8 @@ if __name__ == "__main__":
         bundle(a.root, a.reps, a.boots)
     elif a.cmd == "fit":
         fit(a.root, a.workers, a.cpus)
+    elif a.cmd == "aggregate":
+        aggregate(a.root, a.boots)
     elif a.cmd == "score":
         score(a.root, a.workers)
     else:

@@ -75,7 +75,7 @@ def train_rows(cond, ds, ms):
     X = np.asarray(ms.scores, float)
     SA = np.asarray(ms.sample_assignments, bool)
     c = Path(cond).resolve()
-    for anc in [c, *list(c.parents)[:5]]:
+    for anc in [c, *list(c.parents)[:7]]:  # combined bundles keep jobs/ at fits/, 6 levels up
         if (anc / "jobs" / "job_index.json").exists() and any((anc / "jobs").glob("array_*.pkl")):
             jd, rel = anc / "jobs", c.relative_to(anc).as_posix()
             break

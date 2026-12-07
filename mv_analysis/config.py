@@ -196,6 +196,14 @@ PAPER_FITS_DIR = _env(
 # paper notebook's stage 0 generates this if it doesn't exist yet.
 PAPER_RESULTS_JSON = _env("MV_PAPER_RESULTS_JSON", f"{PAPER_FITS_DIR}/bootstrap_results.json.gz")
 
+# A paper fit root merged from per-dataset picks (mv_analysis/paper_models.py merge)
+# carries paper_models.json: one model per data set (family, K, extra sample,
+# source condition). It replaces FIXED_MV_CONFIGS and the max-MCC choice, sets
+# each staged data set's all_assayed extra sample, and keeps P-KNN / out-of-bag
+# outputs inside the root so they cannot be reused across fit roots.
+from mv_analysis.paper_models import load_merged_models as _load_merged_models  # noqa: E402
+PAPER_MODELS = _load_merged_models(PAPER_FITS_DIR)
+
 # A run whose predictor readouts were fit on transformed scores (hpc/prepare.py
 # --predictor-transform) carries a predictor_transform.txt marker: rebuild the
 # scores on that same scale, or every predictor LR would be evaluated off-scale.
@@ -332,15 +340,21 @@ PAPER_STRENGTH_DIR = f"{PAPER_FIGURES_DIR}/strength"
 # P-KNN comparison-method runs (comparison_methods/pknn_runs.py) and the
 # production-scored out-of-bag evaluation (production_oob.py, under
 # PKNN_DIR/production_oob): per-dataset inputs and out-of-sample results.
-PKNN_DIR = _env("MV_PKNN_DIR", "/data/ross/assay_calibration/multivariate/pknn_101626")
+PKNN_DIR = _env("MV_PKNN_DIR", f"{PAPER_FITS_DIR}/pknn" if PAPER_MODELS
+                else "/data/ross/assay_calibration/multivariate/pknn_101626")
 
 # The manuscript source tree (main_102826.tex / ExCALIBR_MV_supp.tex). The
 # paper notebook's "manuscript" section writes Figures/generated/macros.tex
 # here and copies every figure the .tex includes from PAPER_FIGURES_DIR into
 # Figures/generated/, mirroring analysis/analyze_pipeline_output.py's
 # MANUSCRIPT_FIGURE_DIR for the univariate paper.
-MANUSCRIPT_DIR = _env("MV_MANUSCRIPT_DIR", os.path.join(_ROOT, "ExCALIBR-MV_latex_092026"))
-MANUSCRIPT_MAIN_TEX = os.path.join(MANUSCRIPT_DIR, "main_102826.tex")  # the canonical main text
+# Since 2026-12-05 the manuscript lives in the four-paper hub (local only);
+# ExCALIBR-MV_latex_092026/ (main_102826.tex) is the archived conference tree.
+MANUSCRIPT_DIR = _env("MV_MANUSCRIPT_DIR", os.path.join(
+    _ROOT, "four_paper_planning", "03_ExCALIBR-MV_nolabelseq_or_phenotype"))
+MANUSCRIPT_MAIN_TEX = os.path.join(
+    MANUSCRIPT_DIR, "main_102826.tex" if MANUSCRIPT_DIR.rstrip("/").endswith("ExCALIBR-MV_latex_092026")
+    else "ExCALIBR_MV.tex")  # the canonical main text
 MANUSCRIPT_SUPP_TEX = os.path.join(MANUSCRIPT_DIR, "ExCALIBR_MV_supp.tex")
 MANUSCRIPT_FIGURE_DIR = os.path.join(MANUSCRIPT_DIR, "Figures")
 MANUSCRIPT_GENERATED_DIR = os.path.join(MANUSCRIPT_FIGURE_DIR, "generated")
@@ -358,7 +372,21 @@ PREDICTOR_NAMES = ("REVEL", "AlphaMissense", "MutPred2")
 FIXED_MV_CONFIGS = {("TP53", "tp53"): "4c_unc"}  # TP53: 4 components throughout (2026-10-07)
 
 
+def tp53_config():
+    """TP53 functional config for the paper: the picked model of a picks-merged
+    root, else the fixed four components (author decision, 2026-10-07)."""
+    if PAPER_MODELS:
+        from mv_analysis.paper_models import config_for
+        cfg = config_for(PAPER_MODELS, "TP53", "tp53")
+        if cfg:
+            return cfg
+    return FIXED_MV_CONFIGS[("TP53", "tp53")]
+
+
 def fixed_mv_config(gene, gene_set):
+    # a picks-merged root holds only the chosen config of each data set
+    if PAPER_MODELS:
+        return None
     return FIXED_MV_CONFIGS.get((str(gene).upper(), gene_set))
 
 
@@ -480,6 +508,9 @@ def build_ms_for_gene_cluster(gene_set: str, gene: str, cluster_idx: int = 0,
     # sample, as fits made with --extra-sample all_assayed were (5 samples, the
     # unlabelled assayed rows kept), so stored weights and out-of-bag rows match.
     extra = os.environ.get("MV_EXTRA_SAMPLE") or None
+    if extra is None and PAPER_MODELS:  # staged picks were fit with the all_assayed sample
+        from mv_analysis.paper_models import extra_sample_for
+        extra = extra_sample_for(PAPER_MODELS, gene, gene_set, cluster_idx)
 
     def _build():
         ms_map = build_multiscoresets_for_gene_set(gene_set, genes=[gene], regularization_type=extra)

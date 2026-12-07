@@ -254,7 +254,7 @@ def _compare(o, col, prefix=""):
 
 
 def run(config_name=None):
-    config_name = config_name or config.FIXED_MV_CONFIGS[("TP53", "tp53")]
+    config_name = config_name or config.tp53_config()
     out = Path(config.PAPER_TP53_RPV_DIR)
     calls = _calls(config_name)
     oc = oob_calls(config_name)

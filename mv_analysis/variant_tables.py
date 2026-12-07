@@ -490,7 +490,7 @@ def model_columns(key, meta, extra=False):
 def tp53_rpv_columns():
     """TP53 reduced-penetrance results per variant (index: protein change)."""
     from mv_analysis import tp53_rpv_validation as T
-    cfg = config.FIXED_MV_CONFIGS[("TP53", "tp53")]
+    cfg = config.tp53_config()
     d = T._oob_matrices(cfg)
     with warnings.catch_warnings(), np.errstate(all="ignore"):
         warnings.simplefilter("ignore")

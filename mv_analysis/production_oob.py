@@ -110,6 +110,11 @@ def _mv_one(key, split_fits_dir=None):
     d, meta = RP.load_prep(key)
     gs, gene, cl, cfg = meta["gene_set"], meta["gene"], meta["cluster_idx"], meta["config"]
     rj = config.PAPER_RESULTS_JSON
+    if split_fits_dir is None and config.PAPER_MODELS:
+        # a picks-merged paper root (mv_analysis/paper_models.py): each data set's
+        # source condition, whose job pickles hold its exact bootstrap splits
+        cond_f = Path(config.PAPER_FITS_DIR) / "conditions.json"
+        split_fits_dir = json.loads(cond_f.read_text())["dataset_source"].get(meta["dataset_name"])
     ms = config.build_ms_for_gene_cluster(gs, gene, cluster_idx=cl, results_json=rj)
     assert np.array_equal(np.asarray(ms.scores, float), d["X"], equal_nan=True)
     an = build_gene_set_analysis(ms, gene.lower(), rj, dataset_name=meta["dataset_name"], gene_set=gs)
