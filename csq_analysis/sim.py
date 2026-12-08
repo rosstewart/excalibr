@@ -49,6 +49,7 @@ import os
 import subprocess
 import time
 import warnings
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -311,6 +312,34 @@ def _design_sr():
     return out
 
 
+SV_NPLP = (20, 80, 300)
+SV_NBLB = (5, 10, 30, 100)
+
+
+def _design_sv():
+    """SV (opt-in, Ross 2026-12-07): does the strata model change the bootstrap spread of the LR, at identical data
+    (OTC Lo 2023: same median LR as ExCALIBR at normal scores, but benign-side p95 LR 0.29 vs 0.41, so -1 vs none)?
+    Each data cell is fit three ways on the same draws (shared seed_id): strata with stratum resampling (S1_m5), strata
+    with composite (ExCALIBR-equivalent) resampling (S0_m5), and the standard model (std_*; on the S1 cell, every
+    replicate). Factors: P/LP n 20 / 80 / 300 (31% PTV) x B/LB n 5 / 10 / 30 / 100 (all missense) x B/LB also in the
+    population sample (0 / all; as all 7 OTC B/LB) x benign reference (B/LB only with no synonymous sample, as OTC;
+    avg of B/LB and 150 synonymous). Population 250. Read with the *_llr_width, *_cov_ben / *_cov_path (one-sided
+    coverage of the true log LR by the evidence-setting bound; nominal 0.95) and *_pts_over_path / *_pts_over_ben."""
+    out = []
+    for npl, nb, ov, ref in itertools.product(SV_NPLP, SV_NBLB, (0.0, 1.0), ("benign", "avg")):
+        over = dict(kappa=3.5, pi_prot=dict(missense=0.09), mis_mech=_mis_mech(0.8), n_plp=npl, n_pop=250,
+                    n_blb=nb, blb_mix=dict(synonymous=0.0, missense=1.0, PTV=0.0), benign_method=ref,
+                    n_syn=0 if ref == "benign" else 150, std_reps=10 ** 6)
+        if ov:
+            over["blb_pop_overlap"] = ov
+        sid = _cell("SV", "mid", **over)["cell_id"]
+        for cfg in ("S1_m5", "S0_m5"):
+            c = _cell("SV", "mid", fit_config=cfg, **over)
+            out.append(dict(c, seed_id=sid, std=cfg == "S1_m5", sv_nplp=npl, sv_nblb=nb, sv_overlap=ov,
+                            sv_bref=ref))
+    return out
+
+
 def _make_cell_mix(exp, size, mix, **over):
     from analysis.consequence_cells_sim import generate as G
     return G.make_cell(exp, size, mix, **over)
@@ -351,6 +380,8 @@ def design(experiments=EXPERIMENTS):
         cells += _design_sn()
     if "SR" in experiments:
         cells += _design_sr()
+    if "SV" in experiments:
+        cells += _design_sv()
     seen, out = set(), []
     for c in cells:
         if c["cell_id"] not in seen:
@@ -382,6 +413,25 @@ def make_data(c, rep):
         d = G.make_data(G.rng_for(c, rep), c)
     finally:
         G._split = orig
+    ov = float(c.get("blb_pop_overlap", 0.0))
+    if ov:
+        # SV (2026-12-07): a share of the B/LB rows are also population (gnomAD) rows, as in real data (e.g. all 7 OTC
+        # B/LB); n_pop is kept by dropping as many population-only, non-pathogenic rows of the same consequences
+        rng = np.random.default_rng([zlib.crc32(c.get("seed_id", c["cell_id"]).encode()), int(rep), 7])
+        m = d["mask"]
+        blb = np.flatnonzero(m[:, 1] & ~m[:, 2])
+        k = int(round(ov * len(blb)))
+        take = rng.choice(blb, k, replace=False) if k else np.array([], int)
+        drop = []
+        for csq in np.unique(d["csq"][take]):
+            pool = np.flatnonzero(m[:, 2] & ~m[:, 0] & ~m[:, 1] & ~m[:, 3] & ~d["path"] & (d["csq"] == csq))
+            n = int((d["csq"][take] == csq).sum())
+            drop += list(rng.choice(pool, min(n, len(pool)), replace=False))
+        m[take, 2] = True
+        keep = np.ones(len(d["score"]), bool)
+        keep[np.asarray(drop, int)] = False
+        for key in ("score", "hi", "path", "csq", "mask"):
+            d[key] = d[key][keep]
     dl = float(c.get("blb_mis_shift", 0.0))
     if dl:
         sel = (d["csq"] == "missense") & ~d["path"]
@@ -460,6 +510,18 @@ def evaluate(row, p, csq, res, ev, c, mapping):
     row[f"{p}_pts_det"] = float((est != 0).mean())
     row[f"{p}_truth_pts_det"] = float((tru != 0).mean())
     row[f"{p}_pts_mean_abs_err"] = float(np.abs(est - tru).mean())
+    # SV (2026-12-07): bootstrap spread of log LR and one-sided coverage of the true log LR by the bound that sets
+    # evidence (p95 on the benign side, p5 on the pathogenic side; nominal 0.95), prior-free; plus overstatement split
+    # by direction (estimated points beyond truth toward pathogenic / toward benign)
+    row[f"{p}_llr_width"] = float(np.nanmedian(l95 - l5))
+    bs, ps = tl < 0, tl > 0
+    row[f"{p}_cov_ben"] = float((tl[bs] <= l95[bs]).mean()) if bs.any() else np.nan
+    row[f"{p}_cov_path"] = float((tl[ps] >= l5[ps]).mean()) if ps.any() else np.nan
+    st_ = np.abs(tl) > np.log(2)                  # where the truth is at least a factor 2 from LR 1
+    row[f"{p}_cov_ben_tail"] = float((tl[bs & st_] <= l95[bs & st_]).mean()) if (bs & st_).any() else np.nan
+    row[f"{p}_cov_path_tail"] = float((tl[ps & st_] >= l5[ps & st_]).mean()) if (ps & st_).any() else np.nan
+    row[f"{p}_pts_over_path"] = float((est > np.maximum(tru, 0)).mean())
+    row[f"{p}_pts_over_ben"] = float((est < np.minimum(tru, 0)).mean())
     for lab, sel in (("path", is_path), ("ben", ~is_path)):
         row[f"{p}_{lab}_n"] = int(sel.sum())
         row[f"{p}_{lab}_benev"] = float((est[sel] < 0).mean()) if sel.any() else np.nan
@@ -584,7 +646,7 @@ def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT, arms=STRATA_ARMS, mappings=MAPPIN
                             if isinstance(v, (int, float, np.floating))})
             except Exception as e:                          # recorded, not raised
                 row["est_ib_ks_error"] = repr(e)[:200]
-        st = dict(K=K, benign_method="avg", liberal_monotonicity=True, clinvar_release="2025")
+        st = dict(K=K, benign_method=c.get("benign_method", "avg"), liberal_monotonicity=True, clinvar_release="2025")
         for mapping in mappings:
             priors = {}                                 # arm -> its estimated prior in this mapping
             for arm in arms:
@@ -611,10 +673,12 @@ def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT, arms=STRATA_ARMS, mappings=MAPPIN
                         if csq in _eval_csqs(arm):
                             save_variants(variants, arm, mapping, csq, res, ev, c)
         # standard refits
-        if std and c.get("std", True) and rep < STD_REPS:
+        if std and c.get("std", True) and rep < c.get("std_reps", STD_REPS):
             sc = d["score"].astype(float)
             fitted = {}
             for arm, (mf, mc, bm) in _std_masks(d).items():
+                if arm == "std_pool":
+                    bm = c.get("benign_method", bm)
                 key = mf.tobytes()
                 if key not in fitted:
                     ss_f, keep = scoreset(sc, mf)
