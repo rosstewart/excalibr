@@ -1886,6 +1886,12 @@ def stage_paper_model(gene, spec, out_dir, workers=4):
     model's rows, eval_label the controls as the review pages count them
     (report._eval_labels: 1 P/LP, 0 B/LB, -1 not a control).
 
+    Single-readout refits (labelseq_paper stage single_fit_<gene>): spec
+    "readouts" names the fit's readout(s) and "name" the output stem. The
+    scoreset is then restricted to those readouts (by the fit's stored
+    assay_datasets) and to the rows observed on them, and the univariate
+    comparator is skipped.
+
     Writes <out_dir>/<gene>.npz (per-fit log LR+ L, thresholds, points at
     q / q_ben and at 5 / 95, out-of-bag p5/p95 points of the controls, and per
     phenotype group of PHENOTYPE_SAMPLE_GROUPS its own L, thresholds, prior,
@@ -1927,6 +1933,15 @@ def stage_paper_model(gene, spec, out_dir, workers=4):
 
     ms_a = _run_ms(gene, meta, rj, True)  # every assayed variant (+ all_assayed sample)
     ms_s = _run_ms(gene, meta, rj, False)  # the standard model's rows
+    single = spec.get("readouts")
+    if single:  # a single-readout refit: its readout(s) only, rows observed on them
+        from src.assay_calibration.multivariate_data.combined import select_variants
+        for ms in (ms_a, ms_s):
+            names = [str(n) for n in ms.dataset_names]
+            assert names == list(single), f"{gene}: scoreset readouts {names}, refit has {single}"
+            observed = ~np.isnan(np.asarray(ms.scores, float)).all(axis=1)
+            if not observed.all():
+                select_variants(ms, observed)
     r = _score(ms_a, bool(roles))
     ids = [str(v) for v in ms_a.kept_variants]
     pos = {v: i for i, v in enumerate(ids)}
@@ -1950,7 +1965,7 @@ def stage_paper_model(gene, spec, out_dir, workers=4):
     # the comparator: each readout calibrated alone (univariate ExCALIBR), combined by the
     # nonconflicting rule, on the standard rows (as the P-KNN prep / gene performance scatter)
     with contextlib.redirect_stdout(io.StringIO()):
-        uv = _uv_nonconflicting_points(gene, "labelseq", ms_s)
+        uv = None if single else _uv_nonconflicting_points(gene, "labelseq", ms_s)
     uv_points = np.full(len(ids), np.nan)
     if uv is not None:
         uv_points[take] = np.nan_to_num(np.asarray(uv, float))
@@ -1985,17 +2000,18 @@ def stage_paper_model(gene, spec, out_dir, workers=4):
         out[f"members__{g}"] = pm[g]
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    tmp = out_dir / f"{gene}.tmp{os.getpid()}.npz"
+    stem = spec.get("name", gene)
+    tmp = out_dir / f"{stem}.tmp{os.getpid()}.npz"
     np.savez_compressed(tmp, **out)
-    os.replace(tmp, out_dir / f"{gene}.npz")
+    os.replace(tmp, out_dir / f"{stem}.npz")
     info = dict(gene=gene, spec=spec, results_json=rj, clinvar_marker=got, n_rows=len(ids), n_std_rows=int(std_row.sum()),
                 n_boots=int(L.shape[0]), n_valid=int(r.get("n_valid", L.shape[0])), n_oob_rows=n_oob,
                 n_plp=int((eval_label == 1).sum()), n_blb=int((eval_label == 0).sum()),
                 median_prior=round(float(r["median_prior"]), 4), readouts=out["dims"].tolist(),
                 groups={g: dict(role=roles[g], n=int(pm[g].sum()), prior=round(out[f"aux_prior__{g}"], 4)) for g in groups},
                 seconds=round(time.time() - t0, 1))
-    (out_dir / f"{gene}.json").write_text(json.dumps(info, indent=1))
-    print(f"[paper-model] {gene}: {info['n_rows']} rows ({info['n_std_rows']} standard), {info['n_boots']} fits, "
+    (out_dir / f"{stem}.json").write_text(json.dumps(info, indent=1))
+    print(f"[paper-model] {stem}: {info['n_rows']} rows ({info['n_std_rows']} standard), {info['n_boots']} fits, "
           f"P/LP {info['n_plp']} B/LB {info['n_blb']}, prior {info['median_prior']}, groups {list(info['groups'])} "
           f"[{info['seconds']}s]", flush=True)
     return info

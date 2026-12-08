@@ -64,6 +64,7 @@ PICKS_FILE = Path(os.environ.get("MV_LABELSEQ_PICKS", REPO_ROOT / "mv_analysis" 
 WORK = Path(os.environ.get("MV_LABELSEQ_PAPER_DIR", "/data/ross/assay_calibration/labelseq/paper"))
 PAPER_DIR = PAPER_HUB / "04_LABEL-seq_ExCALIBR-MV"
 GEN = PAPER_DIR / "Figures" / "generated"
+META = WORK / "manuscript_meta"  # manifest.json, build_report.md: provenance next to the fits, not in the paper folder
 MODELS, SPECS, RESULTS, FIGS, LOGS = (WORK / d for d in ("models", "specs", "results", "figures", "logs"))
 MODEL_WORKERS = int(os.environ.get("MV_LABELSEQ_PAPER_WORKERS", "8"))
 LABELSEQ_INPUT = Path("/data/ross/assay_calibration/labelseq/labelseq-annotated-20260529.flat.tsv.gz")
@@ -362,6 +363,473 @@ def stage_phenotype():
     pd.DataFrame(rows, columns=cols).to_csv(RESULTS / "phenotype_evidence.csv", index=False)
 
 
+# ---------------------------------------------------------------- single readout
+
+SINGLE = WORK / "single_readout"
+SINGLE_WORKERS = int(os.environ.get("MV_LABELSEQ_SINGLE_WORKERS", "16"))
+# Restart rule of the single-readout refits (stage params: a change refits). The
+# pick's own restarts (Gaussian, one skew direction, two skew directions) at their
+# own seeds, except that two skew directions become one: on one readout a second
+# direction only adds a second half-normal term along the same axis. On RET
+# activity (bootstrap 0) it reached the Gaussian restart's held-out likelihood
+# (-1.0649) after 80 min against 16 s for the Gaussian and 50 s for one direction.
+SINGLE_RULE = dict(restarts="pick's restarts and seeds; latent_q 2 -> 1 unless Gaussian", version=2,
+                   stored="every restart's fit (boots/<seed>.json 'fits'), for the restart_family check")
+RESTART_FAMILY = WORK / "restart_family"
+# Restart families compared by stage restart_family_<gene> against the per-bootstrap best of
+# all three (fit_idx 0 = Gaussian, 1 and 2 = one skew direction at two seeds).
+FAMILIES = {"gaussian": (0,), "skew": (1, 2), "skew_seed1": (1,)}
+
+
+def _pick_jobs(spec):
+    """The picked fit's stored bootstrap jobs, one per bootstrap (shared_data =
+    the bootstrap resample and its held-out rows; jobs_<config> = the restarts),
+    from <run>/jobs/array_*.pkl."""
+    import pickle
+    cond = Path(spec["condition"])
+    run_dir = cond.parents[2]
+    label = str(cond.relative_to(run_dir))
+    out = []
+    for f in sorted((run_dir / "jobs").glob("array_*.pkl")):
+        with open(f, "rb") as fh:
+            out += [j for j in pickle.load(fh) if j["dataset_name"] == spec["dataset"]
+                    and j.get("condition") == label and f"jobs_{spec['config']}" in j]
+    if not out:
+        raise RuntimeError(f"{spec['gene']}: no stored jobs for {label} {spec['config']} in {run_dir / 'jobs'}")
+    return sorted(out, key=lambda j: j["bootstrap_seed"])
+
+
+def single_condition(spec, readout):
+    """Fit directory of one readout's refits, laid out as a run condition
+    (<gene>/<readout>/<arm>/labelseq/tau_0.1) so labelseq_report scores it
+    unchanged."""
+    return SINGLE / spec["gene"] / readout / spec["arm"] / "labelseq" / "tau_0.1"
+
+
+def single_readout_job(job, d, config):
+    """One stored bootstrap job restricted to readout d: the same resampled and
+    held-out rows where d is observed, the same samples and pool, each restart
+    with calibrated_dims [0], the readout's own scaling and SINGLE_RULE."""
+    import copy
+    sh = dict(job["shared_data"])
+    for part in ("train", "val"):
+        obs = sh.get(f"{part}_observations")
+        if obs is None:
+            continue
+        keep = ~np.isnan(obs[:, d])
+        for k, v in list(sh.items()):
+            if k.startswith(part + "_") and isinstance(v, np.ndarray) and len(v) == len(keep):
+                sh[k] = v[keep][:, [d]] if k.endswith("_observations") else v[keep]
+    restarts = []
+    for mj in job[f"jobs_{config}"]:
+        mj = copy.deepcopy(mj)
+        kw = mj["kwargs"]
+        kw.update(calibrated_dims=[0], verbose_overlap=False,
+                  _scale_mean=np.asarray(kw["_scale_mean"])[[d]], _scale_std=np.asarray(kw["_scale_std"])[[d]])
+        if not kw.get("force_gaussian") and int(kw.get("latent_q", 1)) > 1:
+            kw["latent_q"] = 1
+        if "calibrated_dims" in mj:
+            mj["calibrated_dims"] = [0]
+        restarts.append(mj)
+    return sh, restarts
+
+
+def _fit_single_boot(job, d, readout, config, out_file):
+    """Fit one bootstrap's restarts on one readout; keep the best by held-out
+    log-likelihood (ties: lower fit_idx), as hpc/run_array_task does. Writes
+    {"entry": best fit or None, "restarts": per-restart stats} to out_file."""
+    import time
+    import warnings as _w
+    from hpc.aggregate_results import _NumpyEncoder
+    from src.assay_calibration.fit_utils.fit import Fit
+    _w.filterwarnings("ignore")
+    out_file = Path(out_file)
+    if _boot_done(out_file):
+        return
+    sh, restarts = single_readout_job(job, d, config)
+    best, stats, fits = None, [], []
+    for mj in restarts:
+        t = time.time()
+        r = Fit.execute_fit_job({**mj, **sh, "dataset_name": job["dataset_name"], "save_dir": str(out_file.parent),
+                                 "multivariate": True})
+        v = float(r.get("val_ll", -np.inf)) if r else -np.inf
+        stats.append(dict(fit_idx=mj["fit_idx"], latent_q=mj["kwargs"]["latent_q"],
+                          gaussian=bool(mj["kwargs"].get("force_gaussian")), val_ll=v if np.isfinite(v) else None,
+                          seconds=round(time.time() - t, 1), hit_cap=bool(r and r.get("hit_cap"))))
+        fits.append({**r, "assay_datasets": [readout], "n_cap_hits": int(bool(r.get("hit_cap")))}
+                    if r and np.isfinite(v) else None)
+        if np.isfinite(v) and (best is None or (v, -mj["fit_idx"]) > (best["val_ll"], -best["fit_idx"])):
+            best = r
+    entry = None if best is None else {**best, "assay_datasets": [readout],
+                                       "n_cap_hits": int(sum(x["hit_cap"] for x in stats))}
+    tmp = out_file.with_suffix(f".tmp{os.getpid()}")
+    tmp.write_text(json.dumps(dict(entry=entry, restarts=stats, fits=fits, n_train=int(len(sh["train_observations"]))),
+                              cls=_NumpyEncoder))
+    os.replace(tmp, out_file)
+
+
+def _boot_done(f):
+    """A bootstrap's refits are complete when its file holds every restart's fit
+    (files from SINGLE_RULE version 1 kept only the best and are refit)."""
+    if not Path(f).exists():
+        return False
+    try:
+        return "fits" in json.loads(Path(f).read_text())
+    except ValueError:
+        return False
+
+
+def _write_results(cond, dataset, config, boots):
+    import gzip
+    from hpc.aggregate_results import _NumpyEncoder
+    cond.mkdir(parents=True, exist_ok=True)
+    tmp = cond / f"bootstrap_results.json.gz.tmp{os.getpid()}"
+    with gzip.open(tmp, "wt") as fh:
+        json.dump({dataset: boots}, fh, cls=_NumpyEncoder)
+    os.replace(tmp, cond / "bootstrap_results.json.gz")
+
+
+def family_condition(spec, readout, family):
+    """Fit directory of one restart family's fits of one readout (a run
+    condition layout, as single_condition)."""
+    return RESTART_FAMILY / spec["gene"] / readout / family / spec["arm"] / "labelseq" / "tau_0.1"
+
+
+def stage_single_fits(gene):
+    """Refit the gene's picked model on each readout alone: every stored
+    bootstrap job of the pick (same resamples, held-out rows, samples, arm, K
+    and restart seeds) restricted to that readout, then aggregated into
+    <single_condition>/bootstrap_results.json.gz. Finished bootstraps are kept
+    (boots/<seed>.json), so an interrupted stage resumes."""
+    import gzip
+    from joblib import Parallel, delayed
+    from hpc.aggregate_results import _NumpyEncoder
+    from mv_analysis import labelseq_paper as LP  # not __main__: workers must import it
+    spec = resolve_pick(gene)
+    jobs = _pick_jobs(spec)
+    readouts = [str(r) for r in jobs[0]["assay_datasets"]]
+    src = Path(spec["condition"]).parent
+    tasks = []
+    for d, ro in enumerate(readouts):
+        cond = single_condition(spec, ro)
+        (cond / "boots").mkdir(parents=True, exist_ok=True)
+        for f in ("clinvar_release.txt", "row_builder.txt", "datasets.txt"):
+            if (src / f).exists():
+                shutil.copyfile(src / f, cond.parent / f)
+        tasks += [(j, d, ro, cond / "boots" / f"{j['bootstrap_seed']}.json") for j in jobs]
+    todo = [t for t in tasks if not _boot_done(t[3])]
+    print(f"  {gene}: {len(readouts)} readouts x {len(jobs)} bootstraps; {len(todo)} to fit, {SINGLE_WORKERS} workers")
+    Parallel(n_jobs=SINGLE_WORKERS, verbose=5)(delayed(LP._fit_single_boot)(j, d, ro, spec["config"], f)
+                                              for j, d, ro, f in todo)
+    for ro in readouts:
+        cond = single_condition(spec, ro)
+        boots, restarts, fam = {}, {}, {f: {} for f in FAMILIES}
+        for j in jobs:
+            seed = str(j["bootstrap_seed"])
+            b = json.loads((cond / "boots" / f"{seed}.json").read_text())
+            if b["entry"] is not None:
+                boots[seed] = {spec["config"]: b["entry"]}
+            restarts[seed] = b["restarts"]
+            for f, idx in FAMILIES.items():  # each family's best restart (lower fit_idx on ties)
+                c = [x for x in b["fits"] if x is not None and x["fit_idx"] in idx]
+                if c:
+                    fam[f][seed] = {spec["config"]: max(c, key=lambda x: (x["val_ll"], -x["fit_idx"]))}
+        _write_results(cond, spec["dataset"], spec["config"], boots)
+        (cond / "restart_stats.json").write_text(json.dumps(restarts))
+        for f, fb in fam.items():
+            fc = family_condition(spec, ro, f)
+            _write_results(fc, spec["dataset"], spec["config"], fb)
+            for name in ("clinvar_release.txt", "row_builder.txt", "datasets.txt"):
+                if (cond.parent / name).exists():
+                    shutil.copyfile(cond.parent / name, fc.parent / name)
+        sec = [sum(x["seconds"] for x in r) for r in restarts.values()]
+        best = pd.Series([max(r, key=lambda x: x["val_ll"] if x["val_ll"] is not None else -np.inf)["fit_idx"]
+                          for r in restarts.values()]).value_counts().to_dict()
+        print(f"  {ro}: {len(boots)}/{len(jobs)} bootstraps with a fit; median {np.median(sec):.0f} s per bootstrap; "
+              f"best restart (fit_idx: count) {best}")
+
+
+def _single_fit_stage(gene):
+    spec = resolve_pick(gene)
+    run_dir = Path(spec["condition"]).parents[2]
+    fit_keys = {k: spec[k] for k in ("condition", "dataset", "config", "arm", "K", "clinvar_release")}
+    return Stage(f"single_fit_{gene}", run=lambda: stage_single_fits(gene), deps=["picks"],
+                 params=dict(spec=fit_keys, rule=SINGLE_RULE),
+                 code=[stage_single_fits, single_readout_job, _fit_single_boot, _pick_jobs,
+                       SRC / "fit_utils" / "fit.py"],
+                 inputs=[(run_dir / "jobs", "array_*.pkl")], outputs=[SINGLE / gene, RESTART_FAMILY / gene],
+                 doc=f"{gene}: picked model refit on each readout alone")
+
+
+def _single_specs(gene):
+    spec = resolve_pick(gene)
+    out = []
+    for f in sorted((SINGLE / gene).glob(f"*/{spec['arm']}/labelseq/tau_0.1/bootstrap_results.json.gz")):
+        ro = f.parents[3].name
+        out.append({**spec, "condition": str(f.parent), "readouts": [ro], "name": ro})
+    return out
+
+
+def _single_model_stage(gene):
+    def run():
+        SPECS.mkdir(parents=True, exist_ok=True)
+        for s in _single_specs(gene):
+            f = SPECS / f"single__{s['name']}.json"
+            f.write_text(json.dumps(s, indent=1))
+            run_module("mv_analysis.labelseq_report", ["paper-model", "--spec", f, "--out", MODELS / "single" / gene,
+                                                       "--workers", MODEL_WORKERS],
+                       env={"MV_LABELSEQ_FITS_DIR": s["condition"], "MV_LABELSEQ_CLINVAR_RELEASE": s["clinvar_release"],
+                            "MV_LABELSEQ_OUTPUT_DIR": str(WORK / "report_env")},
+                       log=LOGS / f"model_single__{s['name']}.log")
+    return Stage(f"single_model_{gene}", run=run, deps=[f"single_fit_{gene}"], params=resolve_pick(gene),
+                 code=MODEL_CODE, inputs=lambda: [Path(s["condition"]) / "bootstrap_results.json.gz"
+                                                  for s in _single_specs(gene)],
+                 outputs=[MODELS / "single" / gene],
+                 doc=f"{gene}: single-readout refits scored at the pick's q")
+
+
+def _family_specs(gene):
+    spec = resolve_pick(gene)
+    out = []
+    for f in sorted((RESTART_FAMILY / gene).glob(f"*/*/{spec['arm']}/labelseq/tau_0.1/bootstrap_results.json.gz")):
+        ro, fam = f.parents[4].name, f.parents[3].name
+        out.append({**spec, "condition": str(f.parent), "readouts": [ro], "name": f"{ro}__{fam}"})
+    return out
+
+
+def _band(L, lo, hi):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return np.nanpercentile(L, hi, axis=0) - np.nanpercentile(L, lo, axis=0)
+
+
+def restart_family_compare(gene):
+    """Does choosing the restart family per bootstrap (best held-out
+    likelihood among Gaussian and skew restarts, as production) widen the
+    bootstrap distribution of log LR+ against a fixed family? Per readout and
+    family (selected = per-bootstrap best of all three; gaussian; skew = best
+    of the two one-direction restarts; skew_seed1 = one restart), on the
+    family model's own rows: the median per-variant width p50 - p5 and
+    p95 - p50 of log LR+ (classes: P/LP and B/LB controls, phenotype members,
+    all rows); the share of rows whose selected p5 lies below both fixed
+    families' p5 (selection widening the lower tail beyond either family);
+    mean points of the P/LP and B/LB controls at the pick's q; and the
+    phenotype metrics. Writes results/restart_family_<gene>.csv."""
+    spec = resolve_pick(gene)
+    rows = []
+    for ro in sorted({s["readouts"][0] for s in _family_specs(gene)}):
+        models = {"selected": MODELS / "single" / gene / f"{ro}.npz"}
+        models.update({f: MODELS / "restart_family" / gene / f"{ro}__{f}.npz" for f in FAMILIES})
+        Z = {f: {k: v for k, v in np.load(p, allow_pickle=False).items()} for f, p in models.items() if p.exists()}
+        if "selected" not in Z:
+            continue
+        ids = [str(v) for v in Z["selected"]["ids"]]
+        p5 = {}
+        for f, z in Z.items():
+            assert [str(v) for v in z["ids"]] == ids, f"{ro} {f}: rows differ from the selected model"
+            L = np.asarray(z["L"], float)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                p5[f] = np.nanpercentile(L, 5, axis=0)
+            lab = z["eval_label"]
+            groups = [str(x) for x in z["groups"]]
+            masks = {"P/LP": lab == 1, "B/LB": lab == 0, "all": np.ones(len(ids), bool)}
+            masks.update({g: z[f"members__{g}"].astype(bool) for g in groups})
+            lo, hi = _band(L, 5, 50), _band(L, 50, 95)
+            pts = np.nan_to_num(z["points_q"])
+            r = dict(gene=gene.upper(), readout=ro, family=f, n_boot=int(L.shape[0]),
+                     median_prior=float(np.median(z["priors"])),
+                     plp_mean_points=float(pts[lab == 1].mean()), blb_mean_points=float(pts[lab == 0].mean()),
+                     plp_called=int((pts[lab == 1] > 0).sum()), blb_called=int((pts[lab == 0] < 0).sum()),
+                     plp_wrong=int((pts[lab == 1] < 0).sum()), blb_wrong=int((pts[lab == 0] > 0).sum()))
+            for nm, m in masks.items():
+                r[f"lower_width__{nm}"] = float(np.nanmedian(lo[m])) if m.any() else np.nan
+                r[f"upper_width__{nm}"] = float(np.nanmedian(hi[m])) if m.any() else np.nan
+            z["info"] = {"spec": spec}
+            mets, _ = phenotype_metrics(z)
+            for x in mets:
+                for k in ("assigned", "recall", "precision", "mean_points"):
+                    r[f"{x['group']}_{k}"] = x[k]
+            rows.append(r)
+        if {"gaussian", "skew"} <= set(p5):
+            below = p5["selected"] < np.minimum(p5["gaussian"], p5["skew"]) - 1e-9
+            for r in rows:
+                if r["readout"] == ro and r["family"] == "selected":
+                    r["share_p5_below_both"] = float(np.nanmean(below))
+        st = json.loads((single_condition(spec, ro) / "restart_stats.json").read_text())
+        vl = {i: np.array([next((x["val_ll"] for x in v if x["fit_idx"] == i and x["val_ll"] is not None), np.nan)
+                           for v in st.values()]) for i in (0, 1, 2)}
+        for r in rows:
+            if r["readout"] == ro:
+                r["val_ll_gaussian_minus_skew_median"] = float(np.nanmedian(vl[0] - np.fmax(vl[1], vl[2])))
+                r["gaussian_selected_share"] = float(np.mean(vl[0] >= np.fmax(vl[1], vl[2])))
+    df = pd.DataFrame(rows)
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    df.to_csv(RESULTS / f"restart_family_{gene}.csv", index=False)
+    print(df.drop(columns=[c for c in df.columns if c.startswith("upper_width")]).to_string(index=False))
+
+
+def _restart_family_stage(gene):
+    def run():
+        SPECS.mkdir(parents=True, exist_ok=True)
+        for s in _family_specs(gene):
+            f = SPECS / f"family__{s['name']}.json"
+            f.write_text(json.dumps(s, indent=1))
+            run_module("mv_analysis.labelseq_report", ["paper-model", "--spec", f, "--out",
+                                                       MODELS / "restart_family" / gene, "--workers", MODEL_WORKERS],
+                       env={"MV_LABELSEQ_FITS_DIR": s["condition"], "MV_LABELSEQ_CLINVAR_RELEASE": s["clinvar_release"],
+                            "MV_LABELSEQ_OUTPUT_DIR": str(WORK / "report_env")},
+                       log=LOGS / f"model_family__{s['name']}.log")
+        restart_family_compare(gene)
+    return Stage(f"restart_family_{gene}", run=run, deps=[f"single_fit_{gene}", f"single_model_{gene}"],
+                 params=dict(spec=resolve_pick(gene), families=FAMILIES),
+                 code=MODEL_CODE + [restart_family_compare, _band, phenotype_metrics],
+                 inputs=lambda: [Path(s["condition"]) / "bootstrap_results.json.gz" for s in _family_specs(gene)],
+                 outputs=[MODELS / "restart_family" / gene, RESULTS / f"restart_family_{gene}.csv"],
+                 doc=f"{gene}: restart family chosen per bootstrap vs fixed (methods check, not in the paper)")
+
+
+def _on_rows(m1, m):
+    """A single-readout model's per-variant arrays carried onto the joint
+    model's rows (m), for phenotype_metrics: variants it did not score
+    (unmeasured on its readout) get no evidence (NaN points). Labels, sample
+    membership and phenotype members are the joint model's, so both are judged
+    on the same variants and controls."""
+    pos = {str(v): i for i, v in enumerate(m1["ids"])}
+    idx = np.array([pos.get(str(v), -1) for v in m["ids"]])
+    have = idx >= 0
+
+    def take(a):
+        a = np.asarray(a, float)
+        out = np.full(a.shape[:-1] + (len(idx),), np.nan)
+        out[..., have] = a[..., idx[have]]
+        return out
+
+    groups = [str(x) for x in m["groups"]]
+    assert [str(x) for x in m1["groups"]] == groups
+    out = dict(ids=m["ids"], groups=m["groups"], points_q=take(m1["points_q"]), eval_label=m["eval_label"], sa=m["sa"])
+    for g in groups:
+        out[f"aux_points__{g}"] = take(m1[f"aux_points__{g}"])
+        out[f"aux_L__{g}"] = take(m1[f"aux_L__{g}"])
+        out[f"aux_prior__{g}"] = m1[f"aux_prior__{g}"]
+        out[f"members__{g}"] = m[f"members__{g}"]
+    return out, have
+
+
+def _rows(m, keep):
+    """m restricted to the rows in keep (per-variant arrays only)."""
+    out = dict(m)
+    for k, v in m.items():
+        if k in ("ids", "points_q", "eval_label", "sa") or k.startswith(("aux_points__", "members__")):
+            out[k] = np.asarray(v)[keep]
+        elif k.startswith("aux_L__"):
+            out[k] = np.asarray(v)[:, keep]
+    return out
+
+
+def stage_phenotype_single():
+    """Phenotype evidence of each readout alone (single_model_<gene>) against
+    the joint pick, with the joint pick's rules and measures (phenotype_metrics:
+    group samples, the percentile at the gene's q_phenotype, one class per
+    variant; recall, precision over both groups' members and the B/LB controls,
+    mean points of the assigned members). Two variant sets: all variants the
+    joint model scores (variants a readout did not measure get no evidence
+    from it), and only the variants measured on that readout (the joint model
+    restricted to the same variants)."""
+    rows = []
+    for g in phenotype_genes():
+        m = load_model(g)
+        for f in sorted((MODELS / "single" / g).glob("*.npz")):
+            ro = f.stem
+            z = np.load(f, allow_pickle=False)
+            m1, have = _on_rows({k: z[k] for k in z.files}, m)
+            for vset, keep in (("all", np.ones(len(have), bool)), ("measured", have)):
+                for src, mm in (("joint", m), ("single", m1)):
+                    mets, _ = phenotype_metrics(_rows(mm, keep))
+                    for r in mets:
+                        r.update(gene=g.upper(), readout=ro, readout_label=readout_label(ro.split("_", 1)[1]),
+                                 variants=vset, source=src, q_phenotype=m["info"]["spec"]["q_phenotype"])
+                        rows.append(r)
+    df = pd.DataFrame(rows)
+    df.to_csv(RESULTS / "phenotype_single_readout.csv", index=False)
+    phenotype_single_summary(df).to_csv(RESULTS / "phenotype_single_summary.csv", index=False)
+    for gene in df.gene.unique():
+        _plot_phenotype_single(df[(df.gene == gene) & (df.variants == "all")], FIGS / f"phenotype_single_{gene.lower()}")
+    for (gene, vset), d in df.groupby(["gene", "variants"]):
+        print(f"  {gene} ({vset} variants)")
+        print(d[["readout_label", "source", "group", "n", "assigned", "recall", "other_called", "blb_called",
+                 "precision", "mean_points"]].to_string(index=False))
+
+
+def _plot_phenotype_single(d, stem):
+    """Per phenotype group: recall of the joint pick and of each readout alone
+    (bars, assigned / members), with precision and mean points of the assigned
+    members written above each bar."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from mv_analysis.phenotype_evidence import PHENOTYPE_LABELS
+    groups = list(dict.fromkeys(d.group))
+    readouts = list(dict.fromkeys(d.readout))
+    labels = ["All readouts\n(joint)"] + [d[d.readout == r].readout_label.iloc[0].replace(" (", "\n(") for r in readouts]
+    with plt.rc_context({"font.size": 7, "pdf.fonttype": 42}):
+        fig, axes = plt.subplots(1, len(groups), figsize=(3.4 * len(groups), 2.8), sharey=True)
+        for k, (ax, grp) in enumerate(zip(np.atleast_1d(axes), groups)):
+            x = d[d.group == grp]
+            bars = [x[x.source == "joint"].iloc[0]] + [x[(x.source == "single") & (x.readout == r)].iloc[0]
+                                                       for r in readouts]
+            for i, b in enumerate(bars):
+                ax.bar(i, b.recall, color="#1f6fb2" if i == 0 else "#9ecae1", edgecolor="white", width=0.7)
+                prec = "--" if not np.isfinite(b.precision) else f"{100 * b.precision:.0f}%"
+                pts = "" if not np.isfinite(b.mean_points) else f"\n{b.mean_points:.1f} pts"
+                ax.text(i, b.recall + 0.02, f"{b.assigned}/{b.n}\nprec {prec}{pts}", ha="center", va="bottom",
+                        fontsize=5.5)
+            ax.set_xticks(range(len(bars)))
+            ax.set_xticklabels(labels, fontsize=6)
+            ax.set_ylim(0, 1.35)
+            ax.set_yticks([0, 0.25, 0.5, 0.75, 1])
+            ax.set_title(PHENOTYPE_LABELS.get(grp, grp), fontsize=7)
+            ax.set_title("abcdefgh"[k], loc="left", fontweight="bold")
+            if k == 0:
+                ax.set_ylabel("Recall (members assigned their phenotype)")
+            for side in ("top", "right"):
+                ax.spines[side].set_visible(False)
+        fig.tight_layout()
+        fig.savefig(f"{stem}.png", dpi=300)
+        fig.savefig(f"{stem}.pdf")
+        plt.close(fig)
+
+
+def phenotype_single_summary(df):
+    """Per gene and group, joint vs each readout on all variants: the joint
+    pick separates the phenotype better than a readout when its recall and
+    precision are both at least the readout's and one is higher, or both equal
+    and its mean points of assigned members are higher; worse when the
+    reverse holds; otherwise mixed (or equal)."""
+    out = []
+    d = df[df.variants == "all"]
+    for (gene, group, ro), x in d.groupby(["gene", "group", "readout"]):
+        j = x[x.source == "joint"].iloc[0]
+        s = x[x.source == "single"].iloc[0]
+        jr, sr = j.recall, s.recall
+        jp, sp = np.nan_to_num(j.precision), np.nan_to_num(s.precision)
+        jm, sm = np.nan_to_num(j.mean_points), np.nan_to_num(s.mean_points)
+        if (jr, jp) == (sr, sp):
+            verdict = "better" if jm > sm else "worse" if jm < sm else "equal"
+        elif jr >= sr and jp >= sp:
+            verdict = "better"
+        elif jr <= sr and jp <= sp:
+            verdict = "worse"
+        else:
+            verdict = "mixed"
+        out.append(dict(gene=gene, group=group, readout=ro, readout_label=s.readout_label, verdict=verdict,
+                        n=int(j.n), joint_assigned=int(j.assigned), single_assigned=int(s.assigned),
+                        joint_precision=j.precision, single_precision=s.precision,
+                        joint_mean_points=j.mean_points, single_mean_points=s.mean_points,
+                        single_other_called=int(s.other_called), single_blb_called=int(s.blb_called)))
+    return pd.DataFrame(out)
+
+
 # ---------------------------------------------------------------- figures
 
 def stage_figures():
@@ -462,6 +930,13 @@ def tok(s):
     return "".join(_DIGITS[int(c)] if c.isdigit() else c for c in str(s) if c.isalnum())
 
 
+def single_token(readout):
+    """Macro token of a readout without its gene: ret_activity_No_treatment ->
+    Activity, ret_abundance_HSP90i -> AbundanceHSPNineZeroi."""
+    r = str(readout).split("_", 1)[1].replace("No_treatment", "")
+    return "".join(tok(w).capitalize() if i == 0 else tok(w) for i, w in enumerate(r.split("_")) if w)
+
+
 def _fmt(x, f=".2f"):
     return "--" if x is None or (isinstance(x, float) and not np.isfinite(x)) else format(x, f)
 
@@ -471,7 +946,7 @@ def stage_manuscript():
     from mv_analysis.phenotype_evidence import PHENOTYPE_LABELS
     GEN.mkdir(parents=True, exist_ok=True)
     tex = paper_tex()
-    reg = ManuscriptRegistry(tex, GEN, REPO_ROOT)
+    reg = ManuscriptRegistry(tex, GEN, REPO_ROOT, meta_dir=META)  # provenance stays out of the paper folder
     picks = json.loads((WORK / "picks_resolved.json").read_text())
     ev = pd.read_csv(RESULTS / "gene_evidence.csv")
     ph = pd.read_csv(RESULTS / "phenotype_evidence.csv")
@@ -547,9 +1022,54 @@ def stage_manuscript():
                      f"{r.blb_called}/{r.n_blb} & {_fmt(100 * r.precision, '.0f')}\\% & {_fmt(r.mean_points, '.1f')} \\\\")
     lines += [r"\hline", r"\end{tabular}"]
     reg.table("tab:labelseq_phenotype_evidence", "\n".join(lines), inputs=src_ph)
+    # phenotype evidence of each readout alone vs the joint pick (all variants the joint model scores)
+    src_ps = [RESULTS / "phenotype_single_readout.csv", RESULTS / "phenotype_single_summary.csv"]
+    ps = pd.read_csv(src_ps[0])
+    ps = ps[ps.variants == "all"]
+    sm = pd.read_csv(src_ps[1])
+    for gname, x in sm.groupby("gene"):
+        G = f"ResPhenoSingle{tok(gname)}"
+        reg.num(f"{G}NReadouts", x.readout.nunique(), source="readouts refit alone", inputs=src_ps, words=True)
+        reg.num(f"{G}NComparisons", len(x), source="phenotype x readout comparisons", inputs=src_ps, words=True)
+        # readouts that alone separate every phenotype at least as well as the joint pick
+        # (recall and precision >= the joint's for every group; no precision counts as 0)
+        match = x.assign(ok=(x.single_assigned >= x.joint_assigned)
+                         & (x.single_precision.fillna(0) >= x.joint_precision.fillna(0))).groupby("readout").ok.all()
+        reg.num(f"{G}NReadoutsMatch", int(match.sum()), inputs=src_ps, words=True,
+                source="readouts whose recall and precision alone are >= the joint pick's for every phenotype")
+        for v in ("better", "worse", "mixed", "equal"):
+            reg.num(f"{G}N{v.capitalize()}", int((x.verdict == v).sum()), inputs=src_ps, words=True,
+                    source=f"comparisons where the joint pick separates the phenotype {v} than the readout alone "
+                           "(recall and precision both >= with one >, ties broken by mean points)")
+    for _, r in ps[ps.source == "single"].iterrows():
+        S = f"ResPhenoSingle{tok(r.gene)}{tok(r.group)}{single_token(r.readout)}"
+        reg.num(f"{S}Assigned", r.assigned, source="members classed as own phenotype, readout alone", inputs=src_ps,
+                words=True)
+        reg.pct(f"{S}Recall", int(r.assigned), int(r.n), digits=0, source="recall, readout alone", inputs=src_ps)
+        reg.num(f"{S}OtherCalled", r.other_called, source="other-phenotype members classed here, readout alone",
+                inputs=src_ps, words=True)
+        reg.num(f"{S}BLBCalled", r.blb_called, source="B/LB classed here, readout alone", inputs=src_ps, words=True)
+        if np.isfinite(r.precision):
+            reg.pct(f"{S}Precision", int(r.assigned), int(r.assigned + r.other_called + r.blb_called), digits=0,
+                    source="precision over members and B/LB, readout alone", inputs=src_ps)
+        reg.num(f"{S}MeanPts", r.mean_points if np.isfinite(r.mean_points) else None, fmt=".1f",
+                source="mean own-phenotype points of assigned members, readout alone", inputs=src_ps)
+    lines = [r"\begin{tabular}{lllrrrrr}", r"\hline",
+             r"Gene & Phenotype & Readouts & Recall & Other-phenotype calls & B/LB calls & Precision & Mean points \\",
+             r"\hline"]
+    for (gname, grp), x in ps.groupby(["gene", "group"], sort=False):
+        j = x[x.source == "joint"].iloc[0]
+        for i, r in enumerate([j] + [r for _, r in x[x.source == "single"].iterrows()]):
+            lab = "All (joint)" if i == 0 else r.readout_label
+            lines.append(f"{gname if i == 0 else ''} & {PHENOTYPE_LABELS.get(grp, grp) if i == 0 else ''} & {lab} & "
+                         f"{r.assigned}/{r.n} & {r.other_called}/{r.n_other} & {r.blb_called}/{r.n_blb} & "
+                         f"{_fmt(100 * r.precision, '.0f')}\\% & {_fmt(r.mean_points, '.1f')} \\\\")
+    lines += [r"\hline", r"\end{tabular}"]
+    reg.table("tab:labelseq_phenotype_single", "\n".join(lines), inputs=src_ps)
     # data tables and figures as real files
     (GEN / "tables").mkdir(parents=True, exist_ok=True)
-    for f in ("gene_evidence.csv", "phenotype_evidence.csv", "labelseq_variant_evidence.tsv.gz"):
+    for f in ("gene_evidence.csv", "phenotype_evidence.csv", "phenotype_single_readout.csv",
+              "labelseq_variant_evidence.tsv.gz"):
         shutil.copyfile(RESULTS / f, GEN / "tables" / f)
         reg.output(GEN / "tables" / f, "A", f)
     (GEN / "figures").mkdir(parents=True, exist_ok=True)
@@ -558,11 +1078,11 @@ def stage_manuscript():
         os.utime(dest)  # written by this build
         reg.figure(f"fig:{src.stem}", dest, inputs=[src])
     reg.write(GEN, highlight_changed=False, placeholder_unregistered=True, generator="mv_analysis/labelseq_paper.py")
-    man = json.loads((GEN / "manifest.json").read_text())
+    man = json.loads((META / "manifest.json").read_text())
     man["pipeline"] = dict(name=PIPE.name, stages=PIPE.provenance(), picks=picks,
                            fit_roots={g: s["condition"] for g, s in picks["genes"].items()},
                            models={g: json.loads((MODELS / f"{g}.json").read_text()) for g in genes()})
-    (GEN / "manifest.json").write_text(json.dumps(man, indent=1, default=str))
+    (META / "manifest.json").write_text(json.dumps(man, indent=1, default=str))
 
 
 # ---------------------------------------------------------------- pipeline
@@ -570,8 +1090,11 @@ def stage_manuscript():
 def build_pipeline():
     me = Path(__file__)
     model_stages = [_model_stage(g) for g in genes()]
-    ph = [f"model_{g}" for g in phenotype_genes()]
+    ph_genes = phenotype_genes()
+    ph = [f"model_{g}" for g in ph_genes]
     all_models = [s.name for s in model_stages]
+    single = ([_single_fit_stage(g) for g in ph_genes] + [_single_model_stage(g) for g in ph_genes]
+              + [_restart_family_stage(g) for g in ph_genes])
     stages = [
         Stage("picks", run=stage_picks, inputs=lambda: [PICKS_FILE] + [
             Path(resolve_pick(g)["condition"]).parent / "clinvar_release.txt" for g in genes()],
@@ -583,11 +1106,18 @@ def build_pipeline():
         Stage("phenotype", run=stage_phenotype, deps=ph,
               code=[stage_phenotype, phenotype_metrics, MV / "phenotype_evidence.py", MV / "phenotype_samples.py"],
               outputs=[RESULTS / "phenotype_evidence.csv"] + [FIGS / f"phenotype_{g}.png" for g in phenotype_genes()]),
+        *single,
+        Stage("phenotype_single", run=stage_phenotype_single, deps=ph + [f"single_model_{g}" for g in ph_genes],
+              code=[stage_phenotype_single, phenotype_single_summary, _plot_phenotype_single, _on_rows, _rows,
+                    phenotype_metrics, MV / "phenotype_evidence.py"],
+              outputs=[RESULTS / "phenotype_single_readout.csv", RESULTS / "phenotype_single_summary.csv"]
+              + [FIGS / f"phenotype_single_{g}.png" for g in ph_genes],
+              doc="phenotype evidence of each readout alone vs the joint pick"),
         Stage("figures", run=stage_figures, deps=["evidence"] + all_models,
               code=[stage_figures, MV / "gene_3d_evidence.py"], outputs=[FIGS / "gene_evidence.png"]),
-        Stage("manuscript", run=stage_manuscript, deps=["picks", "evidence", "phenotype", "figures"],
+        Stage("manuscript", run=stage_manuscript, deps=["picks", "evidence", "phenotype", "phenotype_single", "figures"],
               inputs=paper_tex, code=[stage_manuscript, tok, paper_tex],
-              outputs=[GEN / "macros.tex", GEN / "manifest.json"]),
+              outputs=[GEN / "macros.tex", META / "manifest.json"]),
     ]
     return Pipeline("labelseq", stages, state_path=WORK / "pipeline_state.json")
 

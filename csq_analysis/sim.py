@@ -65,6 +65,7 @@ EXPERIMENTS = ("SA", "SB", "SC", "SD", "SF")
 
 
 def _eval_csqs(arm):
+    arm = arm.split("@")[0]                      # "<arm>@<src>": arm's composition at the prior of arm src
     if arm in ("pool", "std_pool"):
         return ("missense", "PTV", "synonymous")
     return ("PTV",) if arm.startswith("ptv") else ("missense",)
@@ -80,7 +81,8 @@ def _mis_mech(g):
 
 def _cell(exp, size="mid", **over):
     from analysis.consequence_cells_sim import generate as G
-    return G.make_cell(exp, size, "realistic", assay="fitness", **over)
+    over.setdefault("assay", "fitness")          # SN / SR set it per cell; cell_id never includes assay
+    return G.make_cell(exp, size, "realistic", **over)
 
 
 def _blb(n_mis, n_syn=55):
@@ -225,6 +227,90 @@ def _design_sm():
     return out
 
 
+SN_N = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 30, 40)
+SN_SLICE_N = (2, 4, 6, 10, 20)
+SN_FIXED_OTHER = {"missense": 20, "PTV": 40}   # P/LP n of the other consequence (the one not being swept)
+SN_DETECTION = {"similar": (0.95, 0.95), "mis_less": (0.5, 0.95), "mis_more": (0.95, 0.5)}
+SN_HARMFUL = {"missense": "mis_less", "PTV": "mis_more"}     # the detection gap that makes pooling cost this consequence
+SN_SLICES = {"kappa2": dict(kappa=2.0), "kappa5": dict(kappa=5.0), "prior03": dict(pi_prot=dict(missense=0.3)),
+             "skew": dict(shape="skew"), "blb_noise": dict(eta_b=0.1), "abundance": dict(assay="abundance"),
+             "hypomorph": dict(hypomorph=True, nu=0.3), "ptv_loc075": dict(ptv_loc=0.75),
+             "ptv_loc15": dict(ptv_loc=1.5), "small": dict(_size="small"), "large": dict(_size="large"),
+             "few_blb": dict(n_blb=15)}
+
+
+def _sn_plp(csq, n):
+    """P/LP counts for the n sweep: `n` of `csq`, the other consequence fixed (SN_FIXED_OTHER), no synonymous."""
+    other = "PTV" if csq == "missense" else "missense"
+    nm, npt = (n, SN_FIXED_OTHER[other]) if csq == "missense" else (SN_FIXED_OTHER[other], n)
+    return dict(n_plp=nm + npt, plp_mix=dict(synonymous=0.0, missense=nm / (nm + npt), PTV=npt / (nm + npt)))
+
+
+def _design_sn():
+    """SN (opt-in, Ross 2026-12-07): minimum P/LP n for routing a consequence to its own arm (decided n >= 4 for
+    missense and PTV, from his labels; to be backed by simulation). The routed arm's P/LP n is swept densely, the
+    other consequence's P/LP fixed (missense sweep: 20 PTV; PTV sweep: 40 missense); every routed / pooled comparison
+    is at the pooled arm's prior (arms "<arm>@pool", ptv_poolprior), so only the LR differs, as in the real-data
+    review. Blocks (sx_block):
+        n_core    n 1-8, 10, 12, 15, 20, 30, 40 x consequence swept (missense, PTV) x detection (similar, missense
+                  detected less, missense detected more = PTVs detected less); kappa 3.5, prior 0.09, mid, fitness
+        n_slice   one factor changed at a time (calibration-quality / prior-sim style sensitivity) at n 2, 4, 6, 10, 20
+                  x consequence x detection (similar and the gap that makes pooling cost that consequence): kappa 2 / 5,
+                  true missense prior 0.3, skew-normal classes (skew-normal fit), B/LB label noise 10%, abundance
+                  assay, hypomorph class, PTVs less (0.75x) / more (1.5x) severe, small / large controls, few B/LB"""
+    out = []
+    base = dict(kappa=3.5, pi_prot=dict(missense=0.09))
+    for csq, det, n in itertools.product(("missense", "PTV"), SN_DETECTION, SN_N):
+        g, tau = SN_DETECTION[det]
+        c = _cell("SN", "mid", **base, mis_mech=_mis_mech(g), tau_ptv=tau, sn_csq=csq, **_sn_plp(csq, n))
+        out.append(dict(c, sx_block="n_core", sn_det=det, sn_n=n))
+    for csq, sl, n in itertools.product(("missense", "PTV"), SN_SLICES, SN_SLICE_N):
+        for det in ("similar", SN_HARMFUL[csq]):
+            g, tau = SN_DETECTION[det]
+            over = dict(base, mis_mech=_mis_mech(g), tau_ptv=tau, sn_csq=csq, **_sn_plp(csq, n))
+            o = dict(SN_SLICES[sl])
+            size = o.pop("_size", "mid")
+            over.update(o)
+            c = _cell("SN", size, **over)
+            out.append(dict(c, sx_block="n_slice", sn_slice=sl, sn_det=det, sn_n=n))
+    return out
+
+
+SR_SHIFT = (-0.6, -0.3, 0.0, 0.3, 0.6)
+SR_NBLB = (3, 5, 10, 20, 40)
+SR_SLICES = {"splice_leak": dict(d_lo=0.02), "syn_blb_clean": dict(rho_syn_blb=0.0), "blb_noise": dict(eta_b=0.1),
+             "prior03": dict(pi_prot=dict(missense=0.3)), "kappa2": dict(kappa=2.0), "few_syn": dict(n_syn=30),
+             "skew": dict(shape="skew")}
+
+
+def _design_sr():
+    """SR (opt-in, Ross 2026-12-07): the benign reference for missense calibrations, his four options, each at the
+    pooled arm's prior (prior held constant): B/LB missense only (mis@pool), all B/LB (mis_Ball_b@pool), average of
+    all B/LB and the synonymous sample (mis_Ball_syn@pool), synonymous sample only (mis_syn@pool); synonymous sample =
+    assayed synonymous minus P/LP and, in splice-detecting (fitness) assays, SpliceAI-flagged ones. Truly benign
+    missense score at -shift (shift > 0 toward abnormal, as mildly hypomorphic tolerated missense; < 0 more normal).
+    Blocks (sx_block):
+        sr_core   benign-missense shift -0.6 / -0.3 / 0 / 0.3 / 0.6 x B/LB missense n 3 / 5 / 10 / 20 / 40 (55
+                  B/LB synonymous) x assay (fitness = splice-detecting, abundance)
+        sr_slice  one factor at a time at shift -0.3 / 0 / 0.3 x B/LB missense n 5 / 20 (fitness): splice disruption
+                  the SpliceAI filter misses (d_lo 0.02), clean B/LB synonymous labels (rho_syn_blb 0; default 1 =
+                  splice-blind labels, so all-B/LB carries splice-disrupting synonymous), B/LB label noise 10%, true
+                  missense prior 0.3, kappa 2, small synonymous sample (30), skew-normal classes"""
+    out = []
+    for dl, nb, assay in itertools.product(SR_SHIFT, SR_NBLB, ("fitness", "abundance")):
+        over = dict(kappa=3.5, pi_prot=dict(missense=0.09), mis_mech=_mis_mech(0.8), assay=assay, **_blb(nb))
+        if dl:
+            over["blb_mis_shift"] = dl
+        out.append(dict(_cell("SR", "mid", **over), sx_block="sr_core", sr_shift=dl, sr_nblb=nb))
+    for sl, dl, nb in itertools.product(SR_SLICES, (-0.3, 0.0, 0.3), (5, 20)):
+        over = dict(kappa=3.5, pi_prot=dict(missense=0.09), mis_mech=_mis_mech(0.8), **_blb(nb))
+        over.update(SR_SLICES[sl])
+        if dl:
+            over["blb_mis_shift"] = dl
+        out.append(dict(_cell("SR", "mid", **over), sx_block="sr_slice", sr_slice=sl, sr_shift=dl, sr_nblb=nb))
+    return out
+
+
 def _make_cell_mix(exp, size, mix, **over):
     from analysis.consequence_cells_sim import generate as G
     return G.make_cell(exp, size, mix, **over)
@@ -261,6 +347,10 @@ def design(experiments=EXPERIMENTS):
         cells += _design_sx()
     if "SM" in experiments:
         cells += _design_sm()
+    if "SN" in experiments:
+        cells += _design_sn()
+    if "SR" in experiments:
+        cells += _design_sr()
     seen, out = set(), []
     for c in cells:
         if c["cell_id"] not in seen:
@@ -437,9 +527,12 @@ def save_variants(store, arm, mapping, csq, res, ev, c):
     store[f"{p}__prior"] = np.float64(res["prior"])
 
 
-def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT, arms=STRATA_ARMS, mappings=MAPPINGS, std=True, variants=None):
+def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT, arms=STRATA_ARMS, mappings=MAPPINGS, std=True, variants=None,
+             variant_csqs=("missense",)):
     """One replicate. `arms` / `mappings` / `std` narrow the run (defaults: the full paper design); a dict passed as
-    `variants` is filled with per-variant missense records (save_variants) for every arm that calibrates missense."""
+    `variants` is filled with per-variant records (save_variants) of each consequence in `variant_csqs` for every arm
+    that calibrates it. An arm "<arm>@<src>" is <arm>'s composition at the prior arm <src> estimated in the same
+    mapping (src must come earlier in `arms`); ptv_poolprior is ptv_gall@pool."""
     from analysis.consequence_cells_sim import generate as G
     from analysis.consequence_cells_sim.run import fit_arm, scoreset
     from csq_analysis import criteria as CR
@@ -493,26 +586,30 @@ def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT, arms=STRATA_ARMS, mappings=MAPPIN
                 row["est_ib_ks_error"] = repr(e)[:200]
         st = dict(K=K, benign_method="avg", liberal_monotonicity=True, clinvar_release="2025")
         for mapping in mappings:
-            pool_prior = None
+            priors = {}                                 # arm -> its estimated prior in this mapping
             for arm in arms:
-                mp = pool_prior if arm == "ptv_poolprior" else None
-                if arm == "ptv_poolprior" and mp is None:
+                base, _, src = arm.partition("@")       # "<arm>@<src>": prior fixed at arm src's (run src first)
+                if arm == "ptv_poolprior":
+                    src = "pool"
+                mp = priors.get(src) if src else None
+                if src and mp is None:
                     row[f"{arm}__{mapping}_ok"] = False
                     continue
                 try:
-                    cal, res = calibrate_arm(us, recs, arm, mapping, st, manual_prior=mp, n_jobs=1, return_res=True)
+                    cal, res = calibrate_arm(us, recs, base, mapping, st, manual_prior=mp, n_jobs=1, return_res=True)
                 except Exception as e:
                     cal, res = dict(status=f"error: {repr(e)[:200]}"), None
                 ok = res is not None
                 row[f"{arm}__{mapping}_ok"] = ok
                 if not ok:
                     continue
-                if arm == "pool":
-                    pool_prior = float(res["prior"])
+                priors[arm] = float(res["prior"])
                 for csq in _eval_csqs(arm):
                     evaluate(row, f"{arm}__{mapping}__{csq}", csq, res, ev, c, mapping)
-                if variants is not None and "missense" in _eval_csqs(arm):
-                    save_variants(variants, arm, mapping, "missense", res, ev, c)
+                if variants is not None:
+                    for csq in variant_csqs:
+                        if csq in _eval_csqs(arm):
+                            save_variants(variants, arm, mapping, csq, res, ev, c)
         # standard refits
         if std and c.get("std", True) and rep < STD_REPS:
             sc = d["score"].astype(float)
@@ -557,12 +654,14 @@ def _git_hash():
 
 
 def make(out_dir, reps=REPS, B=B_DEFAULT, R=R_DEFAULT, experiments=EXPERIMENTS, arms=None, mappings=None, std=True,
-         variants=False):
+         variants=False, variant_csqs=None):
     """Task file. The defaults are the full paper design; arms / mappings / std=False / variants=True narrow a rerun
-    (same cells and seeds) and save per-variant missense records to <out_dir>/variants/<task>.npz."""
+    (same cells and seeds) and save per-variant records (missense, or `variant_csqs`) to <out_dir>/variants/<task>.npz."""
     cells = design(experiments)
     opts = dict(arms=list(arms or STRATA_ARMS), mappings=list(mappings or MAPPINGS), std=bool(std),
                 variants=bool(variants))
+    if variant_csqs:
+        opts["variant_csqs"] = list(variant_csqs)
     tasks = [dict(cell=c, rep=r, B=B, R=R, opts=opts) for r in range(reps) for c in cells]   # rep-major
     out = Path(out_dir)
     (out / "runs").mkdir(parents=True, exist_ok=True)
@@ -583,7 +682,8 @@ def _run_one(out_dir, t):
     o = dict(t.get("opts", {}))
     store = {} if o.pop("variants", False) else None
     row = run_cell(t["cell"], t["rep"], t["B"], t["R"], arms=tuple(o.get("arms", STRATA_ARMS)),
-                   mappings=tuple(o.get("mappings", MAPPINGS)), std=o.get("std", True), variants=store)
+                   mappings=tuple(o.get("mappings", MAPPINGS)), std=o.get("std", True), variants=store,
+                   variant_csqs=tuple(o.get("variant_csqs", ("missense",))))
     if store:                                                   # written before the csv, which marks the task done
         v = Path(out_dir) / "variants" / f"{_task_id(t)}.npz"
         v.parent.mkdir(parents=True, exist_ok=True)
@@ -643,6 +743,7 @@ def main():
     m.add_argument("--mappings", default=None, help="comma list (default: tavtigian,lp_anchored)")
     m.add_argument("--no-std", action="store_true", help="skip the standard refits")
     m.add_argument("--variants", action="store_true", help="save per-variant missense records")
+    m.add_argument("--variant-csqs", default=None, help="comma list of consequences to save (default missense)")
     r = sub.add_parser("run")
     r.add_argument("out_dir")
     r.add_argument("--index", type=int, required=True)
@@ -658,7 +759,7 @@ def main():
     if a.cmd == "make":
         sp = (lambda v: v.split(",") if v else None)
         make(a.out_dir, a.reps, a.B, a.R, a.experiments.split(","), sp(a.arms), sp(a.mappings), not a.no_std,
-             a.variants)
+             a.variants, sp(a.variant_csqs))
     elif a.cmd == "run":
         run(a.out_dir, a.index, a.per_index, a.workers)
     elif a.cmd == "collect":

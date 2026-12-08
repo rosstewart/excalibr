@@ -67,6 +67,7 @@ import warnings
 import zlib
 from pathlib import Path
 
+import itertools
 import numpy as np
 import pandas as pd
 
@@ -458,13 +459,8 @@ def production_prior(params, wP, wB, Xg):
     return float(estimate_prior_from_class_densities(f1[ok], f2[ok], mode="standard"))
 
 
-def mv_bootstrap_lr(ms, arm, K, B, Xe, restarts="gaussian"):
-    """(n_boot, n_eval) log LR+ of the best restart per bootstrap, keeping
-    the bootstraps production keeps, plus counts: dropped (no fit or prior
-    outside (0, 1)) and collapsed (kept, but P/LP and benign weights equal,
-    so LR = 1 everywhere, as production would keep them too)."""
-    from src.assay_calibration.fit_utils.fit import Fit
-    from src.assay_calibration.multivariate_analysis.mv_calibration import MVCalibrationAnalysis
+def mv_fit_kwargs(ms, arm, restarts="gaussian"):
+    """Fit.generate_fit_jobs keyword arguments of an arm (and restart set)."""
     kw = dict(ARMS[arm])
     if arm == "standard":
         sp = share_proportions(ms, TAU)
@@ -473,29 +469,50 @@ def mv_bootstrap_lr(ms, arm, K, B, Xe, restarts="gaussian"):
     kw.setdefault("init_strategy", "kmeans")
     if restarts == "gaussian":
         kw["gaussian_only"] = True
+    return kw
+
+
+def mv_boot_one(ms, K, b, Xe, kw, Xg):
+    """One bootstrap (seed b): the best restart's log LR+ on Xe with its prior
+    and post-fit separation, or None when production would drop it (no fit, or
+    prior outside (0, 1))."""
+    from src.assay_calibration.fit_utils.fit import Fit
+    from src.assay_calibration.multivariate_analysis.mv_calibration import MVCalibrationAnalysis
+    jobs = Fit(ms).generate_fit_jobs([K], bootstrap_seed=b, master_seed=0, num_fits=N_FITS, latent_q=2,
+                                     check_monotonic=False, min_overlap_rows=1, verbose_overlap=False,
+                                     em_accelerator="squarem", **kw)
+    res = [Fit.execute_fit_job(j) for j in jobs]
+    res = [r for r in res if r is not None and np.isfinite(r.get("val_ll", -np.inf))]
+    if not res:
+        return None
+    fit = MVCalibrationAnalysis._reconstitute_params(None, max(res, key=lambda r: r["val_ll"])["fit"])
+    wP, wB = class_weights(np.asarray(fit["weights"], float))
+    prior = production_prior(fit["component_params"], wP, wB, Xg)
+    if not np.isfinite(prior) or prior <= 0 or prior >= 1:
+        return None
+    return dict(L=_log_lr(fit["component_params"], wP, wB, Xe), prior=prior,
+                collapsed=bool(np.abs(wP - wB).max() < 1e-3), tv=0.5 * np.abs(wP - wB).sum(),
+                plp_ben=wP[wB > wP].sum())
+
+
+def mv_bootstrap_lr(ms, arm, K, B, Xe, restarts="gaussian"):
+    """(n_boot, n_eval) log LR+ of the best restart per bootstrap, keeping
+    the bootstraps production keeps, plus counts: dropped (no fit or prior
+    outside (0, 1)) and collapsed (kept, but P/LP and benign weights equal,
+    so LR = 1 everywhere, as production would keep them too)."""
+    kw = mv_fit_kwargs(ms, arm, restarts)
     Xg = ms.scores[ms.sample_assignments[:, ms.sample_names.index(NAMES[2])]]
     L, priors, info, tv, plp_ben = [], [], dict(dropped=0, collapsed=0), [], []
     for b in range(B):
-        jobs = Fit(ms).generate_fit_jobs([K], bootstrap_seed=b, master_seed=0, num_fits=N_FITS, latent_q=2,
-                                         check_monotonic=False, min_overlap_rows=1, verbose_overlap=False,
-                                         em_accelerator="squarem", **kw)
-        res = [Fit.execute_fit_job(j) for j in jobs]
-        res = [r for r in res if r is not None and np.isfinite(r.get("val_ll", -np.inf))]
-        fit = (MVCalibrationAnalysis._reconstitute_params(None, max(res, key=lambda r: r["val_ll"])["fit"])
-               if res else None)
-        if fit is None:
+        r = mv_boot_one(ms, K, b, Xe, kw, Xg)
+        if r is None:
             info["dropped"] += 1
             continue
-        wP, wB = class_weights(np.asarray(fit["weights"], float))
-        prior = production_prior(fit["component_params"], wP, wB, Xg)
-        if not np.isfinite(prior) or prior <= 0 or prior >= 1:
-            info["dropped"] += 1
-            continue
-        info["collapsed"] += int(np.abs(wP - wB).max() < 1e-3)
-        tv.append(0.5 * np.abs(wP - wB).sum())
-        plp_ben.append(wP[wB > wP].sum())
-        priors.append(prior)
-        L.append(_log_lr(fit["component_params"], wP, wB, Xe))
+        info["collapsed"] += int(r["collapsed"])
+        tv.append(r["tv"])
+        plp_ben.append(r["plp_ben"])
+        priors.append(r["prior"])
+        L.append(r["L"])
     info["median_fitted_prior"] = float(np.median(priors)) if priors else np.nan
     # post-fit separation (design v2; computable on real fits too): total variation between the
     # P/LP and benign component weights per bootstrap (0 = collapsed), and the P/LP weight on
@@ -847,10 +864,17 @@ def arm_contrast(M, U, grid, n_resample=1000, seed=0):
     rows = []
     cells = M.index.get_level_values("cell_id").unique()
     for c in cells:
-        for k in sorted(M.loc[c].index.get_level_values("K").unique()):
+        ks = {a: sorted(M.loc[c].xs(a, level="arm").index.get_level_values("K").unique())
+              if a in M.loc[c].index.get_level_values("arm") else [] for a in ARMS}
+        common = sorted(set.intersection(*[set(v) for v in ks.values()]))
+        # same K for both arms (synthetic grid); else each arm at its own K (fitted-truth design)
+        pairs = [{a: k for a in ARMS} for k in common] or [dict(zip(ARMS, kk)) for kk in
+                                                            itertools.product(*ks.values())]
+        for kp in pairs:
+            k = kp["standard"] if len(set(kp.values())) > 1 else next(iter(kp.values()))
             for ev, side in CONTRAST:
                 try:
-                    g = {a: M.loc[(c, a, k, ev)] for a in ARMS}
+                    g = {a: M.loc[(c, a, kp[a], ev)] for a in ARMS}
                     u = U.loc[(c, ev)]
                 except KeyError:
                     continue
@@ -876,7 +900,8 @@ def arm_contrast(M, U, grid, n_resample=1000, seed=0):
                 for _ in range(n_resample):
                     o = at_qstar(rng.integers(0, len(reps), len(reps)))
                     gains.append(o["standard"][1] - o["staged"][1])
-                r = dict(cell_id=c, K=int(k), eval=ev, side=side, n_reps=len(reps), target=float(tgt.mean()),
+                r = dict(cell_id=c, K=int(k), K_standard=int(kp["standard"]), K_staged=int(kp["staged"]),
+                         eval=ev, side=side, n_reps=len(reps), target=float(tgt.mean()),
                          uv_under_pts=float(u.loc[reps, "under_pts"].mean()),
                          uv_mean_abs=float(u.loc[reps, "mean_abs"].mean()))
                 for a in ARMS:
