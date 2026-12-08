@@ -51,6 +51,11 @@ def _syn_ref(f):
     return bool(f["syn"]) and not f["splice"] and not f["plp"]
 
 
+def _syn_all(f):
+    """Synonymous sample without the SpliceAI exclusion: synonymous, never P/LP."""
+    return bool(f["syn"]) and not f["plp"]
+
+
 def _pred(P=None, B=None, g=None, s=None):
     def role(r, f):
         if r in ("P", "B", "s") and not _not_conflict(f):
@@ -104,6 +109,23 @@ ARMS = {
     # variants for pooled P/LP
     "mis_syn": (_pred(P=_csq("missense"), B=NONE, g=_csq("missense")), "synonymous"),
     "mis_Ball_b": (_pred(P=_csq("missense"), g=_csq("missense"), s=NONE), "benign"),
+    # the same synonymous-sample options WITHOUT the SpliceAI exclusion (Ross 2026-12-07): synonymous sample = every
+    # assayed synonymous variant but P/LP ones, SpliceAI-flagged included (production's synonymous sample, bar P/LP)
+    "mis_Ball_synall": (_pred(P=_csq("missense"), g=_csq("missense"), s=_syn_all), "avg"),
+    "mis_synall": (_pred(P=_csq("missense"), B=NONE, g=_csq("missense"), s=_syn_all), "synonymous"),
+    # non-missense-specific calibrations (Ross 2026-12-07): pooled P/LP and PTV P/LP against all B/LB, avg(all B/LB,
+    # synonymous) and synonymous, the synonymous sample with (_syn_ref) or without (_syn_all) the SpliceAI exclusion;
+    # used at a fixed (production) prior, so the population sample is irrelevant
+    "pool_Ball_b": (_pred(s=NONE), "benign"),
+    "pool_Ball_syn": (_pred(), "avg"),
+    "pool_syn": (_pred(B=NONE), "synonymous"),
+    "pool_Ball_synall": (_pred(s=_syn_all), "avg"),
+    "pool_synall": (_pred(B=NONE, s=_syn_all), "synonymous"),
+    "ptv_Ball_b": (_pred(P=_csq("PTV"), s=NONE), "benign"),
+    "ptv_Ball_syn": (_pred(P=_csq("PTV")), "avg"),
+    "ptv_syn": (_pred(P=_csq("PTV"), B=NONE), "synonymous"),
+    "ptv_Ball_synall": (_pred(P=_csq("PTV"), s=_syn_all), "avg"),
+    "ptv_synall": (_pred(P=_csq("PTV"), B=NONE, s=_syn_all), "synonymous"),
     "pool_gmis_Bmis": (_pred(B=_csq("missense"), g=_csq("missense")), "benign"),
     "pool_gmis_Bmis_syn": (_pred(B=_csq("missense"), g=_csq("missense")), "avg"),
     "pool_gmis_syn": (_pred(B=NONE, g=_csq("missense")), "synonymous"),
@@ -147,8 +169,16 @@ def _role_in(arm, r, f, fitted=True):
     return role(r, f) if fitted else False
 
 
+# Arms outside the merge signature (2026-12-07): adding them to it would split strata the final fits merged (thin
+# SpliceAI-flagged synonymous strata sit inside e.g. gnomAD|splice in 9 datasets), so the layouts would no longer
+# match the fits. Their composites count rows instead (composition): a flagged synonymous row merged into a host
+# stratum enters the synonymous composite with that stratum's fitted mixture, as the fit itself assumes.
+ROW_LEVEL_ARMS = {"mis_Ball_synall", "mis_synall", "pool_Ball_b", "pool_Ball_syn", "pool_syn", "pool_Ball_synall",
+                  "pool_synall", "ptv_Ball_b", "ptv_Ball_syn", "ptv_syn", "ptv_Ball_synall", "ptv_synall"}
+
+
 def role_signature(f):
-    return tuple(_role_in(a, r, f) for a in ARMS for r in ROLES)
+    return tuple(_role_in(a, r, f) for a in ARMS if a not in ROW_LEVEL_ARMS for r in ROLES)
 
 
 # ── strata ───────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -174,7 +204,16 @@ class UniStrata:
         return self.stratum >= 0
 
     def composition(self, arm):
-        """(4, S) count matrix: M[r, c] = n_c if stratum c enters role r of `arm`, else 0."""
+        """(4, S) count matrix: M[r, c] = n_c if stratum c enters role r of `arm`, else 0. ROW_LEVEL_ARMS: M[r, c] =
+        the number of stratum c's rows in role r (strata may be mixed for them)."""
+        if arm in ROW_LEVEL_ARMS:
+            fr = self.rows[self.fitted].to_dict("records")
+            st = self.stratum[self.fitted]
+            M = np.zeros((len(ROLES), len(self.names)))
+            for i, r in enumerate(ROLES):
+                inr = np.array([_role_in(arm, r, f) for f in fr], bool)
+                M[i] = np.bincount(st[inr], minlength=len(self.names))
+            return M
         rep = self.rows[self.fitted].groupby(self.stratum[self.fitted]).head(1)
         rep = rep.assign(_s=self.stratum[self.fitted][self.rows[self.fitted].index.get_indexer(rep.index)])
         M = np.zeros((len(ROLES), len(self.names)))
