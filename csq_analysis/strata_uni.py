@@ -32,12 +32,17 @@ def row_features(rows, proxy_af=PROXY_AF):
 
 
 def keys(r):
-    return list(zip(r.plp, r.blb, r["pop"], r.syn, r.csq, r.splice, r.proxy))
+    """Stratum keys. `matched` (opt-in column, simulation SY mechanism block 2026-12-09: P/LP whose disease mechanism
+    the assay measures) splits strata only where present; real-data rows have no such column, so their keys and
+    names are unchanged."""
+    m = r["matched"].to_numpy(bool) if "matched" in r else np.zeros(len(r), bool)
+    return list(zip(r.plp, r.blb, r["pop"], r.syn, r.csq, r.splice, r.proxy, m))
 
 
 def key_name(k):
     m = "+".join(n for n, b in zip(("PLP", "BLB", "gnomAD", "Syn"), k[:4]) if b) or "assayed"
-    return f"{m}|{k[4]}" + ("|splice" if k[5] else "") + ("|AFproxy" if k[6] else "")
+    return f"{m}|{k[4]}" + ("|splice" if k[5] else "") + ("|AFproxy" if k[6] else "") + \
+        ("|matched" if len(k) > 7 and k[7] else "")
 
 
 # ── paper arms: role -> predicate on a feature row (pandas row or dict) ──────────────────────────────────────────
@@ -152,10 +157,25 @@ ARMS = {
     "pool_mp": (_pred(), None, dict(manual_prior_from="mis_Ball")),
     "mis_mp": (_pred(P=_csq("missense")), None, dict(manual_prior_from="mis_Ball")),
     "ptv_mp": (_pred(P=_csq("PTV")), None, dict(manual_prior_from="mis_Ball")),
+    # ── benign reference framework / per-consequence routing (plan 2026-12-09; simulation SY + real-data 1e / 1f).
+    # All in ROW_LEVEL_ARMS (outside the merge signature), so existing layouts are unchanged.
+    # synonymous calibrations: pooled P/LP (synonymous P/LP are ~never routable), synonymous prior, three references:
+    # B/LB synonymous only; the synonymous sample (contains the variants being calibrated); the default average C
+    "syn_Bsyn": (_pred(B=_csq("synonymous"), g=_csq("synonymous"), s=NONE), "benign", EXTREME),
+    "syn_S": (_pred(B=NONE, g=_csq("synonymous")), "synonymous", EXTREME),
+    "syn_C": (_pred(g=_csq("synonymous")), "avg", EXTREME),
+    # missense calibration with the prior from every measured missense variant ("all possible variants" scenario)
+    "mis_Ball_gassayed": (_pred(P=_csq("missense"), g=_csq("missense")), None, ASSAYED),
+    # mechanism-matched P/LP (SY mechanism block): missense P/LP whose mechanism the assay measures
+    "mech_matched": (_pred(P=lambda f: f["csq"] == "missense" and bool(f.get("matched", False)),
+                           g=_csq("missense")), None),
 }
 
 
 def arm_options(arm):
+    if arm not in ARMS:                          # virtual arm (csq_analysis.varms): its base arm's options
+        from csq_analysis.varms import VIRTUAL
+        arm = VIRTUAL[arm]["base"]
     a = ARMS[arm]
     return a[2] if len(a) > 2 else {}
 
@@ -174,7 +194,8 @@ def _role_in(arm, r, f, fitted=True):
 # match the fits. Their composites count rows instead (composition): a flagged synonymous row merged into a host
 # stratum enters the synonymous composite with that stratum's fitted mixture, as the fit itself assumes.
 ROW_LEVEL_ARMS = {"mis_Ball_synall", "mis_synall", "pool_Ball_b", "pool_Ball_syn", "pool_syn", "pool_Ball_synall",
-                  "pool_synall", "ptv_Ball_b", "ptv_Ball_syn", "ptv_syn", "ptv_Ball_synall", "ptv_synall"}
+                  "pool_synall", "ptv_Ball_b", "ptv_Ball_syn", "ptv_syn", "ptv_Ball_synall", "ptv_synall",
+                  "syn_Bsyn", "syn_S", "syn_C", "mis_Ball_gassayed", "mech_matched"}
 
 
 def role_signature(f):

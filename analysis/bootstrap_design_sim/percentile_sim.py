@@ -383,7 +383,9 @@ def lr_error_metrics(est_llr, true_llr, lc, cap=LR_CAP):
     overstatement beyond the truth on the side the estimate claims (wrong
     direction included), split by the estimate's direction; understatement
     short of the truth on the truth's side, split by the truth's direction;
-    lr_abs = mean |est - truth|."""
+    lr_abs = mean |est - truth|. lr_share_over* = share of variants
+    overstated by any amount on the continuous scale (coverage of the
+    reported bound), vs evidence_metrics' over* (by at least one point)."""
     e = np.clip(8 * np.asarray(est_llr, float) / lc, -cap, cap)
     r = np.clip(8 * np.asarray(true_llr, float) / lc, -cap, cap)
     op = np.where(e > 0, np.clip(e - np.maximum(r, 0), 0, None), 0.0)
@@ -393,7 +395,9 @@ def lr_error_metrics(est_llr, true_llr, lc, cap=LR_CAP):
     return dict(lr_over=float((op + ob).mean()), lr_over_path=float(op.mean()), lr_over_ben=float(ob.mean()),
                 lr_under=float((up + ub).mean()), lr_under_path=float(up.mean()), lr_under_ben=float(ub.mean()),
                 lr_abs=float(np.abs(e - r).mean()), lr_mean_abs=float(np.abs(e).mean()),
-                lr_truth_mean_abs=float(np.abs(r).mean()))
+                lr_truth_mean_abs=float(np.abs(r).mean()),
+                lr_share_over=float(((op + ob) > 0).mean()), lr_share_over_path=float((op > 0).mean()),
+                lr_share_over_ben=float((ob > 0).mean()))
 
 
 # ── MV fits ──────────────────────────────────────────────────────────────
@@ -596,14 +600,17 @@ def _uv_calibrate(ss, fits, seeds, model, manual_prior):
     return process_component_fits(fits=fits, scoreset=ss, config=cfg, n_c=K, logger=lg, bootstrap_seeds=seeds)
 
 
-def univariate_reference(data, c, B, R, lc, readouts=None, truth=None, lr=False, model="gauss2"):
+def univariate_reference(data, c, B, R, lc, readouts=None, truth=None, lr=False, model="gauss2", store=None):
     """Each readout alone (or those in `readouts`), production univariate
     pipeline at p5/p95 and the true prior (c["pi"]); metrics vs that
     readout's own exact LR: truth(X_one_column, [j]) -> log LR+ (default the
     Gaussian closed form, true_log_lr). lr=True adds lr_error_metrics of the
     reported log LR+ (bootstrap p5/p95 of the curves, calibration_quality
     lr_bounds). model: UV_MODELS key (default gauss2, the original
-    reference; skew3 = production's univariate default, for skewed truths)."""
+    reference; skew3 = production's univariate default, for skewed truths).
+    store: optional list; with lr=True each (readout, class) appends its
+    per-variant reported and true log LR+ and points, so later metrics need
+    no refit."""
     truth = truth or (lambda X, dims: true_log_lr(X, c, dims=dims))
     from analysis.calibration_quality.run import build_scoreset, calibrate, fit_arm, lr_bounds, points_of
     rows = []
@@ -633,6 +640,9 @@ def univariate_reference(data, c, B, R, lc, readouts=None, truth=None, lr=False,
                 else:
                     e = np.zeros(o.sum())
                 row.update(lr_error_metrics(e, t, lc))
+                if store is not None:
+                    store.append(dict(readout=j, eval=cls, uv_model=model, est_llr=np.asarray(e, float),
+                                      true_llr=np.asarray(t, float), est_pts=np.asarray(est), ref_pts=np.asarray(ref)))
             rows.append(row)
     return rows
 

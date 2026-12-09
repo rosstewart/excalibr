@@ -124,11 +124,15 @@ def _calibrate_arm(us, records, arm, mapping, settings, manual_prior=None, n_job
     from src.assay_calibration.fit_utils.strata import compose_weights
     from src.assay_calibration.pipeline.config import PipelineConfig
     from src.assay_calibration.pipeline.visualize import process_component_fits
+    from csq_analysis.varms import VIRTUAL
     K = settings["K"]
-    ss, idx, roles = U.arm_scoreset(us, arm)
+    spec = VIRTUAL.get(arm)                      # virtual arm (2026-12-09): base arm + per-fit composite transform
+    base = spec["base"] if spec else arm
+    ss, idx, roles = U.arm_scoreset(us, base)
     if 0 not in roles:
         return dict(status="no P/LP composite"), None
-    M = us.composition(arm)[roles]
+    M = us.composition(base)[roles]
+    ctx = spec["prep"](us, records, K, M, roles) if spec and spec.get("prep") else None
     fits, seeds = [], []
     for s, rec in sorted(records.items(), key=lambda kv: int(kv[0])):
         r = rec.get(f"{K}c") if rec else None
@@ -137,11 +141,13 @@ def _calibrate_arm(us, records, arm, mapping, settings, manual_prior=None, n_job
         W = np.asarray(r["fit"]["weights"], float)
         fit = {k: v for k, v in r["fit"].items() if k not in ("weights", "val_variant_indices", "train_variant_indices")}
         fit["weights"] = compose_weights(W, M)
+        if spec and spec.get("post"):
+            fit["weights"] = spec["post"](fit["weights"], W, roles, ctx)
         fits.append({"fit": fit})
         seeds.append(int(s))
     if not fits:
         return dict(status="no fits"), None
-    bm = _benign_method(arm, roles, settings["benign_method"])
+    bm = (spec.get("bm") if spec else None) or _benign_method(base, roles, settings["benign_method"])
     acmg, pct = split_mapping(mapping)
     lg = logging.getLogger(f"csq.{us.dataset}.{arm}")
     lg.setLevel(logging.ERROR)
@@ -153,7 +159,8 @@ def _calibrate_arm(us, records, arm, mapping, settings, manual_prior=None, n_job
                              liberal_monotonicity=settings["liberal_monotonicity"],
                              clinvar_release=settings["clinvar_release"],
                              keep_extreme_prior_fits=bool(U.arm_options(arm).get("keep_extreme")),
-                             scoreset_flipped_override=settings.get("flipped"))
+                             scoreset_flipped_override=settings.get("flipped"),
+                             **((spec or {}).get("cfg") or {}))
         res = process_component_fits(fits=fits, scoreset=ss, config=cfg, n_c=K, logger=lg,
                                      bootstrap_seeds=np.asarray(seeds))
         # Score direction (2026-12-07): every arm uses the dataset's production direction (settings["flipped"]);
@@ -168,6 +175,7 @@ def _calibrate_arm(us, records, arm, mapping, settings, manual_prior=None, n_job
     pri = np.asarray(res.get("priors"), float) if res.get("priors") is not None else np.array([])
     pri = pri[np.isfinite(pri)]
     return dict(status="ok", dataset=us.dataset, arm=arm, mapping=mapping, K=K, benign_method=bm,
+                **({"virtual_ctx": {k: v for k, v in ctx.items() if isinstance(v, float)}} if ctx else {}),
                 scoreset_flipped=settings.get("flipped"), lr_side=lr_side,
                 direction_conflict=(lr_side is not None and settings.get("flipped") is not None
                                     and lr_side != ("high" if settings["flipped"] else "low")),

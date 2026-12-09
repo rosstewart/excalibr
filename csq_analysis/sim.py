@@ -69,6 +69,8 @@ def _eval_csqs(arm):
     arm = arm.split("@")[0]                      # "<arm>@<src>": arm's composition at the prior of arm src
     if arm in ("pool", "std_pool"):
         return ("missense", "PTV", "synonymous")
+    if arm.startswith("syn_"):                   # SY synonymous calibrations (2026-12-09)
+        return ("synonymous",)
     return ("PTV",) if arm.startswith("ptv") else ("missense",)
 
 
@@ -340,6 +342,83 @@ def _design_sv():
     return out
 
 
+SY_W_NBLB = (3, 5, 10, 20, 40, 80)
+SY_W_NSYN = (0, 10, 30, 100, 300)
+SY_W_TRUTH = {"clean": dict(), "clean_abundance": dict(assay="abundance"), "blb_noise": dict(eta_b=0.1),
+              "blb_mis_shift": dict(blb_mis_shift=0.3), "syn_leak": dict(d_lo=0.05)}
+SY_W_ARMS = ("pool", "mis@pool", "mis_Ball_b@pool", "mis_Ball_syn@pool", "mis_syn@pool", "mis_X25@pool",
+             "mis_X75@pool", "mis_W2@pool", "mis_W2d@pool", "mis_W4@pool", "mis_Bclean@pool")
+SY_RM_N = (3, 5, 10, 20, 40)
+SY_RM_DIV = {"none": dict(mis_mech=_mis_mech(0.95), tau_ptv=0.95), "path_side": dict(mis_mech=_mis_mech(0.5)),
+             "benign_side": dict(mis_mech=_mis_mech(0.95), tau_ptv=0.95, blb_mis_shift=0.3)}
+SY_RM_ARMS = ("pool", "pool_gmis", "mis_Ball", "mis", "pool_gmis_Bmis", "mis_lamP25", "mis_lamP50", "mis_lamP75",
+              "mis_lamB25", "mis_lamB50", "mis_lamB75")
+SY_RS_ARMS = ("pool", "syn_Bsyn", "syn_S", "syn_C", "syn_lamB25", "syn_lamB50", "syn_lamB75")
+SY_RP_ARMS = ("pool", "ptv_gall", "ptv_lamP25", "ptv_lamP50", "ptv_lamP75")
+SY_P_ARMS = ("pool", "pool_gmis", "mis_Ball", "mis_Ball_gassayed", "ptv_gall", "ptv_gptv", "ptv_gassayed", "ptv_fix10")
+SY_M_ARMS = ("mis_Ball", "mech_matched", "mis_Ball_pm")
+
+
+def _design_sy():
+    """SY (opt-in, plan 2026-12-09): benign reference framework and consequence-specific routing. No generator change;
+    new data options are applied in make_data (pop_keep_path, n_assayed, mechanism labels). Each cell carries its own
+    arm list (sy_arms) and skips the standard refits. Blocks (sx_block):
+        sy_weight     all-B/LB n 3-80 (20% missense) x synonymous-sample n 0-300 x truth (clean in a splice-
+                      detecting and a protein-only assay; B/LB label noise 10%; benign missense shifted 0.3;
+                      synonymous splice disruption the SpliceAI filter misses, d_lo 0.05) x reference weightings,
+                      all at the pooled prior
+        sy_route_mis  missense P/LP n x B/LB missense n (3-40 each) x true divergence (none / pathogenic side:
+                      missense detected 0.5 / benign side: benign missense shifted 0.3) x hard routes and soft
+                      shrinkage of each side (lambda 0.25 / 0.5 / 0.75); hard thresholds are applied offline
+        sy_route_syn  B/LB synonymous n 0-100 x unflagged synonymous splice effect (d_lo 0 / 0.05) x assay; synonymous
+                      calibrated against B/LB synonymous only, the synonymous sample, the default C, shrinkage
+        sy_route_ptv  PTV P/LP n 2-20 x PTV divergence (similar / PTVs detected 0.5 / PTVs at 1.5 kappa); PTV P/LP vs
+                      pooled vs shrinkage
+        sy_prior      gnomAD depletion (pathogenic population rows kept with prob 1 / 0.5 / 0.2) x true missense prior
+                      x population n; prior from gnomAD of the consequence, pooled, all measured (3,000 unlabelled
+                      assayed variants), fixed (PTV)
+        sy_mech       measured missense share g 0.1-1 x missense P/LP n 5-100 x mechanism-label error 0 / 10% x B/LB n;
+                      M0 all P/LP, M1 matched P/LP only (both sides), M2 matched for pathogenic + all for benign
+                      evidence (from M1 and M0), M3 production unmixing (subtraction_grid)"""
+    out = []
+    base = dict(kappa=3.5, pi_prot=dict(missense=0.09))
+    for nb, ns, (tn, tr) in itertools.product(SY_W_NBLB, SY_W_NSYN, SY_W_TRUTH.items()):
+        over = dict(base, mis_mech=_mis_mech(0.8), n_blb=nb, blb_mix=dict(synonymous=0.8, missense=0.2, PTV=0.0),
+                    n_syn=ns, **tr)
+        out.append(dict(_cell("SY", "mid", **over), std=False, sy_arms=",".join(SY_W_ARMS), sx_block="sy_weight", sy_nblb=nb, sy_nsyn=ns, sy_truth=tn))
+    for npm, nbm, (dv, tr) in itertools.product(SY_RM_N, SY_RM_N, SY_RM_DIV.items()):
+        over = dict(base, n_plp=npm + 20, plp_mix=dict(synonymous=0.0, missense=npm / (npm + 20), PTV=20 / (npm + 20)),
+                    **_blb(nbm), **tr)
+        out.append(dict(_cell("SY", "mid", **over), std=False, sy_arms=",".join(SY_RM_ARMS), sx_block="sy_route_mis", sy_nplp=npm, sy_nblb=nbm, sy_div=dv))
+    for nbs, dlo, assay in itertools.product((0, 3, 10, 30, 100), (0.0, 0.05), ("fitness", "abundance")):
+        over = dict(base, mis_mech=_mis_mech(0.8), n_blb=nbs + 10,
+                    blb_mix=dict(synonymous=nbs / (nbs + 10), missense=10 / (nbs + 10), PTV=0.0), n_syn=150,
+                    assay=assay)
+        if dlo:
+            over["d_lo"] = dlo
+        out.append(dict(_cell("SY", "mid", **over), std=False, sy_arms=",".join(SY_RS_ARMS), sx_block="sy_route_syn", sy_nblb=nbs, sy_dlo=dlo))
+    ptv_div = {"similar": dict(tau_ptv=0.95), "ptv_less": dict(tau_ptv=0.5), "ptv_far": dict(tau_ptv=0.95, ptv_loc=1.5)}
+    for npt, (dv, tr) in itertools.product((2, 4, 8, 20), ptv_div.items()):
+        over = dict(base, mis_mech=_mis_mech(0.95), n_plp=40 + npt,
+                    plp_mix=dict(synonymous=0.0, missense=40 / (40 + npt), PTV=npt / (40 + npt)),
+                    **tr)
+        out.append(dict(_cell("SY", "mid", **over), std=False, sy_arms=",".join(SY_RP_ARMS), sx_block="sy_route_ptv", sy_nplp=npt, sy_div=dv))
+    for keep, pim, npop in itertools.product((1.0, 0.5, 0.2), (0.09, 0.3), (100, 500)):
+        over = dict(base, mis_mech=_mis_mech(0.8), pi_prot=dict(missense=pim), n_pop=npop, n_assayed=3000,
+                    pop_share=dict(synonymous=0.22, missense=0.73, PTV=0.05))
+        if keep < 1:
+            over["pop_keep_path"] = keep
+        out.append(dict(_cell("SY", "mid", **over), std=False, sy_arms=",".join(SY_P_ARMS), sx_block="sy_prior", sy_keep=keep, sy_pi=pim, sy_npop=npop))
+    for g, npm, err, nb in itertools.product((0.1, 0.3, 0.5, 0.8, 1.0), (5, 10, 20, 40, 100), (0.0, 0.1), (10, 60)):
+        over = dict(base, mis_mech=_mis_mech(g), n_plp=npm + 20,
+                    plp_mix=dict(synonymous=0.0, missense=npm / (npm + 20), PTV=20 / (npm + 20)),
+                    sy_mech=True, **_blb(nb))
+        if err:
+            over["mech_label_err"] = err
+        out.append(dict(_cell("SY", "mid", **over), std=False, sy_arms=",".join(SY_M_ARMS), sx_block="sy_mech", sy_g=g, sy_nplp=npm, sy_err=err, sy_nblb=nb))
+    return out
+
+
 def _make_cell_mix(exp, size, mix, **over):
     from analysis.consequence_cells_sim import generate as G
     return G.make_cell(exp, size, mix, **over)
@@ -382,6 +461,8 @@ def design(experiments=EXPERIMENTS):
         cells += _design_sr()
     if "SV" in experiments:
         cells += _design_sv()
+    if "SY" in experiments:
+        cells += _design_sy()
     seen, out = set(), []
     for c in cells:
         if c["cell_id"] not in seen:
@@ -407,12 +488,24 @@ def _split_exact(rng, n, mix):
 def make_data(c, rep):
     """generate.make_data with exact sample counts, plus the benign-missense shift (rows and evaluation draws)."""
     from analysis.consequence_cells_sim import generate as G
-    orig = G._split
+    orig, orig_draw = G._split, G._draw
+    calls = []
+
+    def _draw_rec(*a, **k):                     # records each draw's true score class (SY mechanism labels)
+        out = orig_draw(*a, **k)
+        calls.append(out[3])
+        return out
     G._split = _split_exact
+    G._draw = _draw_rec
     try:
         d = G.make_data(G.rng_for(c, rep), c)
     finally:
-        G._split = orig
+        G._split, G._draw = orig, orig_draw
+    n0 = len(d["score"])
+    cls = np.concatenate(calls)[:n0] if calls else np.zeros(n0, "<U3")
+    assert len(cls) == n0
+    d["cls"] = cls
+    d = _sy_data(d, c, rep)
     ov = float(c.get("blb_pop_overlap", 0.0))
     if ov:
         # SV (2026-12-07): a share of the B/LB rows are also population (gnomAD) rows, as in real data (e.g. all 7 OTC
@@ -430,7 +523,7 @@ def make_data(c, rep):
         m[take, 2] = True
         keep = np.ones(len(d["score"]), bool)
         keep[np.asarray(drop, int)] = False
-        for key in ("score", "hi", "path", "csq", "mask"):
+        for key in ("score", "hi", "path", "csq", "mask", "cls"):
             d[key] = d[key][keep]
     dl = float(c.get("blb_mis_shift", 0.0))
     if dl:
@@ -441,15 +534,53 @@ def make_data(c, rep):
     return d
 
 
+def _sy_data(d, c, rep):
+    """SY data options (opt-in; no-ops when absent): pop_keep_path (pathogenic population-only rows kept with this
+    probability: purifying selection / gnomAD depletion), n_assayed (unlabelled assayed rows, unselected, consequence
+    shares as the population; in no sample), sy_mech (d["matched"]: P/LP whose true score class is abnormal, i.e. the
+    assay measures its mechanism; mech_label_err flips that label for this share of P/LP missense)."""
+    from analysis.consequence_cells_sim import generate as G
+    rng = np.random.default_rng([zlib.crc32(c["cell_id"].encode()), int(rep), 11])
+    keep_p = float(c.get("pop_keep_path", 1.0))
+    if keep_p < 1:
+        m = d["mask"]
+        pop_only = m[:, 2] & ~m[:, 0] & ~m[:, 1] & ~m[:, 3]
+        drop = pop_only & d["path"] & (rng.random(len(d["score"])) > keep_p)
+        for key in ("score", "hi", "path", "csq", "mask", "cls"):
+            d[key] = d[key][~drop]
+    na = int(c.get("n_assayed", 0))
+    if na:
+        parts = {k: [] for k in ("score", "hi", "path", "csq", "cls")}
+        for csq, n in _split_exact(rng, na, c["pop_share"]).items():
+            sc, hi, pth, cl = G._draw(rng, c, csq, n)
+            for k, v in (("score", sc), ("hi", hi), ("path", pth), ("csq", np.full(n, csq)), ("cls", cl)):
+                parts[k].append(v)
+        for k, v in parts.items():
+            d[k] = np.concatenate([d[k]] + v)
+        d["mask"] = np.vstack([d["mask"], np.zeros((na, 4), bool)])
+    if c.get("sy_mech"):
+        mt = d["mask"][:, 0] & (d["csq"] == "missense") & (d["cls"] != "nor")
+        err = float(c.get("mech_label_err", 0.0))
+        if err:
+            pl = d["mask"][:, 0] & (d["csq"] == "missense")
+            flip = pl & (rng.random(len(mt)) < err)
+            mt = np.where(flip, ~mt & pl, mt)
+        d["matched"] = mt
+    return d
+
+
 def to_rows(d, c, ds="sim"):
     """Replicate rows in csq_analysis.annotate format (one row per variant; strata keys use plp/blb/pop/syn, csq,
     the SpliceAI flag in splice-measuring assays, and no AF proxy)."""
     m = d["mask"]
     n = len(d["score"])
-    return pd.DataFrame(dict(dataset=ds, variant_id=[f"v{i}" for i in range(n)], score=d["score"].astype(float),
-                             csq=d["csq"], plp=m[:, 0], blb=m[:, 1], pop=m[:, 2], syn=m[:, 3], vus=False,
-                             spliceai_max=np.where(d["hi"], 0.5, 0.0), gnomad_maf=0.0,
-                             detects_splice=c["assay"] == "fitness", path=d["path"]))
+    r = pd.DataFrame(dict(dataset=ds, variant_id=[f"v{i}" for i in range(n)], score=d["score"].astype(float),
+                          csq=d["csq"], plp=m[:, 0], blb=m[:, 1], pop=m[:, 2], syn=m[:, 3], vus=False,
+                          spliceai_max=np.where(d["hi"], 0.5, 0.0), gnomad_maf=0.0,
+                          detects_splice=c["assay"] == "fitness", path=d["path"]))
+    if "matched" in d:                           # SY mechanism block only: splits the P/LP missense strata
+        r["matched"] = d["matched"]
+    return r
 
 
 def tilt_summary(us, recs, K, eps=1e-6):
@@ -571,6 +702,83 @@ def evaluate(row, p, csq, res, ev, c, mapping):
         row[f"{p}_{lab}_pathev"] = float((est[sel] > 0).mean()) if sel.any() else np.nan
 
 
+def true_log_lr_matched(x, c, csq="missense"):
+    """Pathogenic-side target of mechanism-matched calibration: log f(x | pathogenic through a measured mechanism) -
+    log f(x | not that) (benign, or pathogenic through an unmeasured mechanism, which scores normal), and its prior
+    P(pathogenic, measured) = pi (1 - P_nor)."""
+    from analysis.consequence_cells_sim import generate as G
+    t = G.truth(c, csq)
+    pi, P, B = t["pi"], t["P"], t["B"]
+    pn = P.get("nor", 0.0)
+    pm = {k: v / (1 - pn) for k, v in P.items() if k != "nor" and v > 0} if pn < 1 else {}
+    neg = {k: (1 - pi) * B.get(k, 0.0) + (pi * pn if k == "nor" else 0.0) for k in G.CLASSES}
+    tot = sum(neg.values())
+    neg = {k: v / tot for k, v in neg.items()}
+    if not pm:
+        return np.zeros(len(x)), 0.0
+    return G._mix_logpdf(x, c, pm) - G._mix_logpdf(x, c, neg), pi * (1 - pn)
+
+
+def evaluate_mech(row, kept, mapping, c, rep, n_eval=10000):
+    """SY mechanism block: M0 all P/LP (mis_Ball), M1 matched P/LP only (mech_matched), M2 = M1's pathogenic evidence
+    + M0's benign evidence, M3 production unmixing (mis_Ball_pm). Held-out missense draws with their true score class:
+    pathogenic-side log LR error vs the matched target (and its truth points under the matched prior), benign-side
+    log LR error vs the standard target, and label rates: matched pathogenic with pathogenic evidence, unmatched
+    pathogenic with benign evidence (what dropping unmatched P/LP costs), benign with pathogenic / benign evidence."""
+    from analysis.calibration_quality.run import lr_bounds, points_of, truth_points
+    from analysis.consequence_cells_sim import generate as G
+    rng = np.random.default_rng([zlib.crc32(c["cell_id"].encode()), int(rep), 13])
+    x, _, pth, cls = G._draw(rng, c, "missense", n_eval)
+    matched = pth & (cls != "nor")
+    tl_m, pi_m = true_log_lr_matched(x, c)
+    tl_b, pi_b = G.true_log_lr(x, c, "missense"), G.truth(c, "missense")["pi"]
+    tru_m = truth_points(tl_m, pi_m, mapping) if pi_m > 0 else np.zeros(len(x), int)
+    tru_b = truth_points(tl_b, pi_b, mapping)
+    r0, r1, r3 = (kept.get((mapping, a)) for a in ("mis_Ball", "mech_matched", "mis_Ball_pm"))
+    pts = {}
+    if r0 is not None:
+        pts["M0"] = points_of(r0, x)
+    if r1 is not None:
+        pts["M1"] = points_of(r1, x)
+    if r0 is not None and r1 is not None:
+        pts["M2"] = np.where(pts["M1"] > 0, pts["M1"], np.where(pts["M0"] < 0, pts["M0"], 0))
+    if r3 is not None:
+        pts["M3"] = points_of(r3, x)
+    lr = {}
+    for k, r in (("M0", r0), ("M1", r1), ("M3", r3)):
+        if r is not None:
+            lr[k] = lr_bounds(r, x)[1]
+    if r3 is not None and r3.get("log_lr_pathogenic") is not None:   # M3's pathogenic-direction (unmixed) curve
+        lr["M3_path"] = lr_bounds(dict(r3, log_lr_plus=r3["log_lr_pathogenic"]), x)[1]
+    if "M0" in lr and "M1" in lr:
+        lr["M2_path"], lr["M2_ben"] = lr["M1"], lr["M0"]
+    p = f"mech__{mapping}"
+    row[f"{p}__true_pi_matched"] = pi_m
+    for k, e in pts.items():
+        q = f"{p}__{k}"
+        row[f"{q}__matched_pathev"] = float((e[matched] > 0).mean()) if matched.any() else np.nan
+        un = pth & ~matched
+        row[f"{q}__unmatched_benev"] = float((e[un] < 0).mean()) if un.any() else np.nan
+        row[f"{q}__benign_pathev"] = float((e[~pth] > 0).mean())
+        row[f"{q}__benign_benev"] = float((e[~pth] < 0).mean())
+        pos, neg = e > 0, e < 0
+        row[f"{q}__path_pts_mae"] = float(np.abs(np.where(pos, e, 0) - np.maximum(tru_m, 0)).mean())
+        row[f"{q}__ben_pts_mae"] = float(np.abs(np.where(neg, e, 0) - np.minimum(tru_b, 0)).mean())
+        row[f"{q}__path_over"] = float((np.where(pos, e, 0) > np.maximum(tru_m, 0)).mean())
+        row[f"{q}__ben_over"] = float((np.where(neg, e, 0) < np.minimum(tru_b, 0)).mean())
+    # each side's log LR error over its own evidence region: pathogenic side where the matched target or the estimate
+    # is > 0 (the region pathogenic evidence comes from), benign side where the standard target or the estimate is < 0
+    def _mae(est, tgt, side):
+        sel = (tgt > 0) | (est > 0) if side == "path" else (tgt < 0) | (est < 0)
+        return float(np.nanmean(np.abs(est[sel] - tgt[sel]))) if sel.any() else np.nan
+    curves = {"M0": ("M0", "M0"), "M1": ("M1", "M1"), "M2": ("M2_path", "M2_ben"), "M3": ("M3_path", "M3")}
+    for k, (kp, kb) in curves.items():
+        if kp in lr:
+            row[f"{p}__{k}__llr_mae_path"] = _mae(lr[kp], tl_m, "path")
+        if kb in lr:
+            row[f"{p}__{k}__llr_mae_ben"] = _mae(lr[kb], tl_b, "ben")
+
+
 # ── standard refits ──────────────────────────────────────────────────────────────────────────────────────────────
 
 def _std_masks(d):
@@ -644,6 +852,8 @@ def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT, arms=STRATA_ARMS, mappings=MAPPIN
     from csq_analysis.calibrate import calibrate_arm
     from csq_analysis.fits import FIT_CONFIGS, fit_records, layout_rows
     t0 = time.time()
+    if c.get("sy_arms"):                                   # SY cells carry their own arm list
+        arms = tuple(c["sy_arms"].split(","))
     row = {k: (v if not isinstance(v, dict) else json.dumps(v, sort_keys=True)) for k, v in c.items()}
     row.update(rep=int(rep), B=B, R=R, **truth_row(c))
     K = int(c.get("fit_K") or G.n_components(c))           # fit_K (SM): fitted K differs from the true class count
@@ -694,6 +904,7 @@ def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT, arms=STRATA_ARMS, mappings=MAPPIN
             except Exception as e:                          # recorded, not raised
                 row["est_ib_ks_error"] = repr(e)[:200]
         st = dict(K=K, benign_method=c.get("benign_method", "avg"), liberal_monotonicity=True, clinvar_release="2025")
+        kept_res = {}
         for mapping in mappings:
             priors = {}                                 # arm -> its estimated prior in this mapping
             for arm in arms:
@@ -713,12 +924,19 @@ def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT, arms=STRATA_ARMS, mappings=MAPPIN
                 if not ok:
                     continue
                 priors[arm] = float(res["prior"])
+                kept_res[(mapping, arm)] = res
+                row[f"{arm}__{mapping}_bm"] = cal.get("benign_method")
+                if cal.get("virtual_ctx"):
+                    row.update({f"{arm}__ctx_{k}": v for k, v in cal["virtual_ctx"].items()})
                 for csq in _eval_csqs(arm):
                     evaluate(row, f"{arm}__{mapping}__{csq}", csq, res, ev, c, mapping)
                 if variants is not None:
                     for csq in variant_csqs:
                         if csq in _eval_csqs(arm):
                             save_variants(variants, arm, mapping, csq, res, ev, c)
+        if c.get("sy_mech"):
+            for mapping in mappings:
+                evaluate_mech(row, kept_res, mapping, c, rep)
         # standard refits
         if std and c.get("std", True) and rep < c.get("std_reps", STD_REPS):
             sc = d["score"].astype(float)

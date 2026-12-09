@@ -50,7 +50,7 @@ percentile_sim.analyze reads the results unchanged.
     python -m analysis.bootstrap_design_sim.fitted_truth_sim collect <out_dir>   # scores MV chunks, writes results.csv
     python -m analysis.bootstrap_design_sim.percentile_sim analyze <out_dir>     # q*, arm contrast (as the synthetic grid)
     python -m analysis.bootstrap_design_sim.fitted_truth_sim lr-score <out_dir> --workers 16   # LR-error rows (2026-12-09)
-    python -m analysis.bootstrap_design_sim.fitted_truth_sim lr-analyze <out_dir> [--tol 0.25]  # q* matched to univariate LR error
+    python -m analysis.bootstrap_design_sim.fitted_truth_sim lr-analyze <out_dir> [--tol 0]  # q* per conservatism measure, matched to univariate
 """
 from __future__ import annotations
 
@@ -523,7 +523,7 @@ def collect(out_dir):
 # pathogenic / benign percentiles; univariate parts are refitted locally
 # (seconds each) because their runs/ rows hold points only.
 
-LR_GRID = (2.5, 5, 7.5, 10, 15, 20, 25, 30, 35, 40, 45, 50)
+LR_GRID = tuple(2.5 * k for k in range(1, 21))  # 2.5, 5, ..., 50: fine enough that rounding down to the grid costs <= 2.5
 # Univariate references refitted for the LR rule: the bundle's (gauss2: 2 Gaussian components, as the
 # calibration-quality sims) and production's univariate default (skew3: 3 skew-normal components). The
 # truths are skewed and can have 3 modes on one readout (SOS1 readout 2: gnomAD low tail, benign bulk,
@@ -535,20 +535,22 @@ def _lr_mv_rows(t, tr, z):
     data, Xe, cls = _eval(tr, t["rep"])
     lc = _lc(tr)
     true = truth_log_lr(tr, Xe)
+    ref = P.points(true, true, lc)
     L = z["L"]
     arm, K = t["part"].rsplit("_K", 1)
     out = []
     for q in LR_GRID:
         lo, hi = np.nanpercentile(L, q, 0), np.nanpercentile(L, 100 - q, 0)
         e = P.reported_log_lr(lo, hi)
+        est = P.points(lo, hi, lc)
         for k in data["eval"]:
             m = cls == k
             out.append(dict(method="mv", arm=arm, K=int(K), q=q, eval=k, n_boot=len(L),
-                            **P.lr_error_metrics(e[m], true[m], lc)))
+                            **P.evidence_metrics(est[m], ref[m]), **P.lr_error_metrics(e[m], true[m], lc)))
     return out
 
 
-def _lr_uv_rows(out_dir, t):
+def _lr_uv_rows(out_dir, t, store=None):
     warnings.filterwarnings("ignore")
     tr = get_truth(str(out_dir), t["gene"], *t["truth"])
     data, _, _ = _eval(tr, t["rep"])
@@ -561,7 +563,7 @@ def _lr_uv_rows(out_dir, t):
 
     return [r for m in LR_UV_MODELS for r in
             P.univariate_reference(data, cell_of(tr), t["B"], t["R"], _lc(tr), readouts=[j], truth=marg, lr=True,
-                                   model=m)]
+                                   model=m, store=store)]
 
 
 def _lr_tag(rows, t, tr):
@@ -584,7 +586,16 @@ def _lr_one(out_dir, t, files=None):
         zs = [dict(np.load(x)) for x in files]
         rows = _lr_mv_rows(t, tr, {k: np.concatenate([q[k] for q in zs]) for k in zs[0]})
     else:
-        rows = _lr_uv_rows(out, t)
+        # per-variant reported / true log LR+ and points of every univariate readout fit, so later
+        # metrics need no refit (lr_arrays/<task>.npz, keys "<uv_model>|<class>|<field>")
+        store = []
+        rows = _lr_uv_rows(out, t, store)
+        (out / "lr_arrays").mkdir(exist_ok=True)
+        arr = {f"{x['uv_model']}|{x['eval']}|{k}": x[k] for x in store
+               for k in ("est_llr", "true_llr", "est_pts", "ref_pts")}
+        ta = out / "lr_arrays" / f"{tid}.tmp.npz"
+        np.savez_compressed(ta, **arr)
+        os.replace(ta, out / "lr_arrays" / f"{tid}.npz")
     tmp = f.with_suffix(".tmp")
     pd.DataFrame(_lr_tag(rows, t, tr)).to_csv(tmp, index=False)
     os.replace(tmp, f)
@@ -618,58 +629,103 @@ def lr_score(out_dir, workers=1):
     return df
 
 
-def lr_analyze(out_dir, tol=0.25, eval_cls=None, uv_model="skew3"):
-    """Per truth x arm: the univariate target (mean over readouts, then
-    replicates) and q* = the most lenient q on LR_GRID whose MV overstatement
-    is at most (1 + tol) x the target, for one shared q (lr_over) and per
-    side (pathogenic q from lr_over_path, benign q from lr_over_ben); also
-    the q with the smallest total error (lr_over + lr_under), and the
-    understatement at each q*. eval_cls: held-out class to print (all are
-    written). uv_model: the univariate reference used as target
-    (LR_UV_MODELS). Writes lr_qstar_<uv_model>.csv and lr_curves_<uv_model>.csv
-    to <out_dir>/analysis/."""
+# Conservatism measures for the q rule (Ross 2026-12-09: compare all three; no tolerance factor).
+# Per side: (pathogenic column, benign column, both sides column) in lr_results.csv.
+LR_MEASURES = {
+    "share_pts": ("over_path", "over_ben", "over"),  # share overstated by >= 1 point
+    "share_lr": ("lr_share_over_path", "lr_share_over_ben", "lr_share_over"),  # share overstated by any amount (coverage)
+    "mean_lr": ("lr_over_path", "lr_over_ben", "lr_over"),  # mean overshoot, continuous points
+}
+UNDER = {"path": "lr_under_path", "ben": "lr_under_ben", "both": "lr_under"}
+
+
+def _crossing(qs, curve, target):
+    """Monotone rule on the grid: the largest q whose curve value and every
+    smaller q's are <= target (nan if q 2.5 already fails), and the linear
+    crossing between it and the first failing q (the grid end if all pass)."""
+    ok = curve <= target
+    n_ok = int(np.argmin(ok)) if not ok.all() else len(ok)
+    if n_ok == 0:
+        return np.nan, np.nan
+    qg = qs[n_ok - 1]
+    if n_ok == len(ok):
+        return qg, qg
+    y0, y1 = curve[n_ok - 1], curve[n_ok]
+    f = (target - y0) / (y1 - y0) if y1 > y0 else 0.0
+    return qg, qs[n_ok - 1] + f * (qs[n_ok] - qs[n_ok - 1])
+
+
+def _grid_floor(x):
+    g = [q for q in LR_GRID if q <= x + 1e-9]
+    return g[-1] if g else np.nan
+
+
+def lr_analyze(out_dir, tol=0.0, eval_cls="population", uv_model="skew3", n_boot=1000, seed=0):
+    """q per truth x MV model, eval class, conservatism measure (LR_MEASURES)
+    and side (path, ben, both): the most lenient q on LR_GRID whose MV
+    measure is at most the univariate one ((1 + tol) x, tol 0 by default;
+    univariate = each readout fit alone, scored against its own 1-D truth,
+    mean over readouts) in the same simulation (monotone rule), its linear
+    crossing, and a CI of the crossing from resampling replicates (MV and
+    univariate together); qstar_lo = the grid value at or below the CI's
+    lower end. Also the understatement and mean |points| at q*, and at q 5.
+    Writes lr_qstar_<uv_model>.csv (long) and lr_curves_<uv_model>.csv to
+    <out_dir>/analysis/; prints eval_cls."""
     out = Path(out_dir)
     df = pd.read_csv(out / "lr_results.csv")
     keys = ["gene", "truth_run", "truth_arm", "truth_K"]
-    met = ["lr_over", "lr_over_path", "lr_over_ben", "lr_under", "lr_under_path", "lr_under_ben", "lr_abs",
-           "lr_mean_abs", "lr_truth_mean_abs"]
-    uv = (df[(df.method == "univariate") & (df.uv_model == uv_model)].groupby(keys + ["eval", "rep"])[met].mean()
-          .groupby(keys + ["eval"]).mean().add_prefix("uv_").reset_index())
-    mv = df[df.method == "mv"].groupby(keys + ["arm", "K", "eval", "q"])[met].mean().reset_index()
-    cur = mv.merge(uv, on=keys + ["eval"], how="left")
+    met = sorted({c for v in LR_MEASURES.values() for c in v} | set(UNDER.values()) | {"lr_mean_abs", "lr_truth_mean_abs"})
+    met = [c for c in met if c in df.columns]
+    uvr = (df[(df.method == "univariate") & (df.uv_model == uv_model)]
+           .groupby(keys + ["eval", "rep"])[met].mean().add_prefix("uv_").reset_index())
+    mvr = df[df.method == "mv"].groupby(keys + ["arm", "K", "eval", "q", "rep"])[met].mean().reset_index()
+    cur = (mvr.groupby(keys + ["arm", "K", "eval", "q"])[met].mean().reset_index()
+           .merge(uvr.groupby(keys + ["eval"]).mean(numeric_only=True).drop(columns="rep").reset_index(),
+                  on=keys + ["eval"], how="left"))
+    rng = np.random.default_rng(seed)
+    qs = np.asarray(LR_GRID, float)
     rows = []
-    for g, d in cur.groupby(keys + ["arm", "K", "eval"]):
-        d = d.sort_values("q")
-        r = dict(zip(keys + ["arm", "K", "eval"], g))
-        for side, col, ucol in (("both", "lr_over", "lr_under"), ("path", "lr_over_path", "lr_under_path"),
-                                ("ben", "lr_over_ben", "lr_under_ben")):
-            target = d[f"uv_{col}"].iloc[0] * (1 + tol)
-            ok = (d[col] <= target).to_numpy()
-            # monotone: q* is the largest q such that every q below it also passes
-            n_ok = int(np.argmin(ok)) if not ok.all() else len(ok)
-            qs = d.q.iloc[n_ok - 1] if n_ok else np.nan
-            r[f"qstar_{side}"] = qs
-            r[f"uv_{col}"] = d[f"uv_{col}"].iloc[0]
-            r[f"uv_{ucol}"] = d[f"uv_{ucol}"].iloc[0]
-            at = d[d.q == qs] if n_ok else d.iloc[:0]
-            r[f"{col}_at_qstar"] = at[col].iloc[0] if len(at) else np.nan
-            r[f"{ucol}_at_qstar"] = at[ucol].iloc[0] if len(at) else np.nan
-            r[f"{ucol}_at_q5"] = d.loc[d.q == 5, ucol].iloc[0]
-            r[f"{col}_at_q5"] = d.loc[d.q == 5, col].iloc[0]
-        tot = d.lr_over + d.lr_under
-        r["q_minerr"] = d.q.iloc[int(np.argmin(tot.to_numpy()))]
-        r["err_at_minerr"] = float(tot.min())
-        r["err_at_q5"] = float(tot[d.q == 5].iloc[0])
-        r["uv_err"] = d.uv_lr_over.iloc[0] + d.uv_lr_under.iloc[0]
-        rows.append(r)
+    for g, d in mvr.groupby(keys + ["arm", "K", "eval"]):
+        r0 = dict(zip(keys + ["arm", "K", "eval"], g))
+        u = uvr.merge(pd.DataFrame([r0])[keys + ["eval"]], on=keys + ["eval"])
+        reps = sorted(set(d.rep) & set(u.rep))
+        if not reps:
+            continue
+        # replicate x q arrays
+        piv = {c: d.pivot_table(index="rep", columns="q", values=c).reindex(index=reps, columns=qs).to_numpy()
+               for c in met}
+        uvv = {c: u.set_index("rep").reindex(reps)[f"uv_{c}"].to_numpy() for c in met}
+        boots = rng.integers(0, len(reps), size=(n_boot, len(reps)))
+        for meas, cols in LR_MEASURES.items():
+            for side, col in zip(("path", "ben", "both"), cols):
+                if col not in piv:
+                    continue
+                curve, target = np.nanmean(piv[col], 0), np.nanmean(uvv[col]) * (1 + tol)
+                qg, qc = _crossing(qs, curve, target)
+                bc = np.array([_crossing(qs, np.nanmean(piv[col][b], 0), np.nanmean(uvv[col][b]) * (1 + tol))[1]
+                               for b in boots])
+                lo_ci, hi_ci = (np.nanpercentile(bc, [2.5, 97.5]) if np.isfinite(bc).any() else (np.nan, np.nan))
+                r = dict(r0, measure=meas, side=side, n_rep=len(reps), uv_value=target, mv_at_q5=curve[qs == 5][0],
+                         qstar=qg, qstar_cont=qc, ci_lo=lo_ci, ci_hi=hi_ci, qstar_lo=_grid_floor(lo_ci),
+                         share_boot_none=float(np.isnan(bc).mean()))
+                ucol = UNDER[side]
+                under = np.nanmean(piv[ucol], 0)
+                mabs = np.nanmean(piv["lr_mean_abs"], 0)
+                i = np.flatnonzero(qs == qg)
+                r.update(under_at_qstar=under[i[0]] if len(i) else np.nan, under_at_q5=under[qs == 5][0],
+                         uv_under=np.nanmean(uvv[ucol]), mean_abs_at_qstar=mabs[i[0]] if len(i) else np.nan,
+                         mean_abs_at_q5=mabs[qs == 5][0], truth_mean_abs=np.nanmean(piv["lr_truth_mean_abs"]))
+                rows.append(r)
     q = pd.DataFrame(rows)
     (out / "analysis").mkdir(exist_ok=True)
     q.to_csv(out / "analysis" / f"lr_qstar_{uv_model}.csv", index=False)
     cur.to_csv(out / "analysis" / f"lr_curves_{uv_model}.csv", index=False)
-    show = q[q["eval"] == eval_cls] if eval_cls else q
-    with pd.option_context("display.width", 250, "display.max_columns", 40):
-        print(show[keys + ["arm", "K", "eval", "qstar_both", "qstar_path", "qstar_ben", "q_minerr",
-                           "err_at_q5", "err_at_minerr", "uv_err"]].round(3).to_string(index=False))
+    if len(q):
+        show = q[q["eval"] == eval_cls] if eval_cls else q
+        w = show.pivot_table(index=keys + ["arm", "K"], columns=["side", "measure"], values="qstar", aggfunc="first")
+        with pd.option_context("display.width", 250, "display.max_columns", 40):
+            print(f"q* by side x measure ({eval_cls}; univariate {uv_model}, tol {tol})")
+            print(w.to_string())
     return q
 
 
@@ -706,8 +762,8 @@ if __name__ == "__main__":
     sc = sp.add_parser("score"); sc.add_argument("out_dir")
     c = sp.add_parser("collect"); c.add_argument("out_dir")
     ls = sp.add_parser("lr-score"); ls.add_argument("out_dir"); ls.add_argument("--workers", type=int, default=1)
-    la = sp.add_parser("lr-analyze"); la.add_argument("out_dir"); la.add_argument("--tol", type=float, default=0.25)
-    la.add_argument("--eval", default=None); la.add_argument("--uv-model", default="skew3")
+    la = sp.add_parser("lr-analyze"); la.add_argument("out_dir"); la.add_argument("--tol", type=float, default=0.0)
+    la.add_argument("--eval", default="population"); la.add_argument("--uv-model", default="skew3")
     a = ap.parse_args()
     if a.cmd == "truths":
         describe(a.genes)

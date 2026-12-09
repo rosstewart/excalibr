@@ -118,7 +118,7 @@ def read_pred(pred, features, input_keys):
         va = "" if pd.isna(va) else va
         cands = ([va] if vr == r.REF_ALLELE else []) + [r.REF_ALLELE[0] + va, va]
         hit = [c for c in cands if f"{r.CHR}-{r.POS}-{r.REF_ALLELE}-{c}" in input_keys]
-        keys.append(f"{r.CHR}-{r.POS}-{r.REF_ALLELE}-{hit[0]}" if hit else None)
+        keys.append(input_keys[f"{r.CHR}-{r.POS}-{r.REF_ALLELE}-{hit[0]}"] if hit else None)
     f = f[[c for c in f.columns if c not in p.columns]]
     p = pd.concat([p, f], axis=1)
     p["key"] = keys
@@ -126,11 +126,42 @@ def read_pred(pred, features, input_keys):
     return p
 
 
-def collect(pred, nmd_tag, tag, features, pred_af=None, features_af=None):
+def vcf_key_map(vcf):
+    """allele as written in the VCF given to predNMD (chrom-pos-ref-alt) -> our key (the VCF ID). The ID is the
+    original master-dataframe allele; the VCF may hold the left-normalized form."""
+    m = {}
+    with open(vcf) as fh:
+        for l in fh:
+            if l[0] != "#":
+                c, pos, i, ref, alt = l.split("\t", 5)[:5]
+                m[f"{c}-{pos}-{ref}-{alt}"] = i
+    return m
+
+
+def vep_ptc_ids(vep_vcf, txs):
+    """IDs whose VEP CSQ has stop_gained / frameshift_variant on one of our transcripts."""
+    ids, fmt = set(), None
+    with open(vep_vcf) as fh:
+        for l in fh:
+            if l.startswith("##INFO=<ID=CSQ"):
+                fmt = l.split("Format: ")[1].split('"')[0].split("|")
+                ic, it = fmt.index("Consequence"), fmt.index("Feature")
+            elif l[0] != "#":
+                f = l.split("\t")
+                csq = [kv for kv in f[7].split(";") if kv.startswith("CSQ=")][0][4:]
+                for e in csq.split(","):
+                    e = e.split("|")
+                    if e[it] in txs and ("stop_gained" in e[ic] or "frameshift_variant" in e[ic]):
+                        ids.add(f[2])
+    return ids
+
+
+def collect(pred, nmd_tag, tag, features, pred_af=None, features_af=None, vcf=None):
     side = pd.read_csv(WORK / "input" / f"ptv_rows_{nmd_tag}.csv")
-    p = read_pred(pred, features, set(side.key))
+    kmap = vcf_key_map(vcf) if vcf else {k: k for k in side.key}
+    p = read_pred(pred, features, kmap)
     if pred_af:  # sensitivity: missing AF set to the training median instead of predNMD's 1e-6 sentinel
-        a = read_pred(pred_af, features_af, set(side.key))
+        a = read_pred(pred_af, features_af, kmap)
         a = a[["key", "transcript_id", "nmd_trigger_probability"]].rename(
             columns={"nmd_trigger_probability": "nmd_trigger_probability_af_median"})
         p = p.merge(a, on=["key", "transcript_id"], how="left")
@@ -148,8 +179,12 @@ def collect(pred, nmd_tag, tag, features, pred_af=None, features_af=None):
         op = gzip.open if str(path).endswith(".gz") else open
         with op(path, "rt") as fh:
             return {l.split("\t", 3)[2] for l in fh if not l.startswith("#")}
-    pc = vcf_ids(run / f"{sample}.protein_coding.vcf.gz")
-    ptc = vcf_ids(run / f"{sample}.protein_coding.vcf.gz.stop_gained_frameshift.vcf")
+    if (run / f"{sample}.protein_coding.vcf.gz").exists():
+        pc = vcf_ids(run / f"{sample}.protein_coding.vcf.gz")
+        ptc = vcf_ids(run / f"{sample}.protein_coding.vcf.gz.stop_gained_frameshift.vcf")
+    else:  # VEP-annotated input: steps 1-2 skipped; PTC consequence on our transcript read from the VEP VCF
+        pc = set(side.key)
+        ptc = vep_ptc_ids(next(run.glob("*.vep*.vcf")), set(side.tx.str.split(".").str[0]))
     other_tx = set(p.key) - set(j.loc[j.prednmd_status == "predicted", "key"])
     j["prednmd_reason"] = np.select(
         [j.prednmd_status == "predicted", ~j.key.isin(pc), ~j.key.isin(ptc), j.key.isin(other_tx)],
@@ -165,6 +200,73 @@ def collect(pred, nmd_tag, tag, features, pred_af=None, features_af=None):
     print(j.drop_duplicates("key").prednmd_reason.value_counts().to_string())
 
 
+def add_af(vep_vcf, gnomad_vcf, out_vcf, field="gnomADv41_AF_exomes", info="AF_exomes"):
+    """Append gnomAD v4.1 exome AF (exact CHROM/POS/REF/ALT match; inputs left-normalized like gnomAD) to every CSQ
+    entry of a VEP --vcf output as a new CSQ field, so predNMD can read it with --af-column. The VEP image lacks
+    Bio::DB::HTS::Tabix, so --custom can't do this."""
+    import gzip
+    af = {}
+    with gzip.open(gnomad_vcf, "rt") as fh:
+        for l in fh:
+            if l[0] == "#":
+                continue
+            c, pos, _, ref, alt, _, _, inf = l.rstrip("\n").split("\t")[:8]
+            d = dict(kv.split("=", 1) for kv in inf.split(";") if "=" in kv)
+            if info in d and d[info] != ".":
+                af[(c, pos, ref, alt)] = d[info]
+    n = hit = 0
+    with open(vep_vcf) as fi, open(out_vcf, "w") as fo:
+        for l in fi:
+            if l.startswith("##INFO=<ID=CSQ"):
+                l = l.replace('">', f'|{field}">', 1)
+            elif l[0] != "#":
+                f = l.rstrip("\n").split("\t")
+                v = af.get((f[0], f[1], f[3], f[4]), "")
+                n += 1
+                hit += v != ""
+                info_f = f[7].split(";")
+                for i, kv in enumerate(info_f):
+                    if kv.startswith("CSQ="):
+                        info_f[i] = "CSQ=" + ",".join(e + "|" + v for e in kv[4:].split(","))
+                f[7] = ";".join(info_f)
+                l = "\t".join(f) + "\n"
+            fo.write(l)
+    print(f"{out_vcf}: {n} records, {hit} with gnomAD v4.1 {info}")
+
+
+def merge_shifted(base_vep, fallback_veps, out_vcf, txs):
+    """One VEP record per allele, from the first representation under which VEP calls stop_gained / frameshift on our
+    transcript (the master labels every allele a PTV): the left-normalized default run, then each fallback in order
+    (the HGVS-consistent --shift_3prime 1 --fasta run, then the master's original representation). All are the same
+    mutant sequence; predNMD derives the PTC from it. Exon-edge indels need this: left-normalized RAD51C c.706/838/907/
+    966del land on the splice acceptor (recovered by shifting), and BAP1/TP53 c.N+1dup (= exon-final base inserted)
+    land in the intron unless written as the master does. Shifting every allele instead loses CTCF 3-bp stop-creating
+    deletions (VEP calls the shifted form stop_retained)."""
+    def records(p):
+        hdr, rec = [], {}
+        for l in open(p):
+            if l[0] == "#":
+                hdr.append(l)
+            else:
+                rec[l.split("\t", 3)[2]] = l
+        return hdr, rec
+    hb, rb = records(base_vep)
+    chosen = {k: ("default", l) for k, l in rb.items()}
+    have = vep_ptc_ids(base_vep, txs)
+    for name, fb in fallback_veps:
+        _, rf = records(fb)
+        for k in sorted((vep_ptc_ids(fb, txs) - have) & set(rb)):
+            chosen[k] = (name, rf[k])
+            have.add(k)
+    order = {c: i for i, c in enumerate(CONTIG_LEN)}
+    lines = sorted((v[1] for v in chosen.values()),
+                   key=lambda l: (order[l.split("\t", 2)[0]], int(l.split("\t", 2)[1])))
+    with open(out_vcf, "w") as fo:
+        fo.writelines(hb)
+        fo.writelines(lines)
+    swapped = {k: v[0] for k, v in chosen.items() if v[0] != "default"}
+    print(f"{out_vcf}: {len(rb)} records; from fallbacks: {swapped}; not stop/fs in any: {sorted(set(rb) - have)}")
+
 def _auc(y, s):
     from sklearn.metrics import roc_auc_score
     ok = pd.notna(y) & pd.notna(s)
@@ -172,7 +274,7 @@ def _auc(y, s):
     return (roc_auc_score(y, s), int(ok.sum()), int(y.sum())) if 0 < y.sum() < len(y) else (np.nan, int(ok.sum()), int(y.sum()))
 
 
-def checks(tag, findlay_csv):
+def checks(tag, findlay_csv, bard1_csv=None):
     from scipy.stats import pearsonr, spearmanr
     j = pd.read_csv(C.ANNOT / f"prednmd_{tag}.csv")
     L = [f"predNMD checks, prednmd_{tag}.csv ({len(j)} rows, {j.key.nunique()} unique alleles)", ""]
@@ -231,6 +333,36 @@ def checks(tag, findlay_csv):
         L += [f"  with missing AF = training median: >= 0.5 {int((q >= 0.5).sum())}; Pearson {pearsonr(q, b.score_rna)[0]:.2f}; "
               f"AUC all {_auc(y, q)[0]:.3f} (paper 0.81); early {_auc(y[early], q[early])[0]:.3f} (paper 0.92)"]
     L += [""]
+    # BARD1 reproduction (Su & Brenner: Woo et al. 2025 SGE, 318 stop-gain SNVs, 98 no-NMD / 220 NMD-trigger,
+    # Pearson -0.57, AUC 0.84); RNA scores from MaveDB urn:mavedb:00001250-a-3 (rna_score), same truth rule
+    if bard1_csv and Path(bard1_csv).exists():
+        w = pd.read_csv(bard1_csv)
+        w["c"] = w.hgvs_nt.str.split(":").str[1]
+        d = j[(j.Gene == "BARD1") & (j.allele_kind == "SNV_stop")].drop_duplicates("key").copy()
+        d["c"] = d.hgvs_c.str.split(":").str[1]
+        d = d.merge(w[["c", "rna_score"]], on="c").dropna(subset=["rna_score", "nmd_trigger_probability"])
+        q, yb = d.nmd_trigger_probability, (d.rna_score < -1).astype(int)
+        L += ["BARD1 Woo reproduction (stop-gain SNVs with RNA score):",
+              f"  n {len(d)} (paper 318); NMD-trigger {int(yb.sum())} / no-NMD {int(len(yb) - yb.sum())} (paper 220 / 98); "
+              f"probability >= 0.5: {int((q >= 0.5).sum())}",
+              f"  Pearson {pearsonr(q, d.rna_score)[0]:.2f} (paper -0.57); AUC {_auc(yb, q)[0]:.3f} (paper 0.84)", ""]
+    # RNA readout in our own SGE datasets (master dataframe rna_score; stop-gain SNVs only carry it). Truth as in
+    # the paper: RNA score < -1 = NMD-triggered (the cutoff was set on the Findlay / Woo scale)
+    rna = []
+    for ch in pd.read_csv(MASTER, sep="\t", usecols=["Dataset", "hgvs_c", "rna_score"], chunksize=200_000,
+                          dtype={"hgvs_c": str}, low_memory=False):
+        rna.append(ch[ch.rna_score.notna()])
+    rna = pd.concat(rna).drop_duplicates(["Dataset", "hgvs_c"]).rename(columns={"Dataset": "ds_master"})
+    x = j[j.prednmd_status == "predicted"].assign(ds_master=lambda d: d.dataset.str.replace(SUFFIX, "", regex=False))
+    x = x.merge(rna, on=["ds_master", "hgvs_c"])
+    R = []
+    for ds, g in x.groupby("dataset_display"):
+        yr, pr_ = (g.rna_score < -1).astype(int), g.nmd_trigger_probability
+        R.append(dict(dataset=ds, n=len(g), kinds=",".join(sorted(g.allele_kind.unique())), nmd_trigger=int(yr.sum()),
+                      pearson=pearsonr(pr_, g.rna_score)[0] if len(g) > 4 else np.nan,
+                      auc_prednmd=_auc(yr, pr_)[0], auc_50nt=_auc(yr, 1 - g.escape_50)[0]))
+    L += ["RNA readout in our datasets (master rna_score; truth RNA score < -1):",
+          pd.DataFrame(R).round(3).to_string(index=False), ""]
     out = C.ANNOT / f"prednmd_{tag}_checks.txt"
     out.write_text("\n".join(L) + "\n")
     print("\n".join(L))
@@ -248,17 +380,34 @@ def main():
     b.add_argument("--features", required=True, help="predNMD <sample>.features.txt (from --output-features)")
     b.add_argument("--pred-af-median", help="with_predictions.txt of the AF = training-median rerun")
     b.add_argument("--features-af-median", help="features.txt of the AF = training-median rerun")
+    b.add_argument("--vcf", help="the VCF given to predNMD (maps its alleles back to our keys via ID)")
     b.add_argument("--tag", default=pd.Timestamp.today().strftime("%Y%m%d"))
+    d = sub.add_parser("add-af")
+    d.add_argument("--vep", required=True)
+    d.add_argument("--gnomad", required=True)
+    d.add_argument("--out", required=True)
+    e = sub.add_parser("merge-shifted")
+    e.add_argument("--base", required=True)
+    e.add_argument("--fallback", action="append", required=True, help="name=path, tried in order")
+    e.add_argument("--out", required=True)
     c = sub.add_parser("checks")
     c.add_argument("--tag", default=pd.Timestamp.today().strftime("%Y%m%d"))
     c.add_argument("--findlay", default=str(WORK / "validation/mavedb/findlay_00000097-0-2_scores.csv"))
+    c.add_argument("--bard1", default=str(WORK / "validation/mavedb/woo_bard1_00001250-a-3_scores.csv"))
     args = ap.parse_args()
     if args.cmd == "make-vcf":
         make_vcf(args.nmd_tag)
     elif args.cmd == "collect":
-        collect(args.pred, args.nmd_tag, args.tag, args.features, args.pred_af_median, args.features_af_median)
+        collect(args.pred, args.nmd_tag, args.tag, args.features, args.pred_af_median, args.features_af_median,
+                args.vcf)
+    elif args.cmd == "merge-shifted":
+        side = pd.read_csv(WORK / "input" / "ptv_rows_20261208.csv")
+        merge_shifted(args.base, [tuple(f.split("=", 1)) for f in args.fallback], args.out,
+                      set(side.tx.str.split(".").str[0]))
+    elif args.cmd == "add-af":
+        add_af(args.vep, args.gnomad, args.out)
     else:
-        checks(args.tag, args.findlay)
+        checks(args.tag, args.findlay, args.bard1)
 
 
 if __name__ == "__main__":
