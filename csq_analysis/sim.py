@@ -379,7 +379,12 @@ def _design_sy():
                       assayed variants), fixed (PTV)
         sy_mech       measured missense share g 0.1-1 x missense P/LP n 5-100 x mechanism-label error 0 / 10% x B/LB n;
                       M0 all P/LP, M1 matched P/LP only (both sides), M2 matched for pathogenic + all for benign
-                      evidence (from M1 and M0), M3 production unmixing (subtraction_grid)"""
+                      evidence (from M1 and M0), M3 production unmixing (subtraction_grid)
+        sy_mech_sep   as sy_mech (B/LB 60, no label error, P/LP 10 / 40) x separation kappa 2 / 3.5 / 5 x truth (clean,
+                      B/LB label noise 10%, hypomorphic intermediate class): how well unmixing (no labels) stands in
+                      for curated matched controls, incl. M3-vs-M2 agreement and each side's prior
+        sy_mech_ref   all-B/LB reference only (benign_method "benign"), n 3 / 6 / 20: the small-reference grid branch of
+                      subtraction_grid (< 10) vs subtraction"""
     out = []
     base = dict(kappa=3.5, pi_prot=dict(missense=0.09))
     for nb, ns, (tn, tr) in itertools.product(SY_W_NBLB, SY_W_NSYN, SY_W_TRUTH.items()):
@@ -416,6 +421,26 @@ def _design_sy():
         if err:
             over["mech_label_err"] = err
         out.append(dict(_cell("SY", "mid", **over), std=False, sy_arms=",".join(SY_M_ARMS), sx_block="sy_mech", sy_g=g, sy_nplp=npm, sy_err=err, sy_nblb=nb))
+    # unmixing (M3) as a proxy for curated matched controls (Ross 2026-12-09): where subtraction is known to be weak
+    # (poor separation) and where the small-reference grid branch is used (benign_method "benign", < 10 B/LB)
+    # truths where unmixing can go wrong: B/LB label noise (abnormal mass in the reference that subtraction removes
+    # from the P/LP), and a hypomorphic intermediate class (K = 3; intermediate P/LP count as matched)
+    sep_truth = {"clean": dict(), "blb_noise": dict(eta_b=0.1), "hypomorph": dict(hypomorph=True, nu=0.3)}
+    for kap, (tn, tr), g, npm in itertools.product((2.0, 3.5, 5.0), sep_truth.items(), (0.1, 0.3, 0.5, 1.0),
+                                                   (10, 40)):
+        if kap == 3.5 and tn == "clean":
+            continue                                   # = sy_mech (B/LB 60, no label error)
+        over = dict(base, kappa=kap, mis_mech=_mis_mech(g), n_plp=npm + 20,
+                    plp_mix=dict(synonymous=0.0, missense=npm / (npm + 20), PTV=20 / (npm + 20)), sy_mech=True,
+                    **_blb(60), **tr)
+        out.append(dict(_cell("SY", "mid", **over), std=False, sy_arms=",".join(SY_M_ARMS), sx_block="sy_mech_sep",
+                        sy_g=g, sy_nplp=npm, sy_err=0.0, sy_nblb=60, sy_kappa=kap, sy_truth=tn))
+    for nb, g, npm in itertools.product((3, 6, 20), (0.3, 0.5, 1.0), (10, 40)):
+        over = dict(base, mis_mech=_mis_mech(g), n_plp=npm + 20,
+                    plp_mix=dict(synonymous=0.0, missense=npm / (npm + 20), PTV=20 / (npm + 20)), sy_mech=True,
+                    n_blb=nb, blb_mix=dict(synonymous=0.0, missense=1.0, PTV=0.0), benign_method="benign")
+        out.append(dict(_cell("SY", "mid", **over), std=False, sy_arms=",".join(SY_M_ARMS), sx_block="sy_mech_ref",
+                        sy_g=g, sy_nplp=npm, sy_err=0.0, sy_nblb=nb))
     return out
 
 
@@ -777,6 +802,35 @@ def evaluate_mech(row, kept, mapping, c, rep, n_eval=10000):
             row[f"{p}__{k}__llr_mae_path"] = _mae(lr[kp], tl_m, "path")
         if kb in lr:
             row[f"{p}__{k}__llr_mae_ben"] = _mae(lr[kb], tl_b, "ben")
+    # priors behind each side's evidence: pathogenic side vs P(pathogenic, measured mechanism), benign side vs P(path)
+    def _f(v):
+        return float(v) if v is not None and np.isfinite(float(v)) else np.nan
+    row[f"{p}__true_pi"] = float(pi_b)
+    row[f"{p}__true_matched_share"] = float(matched.sum() / pth.sum()) if pth.any() else np.nan
+    if r0 is not None:
+        row[f"{p}__M0__prior"] = _f(r0.get("prior"))
+    if r1 is not None:
+        row[f"{p}__M1__prior_path"] = _f(r1.get("prior"))            # labels: matched P/LP vs the reference
+    if r3 is not None:
+        row[f"{p}__M3__prior"] = _f(r3.get("prior"))
+        row[f"{p}__M3__prior_path"] = _f(r3.get("pathomechanism_prior"))
+        row[f"{p}__M3__gamma_hat"] = _f(r3.get("PLP_frac_pathomechanism_measured"))
+        row[f"{p}__M3__estimator"] = str(r3.get("pathomechanism_estimator_used"))
+        row[f"{p}__M3__ref_n"] = _f(r3.get("pathomechanism_ref_n"))
+    # how well unmixing (M3, no labels) proxies curated matched controls (M2), pathogenic side
+    if "M3" in pts and "M2" in pts:
+        a, b = np.maximum(pts["M3"], 0), np.maximum(pts["M2"], 0)
+        row[f"{p}__M3vsM2__path_pts_same"] = float((a == b).mean())
+        row[f"{p}__M3vsM2__path_pts_mad"] = float(np.abs(a - b).mean())
+        row[f"{p}__M3vsM2__path_pts_above"] = float((a > b).mean())     # M3 gives more pathogenic points
+        row[f"{p}__M3vsM2__path_pts_below"] = float((a < b).mean())
+        row[f"{p}__M3vsM2__pathev_agree"] = float(((a > 0) == (b > 0)).mean())
+    if "M3_path" in lr and "M2_path" in lr:
+        sel = (lr["M3_path"] > 0) | (lr["M2_path"] > 0)
+        if sel.any():
+            d = lr["M3_path"][sel] - lr["M2_path"][sel]
+            row[f"{p}__M3vsM2__llr_path_mad"] = float(np.nanmean(np.abs(d)))
+            row[f"{p}__M3vsM2__llr_path_bias"] = float(np.nanmean(d))
 
 
 # ── standard refits ──────────────────────────────────────────────────────────────────────────────────────────────
