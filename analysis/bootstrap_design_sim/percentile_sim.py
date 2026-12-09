@@ -364,6 +364,38 @@ def evidence_metrics(est, ref):
         truth_determinate=float((ref != 0).mean()))
 
 
+LR_CAP = 8.0  # continuous points are clipped to the evidence scale (+-8)
+
+
+def reported_log_lr(lo, hi):
+    """The log LR+ production reports: the lower bound where it is above 0
+    (pathogenic evidence), else the upper bound where it is below 0 (benign
+    evidence), else 0 (the interval crosses 0)."""
+    lo, hi = np.asarray(lo, float), np.asarray(hi, float)
+    return np.where(lo > 0, lo, np.where(hi < 0, hi, 0.0))
+
+
+def lr_error_metrics(est_llr, true_llr, lc, cap=LR_CAP):
+    """Estimated vs true log LR+ on the same variants, in continuous points
+    (8 log LR / log c, clipped to +-cap; Ross 2026-12-09: match univariate
+    by LR error, not by the share of variants overstated, so crossing a
+    points threshold by a hair costs a hair). Two-sided, as evidence_metrics:
+    overstatement beyond the truth on the side the estimate claims (wrong
+    direction included), split by the estimate's direction; understatement
+    short of the truth on the truth's side, split by the truth's direction;
+    lr_abs = mean |est - truth|."""
+    e = np.clip(8 * np.asarray(est_llr, float) / lc, -cap, cap)
+    r = np.clip(8 * np.asarray(true_llr, float) / lc, -cap, cap)
+    op = np.where(e > 0, np.clip(e - np.maximum(r, 0), 0, None), 0.0)
+    ob = np.where(e < 0, np.clip(np.minimum(r, 0) - e, 0, None), 0.0)
+    up = np.where(r > 0, np.clip(r - np.maximum(e, 0), 0, None), 0.0)
+    ub = np.where(r < 0, np.clip(np.minimum(e, 0) - r, 0, None), 0.0)
+    return dict(lr_over=float((op + ob).mean()), lr_over_path=float(op.mean()), lr_over_ben=float(ob.mean()),
+                lr_under=float((up + ub).mean()), lr_under_path=float(up.mean()), lr_under_ben=float(ub.mean()),
+                lr_abs=float(np.abs(e - r).mean()), lr_mean_abs=float(np.abs(e).mean()),
+                lr_truth_mean_abs=float(np.abs(r).mean()))
+
+
 # ── MV fits ──────────────────────────────────────────────────────────────
 
 NAMES = ["Pathogenic/Likely Pathogenic", "Benign/Likely Benign", "gnomAD", "Synonymous"]
@@ -525,26 +557,83 @@ def mv_bootstrap_lr(ms, arm, K, B, Xe, restarts="gaussian"):
 
 # ── univariate reference ─────────────────────────────────────────────────
 
-def univariate_reference(data, c, B, R, lc, readouts=None, truth=None):
+UV_MODELS = {"gauss2": dict(K=2, force_gaussian=True),   # calibration-quality reference (Gaussian truth)
+             "skew3": dict(K=3, force_gaussian=False)}  # production univariate default (PipelineConfig components [3])
+
+
+def _uv_fit(ss, B, R, model):
+    """calibration_quality.run.fit_arm with the model's K and skew setting."""
+    from src.assay_calibration.fit_utils.fit import Fit
+    spec = UV_MODELS[model]
+    fitter = Fit(ss)
+    fits, seeds = [], []
+    for b in range(B):
+        try:
+            models, best, _ = fitter.run([spec["K"]], bootstrap=True, bootstrap_seed=b, num_fits=R, master_seed=0,
+                                         check_monotonic=True, force_gaussian=spec["force_gaussian"], core_limit=1,
+                                         verbose=False)
+            if best is None:
+                continue
+            fits.append({"fit": models[best]})
+            seeds.append(b)
+        except Exception:
+            continue
+    return fits, np.array(seeds, int)
+
+
+def _uv_calibrate(ss, fits, seeds, model, manual_prior):
+    """calibration_quality.run.calibrate with the model's K."""
+    import logging
+    from analysis.calibration_quality.run import POINTS
+    from src.assay_calibration.pipeline.config import PipelineConfig
+    from src.assay_calibration.pipeline.visualize import process_component_fits
+    K = UV_MODELS[model]["K"]
+    cfg = PipelineConfig(dataset_csv="", dataset_name="sim", output_dir="/tmp", components=[K],
+                         benign_method="avg", use_median_prior=True, use_2c_equation=False,
+                         point_values=POINTS, n_jobs=1, acmg_mapping_method="tavtigian", manual_prior=manual_prior)
+    lg = logging.getLogger("calqual")
+    lg.setLevel(logging.ERROR)
+    return process_component_fits(fits=fits, scoreset=ss, config=cfg, n_c=K, logger=lg, bootstrap_seeds=seeds)
+
+
+def univariate_reference(data, c, B, R, lc, readouts=None, truth=None, lr=False, model="gauss2"):
     """Each readout alone (or those in `readouts`), production univariate
     pipeline at p5/p95 and the true prior (c["pi"]); metrics vs that
     readout's own exact LR: truth(X_one_column, [j]) -> log LR+ (default the
-    Gaussian closed form, true_log_lr)."""
+    Gaussian closed form, true_log_lr). lr=True adds lr_error_metrics of the
+    reported log LR+ (bootstrap p5/p95 of the curves, calibration_quality
+    lr_bounds). model: UV_MODELS key (default gauss2, the original
+    reference; skew3 = production's univariate default, for skewed truths)."""
     truth = truth or (lambda X, dims: true_log_lr(X, c, dims=dims))
-    from analysis.calibration_quality.run import build_scoreset, calibrate, fit_arm, points_of
+    from analysis.calibration_quality.run import build_scoreset, calibrate, fit_arm, lr_bounds, points_of
     rows = []
     s, X = data["sample"], data["X"]
     for j in (range(c["D"]) if readouts is None else readouts):
         samples = [X[(s == k) & ~np.isnan(X[:, j]), j] for k in range(4)]
         ss, _ = build_scoreset(samples)
-        fits, seeds = fit_arm(ss, B, R)
-        cal = calibrate(ss, fits, seeds, manual_prior=c["pi"]) if fits else None
+        if model == "gauss2":
+            fits, seeds = fit_arm(ss, B, R)
+            cal = calibrate(ss, fits, seeds, manual_prior=c["pi"]) if fits else None
+        else:
+            fits, seeds = _uv_fit(ss, B, R, model)
+            cal = _uv_calibrate(ss, fits, seeds, model, c["pi"]) if fits else None
         for cls, Xe in data["eval"].items():
             o = ~np.isnan(Xe[:, j])
-            ref = points(*(2 * [truth(Xe[o][:, [j]], [j])]), lc)
+            t = truth(Xe[o][:, [j]], [j])
+            ref = points(*(2 * [t]), lc)
             est = points_of(cal, Xe[o, j]) if cal is not None else np.zeros(o.sum(), int)
-            rows.append(dict(method="univariate", readout=j, eval=cls, q=5.0, n_boot=len(fits),
-                             no_calibration=cal is None, **evidence_metrics(est, ref)))
+            row = dict(method="univariate", readout=j, eval=cls, q=5.0, n_boot=len(fits),
+                       no_calibration=cal is None, **evidence_metrics(est, ref))
+            if lr or model != "gauss2":
+                row["uv_model"] = model
+            if lr:
+                if cal is not None:
+                    lo, _, hi = lr_bounds(cal, Xe[o, j])
+                    e = reported_log_lr(lo, hi)
+                else:
+                    e = np.zeros(o.sum())
+                row.update(lr_error_metrics(e, t, lc))
+            rows.append(row)
     return rows
 
 

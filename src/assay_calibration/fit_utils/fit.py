@@ -60,6 +60,68 @@ def _unstandardize_component_params(component_params, mean, std):
     return unscaled
 
 
+def _standardize_component_params(component_params, mean, std):
+    """Inverse of _unstandardize_component_params: raw-unit (mu, Delta,
+    Gamma) -> the standardized space the EM runs in."""
+    mean = np.asarray(mean, dtype=float)
+    std = np.asarray(std, dtype=float)
+    out = []
+    for mu, Delta, Gamma in component_params:
+        mu = np.asarray(mu, dtype=float)
+        Delta = np.asarray(Delta, dtype=float)
+        Gamma = np.asarray(Gamma, dtype=float)
+        out.append(((mu - mean) / std, Delta / std if Delta.ndim == 1 else Delta / std[:, None],
+                    Gamma / np.outer(std, std)))
+    return out
+
+
+# ── Warm-start restart (EXPERIMENTAL, opt-in; LABEL-seq 2026-12-09) ──────
+# One extra restart per bootstrap that starts the EM from a given fit (e.g.
+# the full-data fit), so a bootstrap whose own restarts land in a different
+# optimum still has the full-data basin as a candidate. The components stay
+# free; held-out selection among all restarts is unchanged. Nothing calls
+# this unless asked.
+
+def warm_start_job(base_job, component_params, weights, fit_idx=None, tol_zero=1e-10):
+    """A restart job like ``base_job`` (one of a bootstrap's MV restart jobs,
+    shared rows already merged or not) that starts from ``component_params``
+    (raw units, nominal-q shaped as fits are returned) and per-sample
+    ``weights`` (S x K, the job's sample columns). The restart family follows
+    the start: all-zero Delta -> Gaussian restart (force_gaussian); zero
+    second Delta column -> q = 1; else the nominal q. fit_idx defaults to one
+    past the base job's. Standard (non-pool, non-staged) jobs only."""
+    import copy
+    if base_job.get("pool_cfg") is not None or base_job.get("kwargs", {}).get("init_strategy") == "staged":
+        raise ValueError("warm_start_job: standard (k-means, no component pool) jobs only")
+    job = copy.deepcopy({k: v for k, v in base_job.items()
+                         if not k.startswith(("train_", "val_"))})
+    job.update({k: v for k, v in base_job.items() if k.startswith(("train_", "val_"))})
+    kw = job["kwargs"]
+    W = np.asarray(weights, dtype=float)
+    K = len(component_params)
+    if W.shape[1] != K or K != job["num_components"]:
+        raise ValueError(f"warm_start_job: {K} components / weights {W.shape} for a K={job['num_components']} job")
+    D = [np.asarray(p[1], float).reshape(len(np.asarray(p[0])), -1) for p in component_params]
+    if all(np.abs(d).max() < tol_zero for d in D):
+        q, gauss = int(job.get("nominal_latent_q") or kw.get("latent_q", 2)), True
+    elif all(d.shape[1] < 2 or np.abs(d[:, 1:]).max() < tol_zero for d in D):
+        q, gauss = 1, False
+    else:
+        q, gauss = int(job.get("nominal_latent_q") or kw.get("latent_q", 2)), False
+    params = [(np.asarray(mu, float), d[:, :q] if not gauss else np.zeros((len(d), q)), np.asarray(G, float))
+              for (mu, _, G), d in zip(component_params, D)]
+    if kw.get("_scale_mean") is not None:
+        params = _standardize_component_params(params, kw["_scale_mean"], kw["_scale_std"])
+    W = np.clip(W, 1e-12, None)
+    W = W / W.sum(axis=1, keepdims=True)
+    kw.update(latent_q=q, force_gaussian=gauss, initial_params=params, initial_weights=W, lambdaIndex=0)
+    job["fit_idx"] = int(base_job["fit_idx"]) + 1 if fit_idx is None else int(fit_idx)
+    job["job_id"] = f"{base_job.get('job_id', 'job')}_warm"
+    job["init_method"] = "warm"
+    job["warm_start"] = {"family": "gaussian" if gauss else f"q{q}"}
+    return job
+
+
 # Sanity bound for _mv_fit_is_degenerate. Deliberately far above any
 # legitimate fitted value on standardized score dimensions (production TP53
 # fits post-magnitude-cap top out around row-norm ~4.5, confirmed directly

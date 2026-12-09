@@ -1,7 +1,8 @@
 {
- "doc": "LABEL-seq paper picks: one model per gene, read by mv_analysis/labelseq_paper.py. Per gene: run (key of runs), arm (kmeans_standard | staged_allassayed), K, and optionally q (pathogenic percentile of log LR+, default default_q), q_ben (benign percentile, default 100 - q), q_phenotype (phenotype evidence, default q), condition / config / dataset (override the default layout <run>/<arm>/labelseq/tau_0.1, <K>c_unc, <gene>_labelseq_mv). clinvar_release is checked against every condition's clinvar_release.txt. Changing one gene's pick reruns only that gene and the aggregates.",
+ "doc": "LABEL-seq paper picks: one model per gene, read by mv_analysis/labelseq_paper.py. Per gene: run (key of runs), arm (kmeans_standard | staged_allassayed), K, and optionally q (pathogenic percentile of log LR+, default default_q), q_ben (benign percentile, default 100 - q), q_phenotype (phenotype evidence, default q), condition / config / dataset (override the default layout <run>/<arm>/labelseq/tau_0.1, <K>c_unc, <gene>_labelseq_mv). pattern_weight_mode (top level or per gene; mv_analysis.pattern_weights mode, default global): the MV paper rule support0.1_loo_train since 2026-12-08 (Ross). clinvar_release is checked against every condition's clinvar_release.txt. Changing one gene's pick reruns only that gene and the aggregates.",
  "status": "PLACEHOLDER (2026-12-05): tier 1 models (Ross's 2026-12-02 picks) at q = 5 on ClinVar 2026 labels. Final picks wait for q* (percentile simulation) and the Dec 2026 run.",
  "clinvar_release": "2026",
+ "pattern_weight_mode": "support0.1_loo_train",
  "default_q": 5,
  "runs": {
   "tier1": "/data/ross/assay_calibration/labelseq/jobs_labelseq_tier1_200b_3f_120226",

@@ -1892,6 +1892,14 @@ def stage_paper_model(gene, spec, out_dir, workers=4):
     assay_datasets) and to the rows observed on them, and the univariate
     comparator is skipped.
 
+    Pattern weights: spec "pattern_weight_mode" (default "global", production)
+    names a mv_analysis.pattern_weights mode, e.g. the MV paper's
+    support0.1_loo_train; the process must run with MV_PATTERN_WEIGHT_MODE set
+    to it (checked). A _train mode re-estimates each fit's weights from that
+    fit's own training resample, recovered from the run's job pickles
+    (_pattern_train_rows); P/LP vs B/LB evidence only, since phenotype LRs keep
+    the global weights.
+
     Writes <out_dir>/<gene>.npz (per-fit log LR+ L, thresholds, points at
     q / q_ben and at 5 / 95, out-of-bag p5/p95 points of the controls, and per
     phenotype group of PHENOTYPE_SAMPLE_GROUPS its own L, thresholds, prior,
@@ -1919,11 +1927,18 @@ def stage_paper_model(gene, spec, out_dir, workers=4):
     roles = phenotype_roles("labelseq", gene)
     groups = sorted(roles, key=roles.get)
 
-    def _score(ms, aux):
+    pw_mode = spec.get("pattern_weight_mode", "global")
+    if config.PATTERN_WEIGHT_MODE != pw_mode:
+        raise RuntimeError(f"{gene}: run with MV_PATTERN_WEIGHT_MODE={pw_mode} (got {config.PATTERN_WEIGHT_MODE})")
+
+    def _score(ms, aux, train=None):
         with contextlib.redirect_stdout(io.StringIO()):
             an = build_gene_set_analysis(ms, gene, rj, dataset_name=dsn, gene_set="labelseq",
                                          auxiliary_pathogenic_indices=sorted(roles.values()) if aux else None)
             an.configs = [cfg]
+            if train is not None:  # each fit's training rows (pattern weights); else run() would ask config's provider
+                assert an.ms is ms
+                an.boot_train_rows = train
             with fast_results_json(rj):
                 an.run(partial_pattern_mode="trust_global", n_jobs=workers, **DEFAULT_RUN_KWARGS)
         r = an.results.get(cfg)
@@ -1942,7 +1957,10 @@ def stage_paper_model(gene, spec, out_dir, workers=4):
             observed = ~np.isnan(np.asarray(ms.scores, float)).all(axis=1)
             if not observed.all():
                 select_variants(ms, observed)
-    r = _score(ms_a, bool(roles))
+    train_a, train_s, pw_info = _pattern_train_rows(spec, ms_a, ms_s) if pw_mode != "global" else (None, None, {})
+    r = _score(ms_a, bool(roles), train_a)
+    if pw_info.get("n_seeds") is not None and pw_info["n_seeds"] < len(r["lr_matrix"]):
+        raise RuntimeError(f"{gene}: training rows for {pw_info['n_seeds']} fits, results have {len(r['lr_matrix'])}")
     ids = [str(v) for v in ms_a.kept_variants]
     pos = {v: i for i, v in enumerate(ids)}
     std_ids = [str(v) for v in ms_s.kept_variants]
@@ -1951,7 +1969,7 @@ def stage_paper_model(gene, spec, out_dir, workers=4):
     L = np.asarray(r["lr_matrix"], float)
     native = ms_a if spec["pool"] else ms_s
     if not spec["pool"]:  # the fit's own rows must score the same on the all-assayed rows
-        r_s = _score(ms_s, False)
+        r_s = _score(ms_s, False, train_s)
         assert np.allclose(np.asarray(r_s["lr_matrix"], float), L[:, take], equal_nan=True), \
             f"{gene}: standard fit scores its rows differently on the all-assayed rows"
         assert np.isclose(r_s["median_prior"], r["median_prior"]), f"{gene}: prior differs on the all-assayed rows"
@@ -2008,6 +2026,7 @@ def stage_paper_model(gene, spec, out_dir, workers=4):
                 n_boots=int(L.shape[0]), n_valid=int(r.get("n_valid", L.shape[0])), n_oob_rows=n_oob,
                 n_plp=int((eval_label == 1).sum()), n_blb=int((eval_label == 0).sum()),
                 median_prior=round(float(r["median_prior"]), 4), readouts=out["dims"].tolist(),
+                pattern_weight_mode=pw_mode, pattern_weights=pw_info,
                 groups={g: dict(role=roles[g], n=int(pm[g].sum()), prior=round(out[f"aux_prior__{g}"], 4)) for g in groups},
                 seconds=round(time.time() - t0, 1))
     (out_dir / f"{stem}.json").write_text(json.dumps(info, indent=1))
@@ -2015,6 +2034,44 @@ def stage_paper_model(gene, spec, out_dir, workers=4):
           f"P/LP {info['n_plp']} B/LB {info['n_blb']}, prior {info['median_prior']}, groups {list(info['groups'])} "
           f"[{info['seconds']}s]", flush=True)
     return info
+
+
+def _pattern_train_rows(spec, ms_a, ms_s):
+    """Each bootstrap fit's training rows for pattern-weight re-estimation, as
+    rows of ms_a (always scored) and of ms_s (scored for the standard-arm
+    check): {seed: {sample: rows, with repeats}} (pattern_weights.train_rows,
+    matched in the fit's own scoreset: ms_a for a pool fit, ms_s otherwise).
+    A standard fit's rows are mapped onto ms_a by variant id; ms_a's
+    all-assayed sample (after the fit's samples) gets none, so it keeps its
+    global weights. ({}, {}) when no row is partially measured (nothing is
+    re-estimated, e.g. single-readout refits); (None, None) for a mode that
+    re-estimates from all of a sample's rows."""
+    from mv_analysis.pattern_weights import MODES, train_rows
+    mode = spec["pattern_weight_mode"]
+    obs = ~np.isnan(np.asarray(ms_a.scores, float))
+    n_partial = int((obs.any(axis=1) & ~obs.all(axis=1)).sum())
+    info = dict(mode=mode, n_partial_rows=n_partial)
+    if (MODES[mode] or {}).get("MV_MARGINAL_WEIGHT_TRAIN") != "1":
+        return None, None, info
+    if not n_partial:
+        return {}, {}, info
+    native = ms_a if spec["pool"] else ms_s
+    with contextlib.redirect_stdout(io.StringIO()):
+        rows, _, miss = train_rows(spec["condition"], spec["dataset"], native)
+    if miss:
+        raise RuntimeError(f"{spec['gene']}: {miss} training rows not matched to the scoreset")
+    info.update(n_seeds=len(rows), unmatched=int(miss))
+    if spec["pool"]:
+        return rows, None, info
+    names_a = [str(n) for n in getattr(ms_a, "_sample_names", ms_a.sample_names)]
+    names_s = [str(n) for n in getattr(ms_s, "_sample_names", ms_s.sample_names)]
+    S_a, S_s = np.asarray(ms_a.sample_assignments).shape[1], np.asarray(ms_s.sample_assignments).shape[1]
+    assert names_a[:len(names_s)] == names_s and S_a >= S_s, f"{spec['gene']}: samples {names_s} vs {names_a}"
+    pos = {str(v): i for i, v in enumerate(ms_a.kept_variants)}
+    take = np.array([pos[str(v)] for v in ms_s.kept_variants])
+    rows_a = {seed: {**{s: take[v] for s, v in r.items()}, **{s: np.zeros(0, int) for s in range(S_s, S_a)}}
+              for seed, r in rows.items()}
+    return rows_a, rows, info
 
 
 def main():

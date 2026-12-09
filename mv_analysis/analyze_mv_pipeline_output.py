@@ -857,6 +857,8 @@ def run_component_selection():
                      n_boot_3=len(ll.get("3c_unc", [])), n_boot_4=len(ll.get("4c_unc", [])),
                      heldout_ll_diff_4m3=float(np.median(paired)) if paired else np.nan,
                      frac_boots_4_better=float(np.mean(np.asarray(paired) > 0)) if paired else np.nan)
+            for c, v in ll.items():  # every fitted K (v2 picks are K3-K8), as k below
+                r[f"n_boot_{str(c)[0]}"] = len(v)
             for _, x in g.iterrows():
                 k = str(x["config"])[0]
                 r[f"mcc_{k}"] = x["mcc"]
@@ -1608,19 +1610,38 @@ def _pathogenic_factors():
     if cache.exists():
         return json.loads(cache.read_text())
     cond_f = fits / "conditions.json"
-    source = json.loads(cond_f.read_text())["dataset_source"] if cond_f.exists() else None
-    jobs_dir = fits.parent / "jobs" if cond_f.exists() else fits / "jobs"
+    # {condition dir: data sets taken from it}; a merged paper root lists each
+    # data set's source condition, whose job files sit in a jobs/ dir above it
+    if cond_f.exists():
+        by_cond = {}
+        for name, c in json.loads(cond_f.read_text())["dataset_source"].items():
+            by_cond.setdefault(c, set()).add(name)
+    else:
+        by_cond = {str(fits): None}
     out = {}
-    for f in sorted(jobs_dir.glob("array_*.pkl")):
-        with open(f, "rb") as fh:
-            jobs = pickle.load(fh)
-        for j in jobs if isinstance(jobs, list) else []:
-            name = j.get("dataset_name")
-            if name in out or (source is not None and source.get(name) != j.get("condition")):
-                continue
-            out[name] = float(j.get("pathogenic_factor") or 1.0)
-            if j.get("pathogenic_share") is not None:
-                out["__tau__"] = max(out.get("__tau__", 0.0), float(j["pathogenic_share"]))
+    for c, names in by_cond.items():
+        c = Path(c).resolve()
+        for anc in [c, *list(c.parents)[:7]]:  # combined bundles keep jobs/ 6 levels up
+            if (anc / "jobs").is_dir() and any((anc / "jobs").glob("array_*.pkl")):
+                jobs_dir, rel = anc / "jobs", c.relative_to(anc).as_posix()
+                break
+        else:
+            print(f"  pathogenic factors: no job files above {c}")
+            continue
+        for f in sorted(jobs_dir.glob("array_*.pkl")):
+            with open(f, "rb") as fh:
+                jobs = pickle.load(fh)
+            for j in jobs if isinstance(jobs, list) else []:
+                name = j.get("dataset_name")
+                if name in out or (names is not None and name not in names) \
+                        or (rel != "." and j.get("condition") not in (None, rel)):
+                    continue
+                out[name] = float(j.get("pathogenic_factor") or 1.0)
+                if j.get("pathogenic_share") is not None:
+                    out["__tau__"] = max(out.get("__tau__", 0.0), float(j["pathogenic_share"]))
+    missing = sorted(set().union(*[n for n in by_cond.values() if n]) - set(out)) if cond_f.exists() else []
+    if missing:
+        print(f"  pathogenic factors: no job file for {missing}")
     cache.write_text(json.dumps(out, indent=1))
     return out
 
@@ -1860,6 +1881,11 @@ def run_manuscript(ret_counts=None, ret_ev=None, strict=None):
     REG.num("MethPathPercentile", RUN_KWARGS["path_percentile"], kind="method", source="RUN_KWARGS")
     REG.num("MethFallbackMinPoints", report.UV_FALLBACK_MIN_POINTS, kind="method", source="report.UV_FALLBACK_MIN_POINTS")
     REG.num("MethBenPercentile", 100 - RUN_KWARGS["path_percentile"], kind="method", source="RUN_KWARGS")
+    from mv_analysis.pattern_weights import MODES as _PW_MODES
+    _pw = _PW_MODES[config.PAPER_PATTERN_WEIGHT_MODE] or {}
+    if _pw.get("MV_MARGINAL_WEIGHT_RULE") == "support":
+        REG.num("MethPatternSupportPct", round(100 * float(_pw["MV_MARGINAL_WEIGHT_THRESH"])), kind="method",
+                source=f"config.PAPER_PATTERN_WEIGHT_MODE = {config.PAPER_PATTERN_WEIGHT_MODE}")
 
     # -- dimensions ----------------------------------------------------------
     def _ndim(key):
@@ -2366,7 +2392,9 @@ def run_manuscript(ret_counts=None, ret_ev=None, strict=None):
             REG.num(f"ResTPFiftyThreeVal{nm}RPVVariants", m["rpv_variants"], source=f"{fv.name}: m_{key}")
             if "intermediate" in m:
                 scale = 1 if key == "som" else 100
-                REG.num(f"ResTPFiftyThreeVal{nm}Int", scale * m["intermediate"], fmt=".0f", source=f"{fv.name}: m_{key}")
+                if m["int_variants"]:  # undefined where no intermediate variant has this measure (de novo)
+                    REG.num(f"ResTPFiftyThreeVal{nm}Int", scale * m["intermediate"], fmt=".0f",
+                            source=f"{fv.name}: m_{key}")
                 REG.num(f"ResTPFiftyThreeVal{nm}IntVariants", m["int_variants"], source=f"{fv.name}: m_{key}")
                 for tag_, col_ in (("PIntVsBen", "p_int_vs_benign_holm"), ("PIntVsRPV", "p_int_vs_rpv_holm")):
                     if np.isfinite(m[col_]):  # NaN where the intermediate class has no data for this measure
@@ -2785,7 +2813,8 @@ _SRC = _ROOT / "src" / "assay_calibration"
 _CORE_CODE = [_SRC / "multivariate_analysis" / "mv_calibration.py",
               _SRC / "multivariate_analysis" / "gene_set_analysis.py",
               _ROOT / "mv_analysis" / "config.py", _ROOT / "mv_analysis" / "report.py",
-              _ROOT / "mv_analysis" / "mv_cockpit.py"]  # paper_models.py acts through the merged root
+              _ROOT / "mv_analysis" / "mv_cockpit.py",
+              _ROOT / "mv_analysis" / "pattern_weights.py"]  # paper_models.py acts through the merged root
 
 
 def _invalidate_changed_models(old, new, fits_dir):
@@ -2815,7 +2844,9 @@ def paper_pipeline_main(argv=None):
     fits = Path(config.PAPER_FITS_DIR)
     rj = fits / "bootstrap_results.json.gz"
     pknn = fits / "pknn"
-    env = {"MV_PAPER_FITS_DIR": str(fits)}
+    # every stage scores with the paper's pattern-weight rule (config.PAPER_PATTERN_WEIGHT_MODE)
+    pw = config.PAPER_PATTERN_WEIGHT_MODE
+    env = {"MV_PAPER_FITS_DIR": str(fits), "MV_PATTERN_WEIGHT_MODE": pw}
     gen = Path(config.MANUSCRIPT_GENERATED_DIR)
     me = Path(__file__)
 
@@ -2851,7 +2882,8 @@ def paper_pipeline_main(argv=None):
     fn = lambda *names: [globals()[n] for n in names]  # section functions (hashed by source)
     cache = Path(config.PAPER_FIGURES_DIR) / ".cache"
     S = lambda name, code, **kw: Stage(name, run=_section(name, kw.pop("clear", ())), deps=kw.pop("deps", ["merge"]),
-                                       inputs=[rj], code=_CORE_CODE + code, **kw)
+                                       inputs=[rj], code=_CORE_CODE + code,
+                                       params=[f"pattern_weights={pw}"] + kw.pop("params", []), **kw)
     stages = [
         Stage("merge", run=_merge, code=[me.parent / "paper_models.py"],
               inputs=lambda: [pm.PICKS] + [(r, "**/tau_0.1/bootstrap_results.json.gz")
@@ -2888,7 +2920,7 @@ def paper_pipeline_main(argv=None):
         Stage("manuscript", run=_section("manuscript"), inputs=[rj, Path(config.MANUSCRIPT_MAIN_TEX),
                                                                  Path(config.MANUSCRIPT_SUPP_TEX)],
               code=_CORE_CODE + fn("run_manuscript", "_write_performance_tables", "_register_revision_macros")
-              + [me.parent / "paper_models.py"],
+              + [me.parent / "paper_models.py"], params=[f"pattern_weights={pw}"],
               deps=["merge", "results-tables", "scatter", "predictor-individual", "confusion", "tp53",
                     "vus-points-by-panel", "predictor-baselines", "production-oob", "readout-split",
                     "variant-tables", "pknn-compare", "strength", "component-selection", "dependence",

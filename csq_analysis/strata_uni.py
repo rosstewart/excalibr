@@ -225,10 +225,16 @@ class UniStrata:
         return M
 
 
-def build(dataset, rows, min_stratum=5, proxy_af=PROXY_AF):
-    """Strata of one dataset's rows (csq_analysis.annotate rows). Rows in no sample are not fitted (-1)."""
+def build(dataset, rows, min_stratum=5, proxy_af=PROXY_AF, unlabeled=False):
+    """Strata of one dataset's rows (csq_analysis.annotate rows). Rows in no sample are not fitted (-1), unless
+    unlabeled=True (all-assayed pilot, Ross 2026-12-09): then every row with a finite score is fitted, the unlabeled
+    ones in their own strata keyed like the rest ("assayed|<consequence>[|splice]"). They enter no composite (except
+    the population composite of g_all_rows arms, which already took every assayed row as its points), so they only
+    shape the shared components. Default False: layouts identical to before."""
     r = row_features(rows, proxy_af).reset_index(drop=True)
     in_sample = (r.plp | r.blb | r["pop"] | r.syn).to_numpy()
+    if unlabeled:
+        in_sample = in_sample | np.isfinite(r.score.to_numpy(float))
     ks = keys(r)
     uniq = sorted({k for k, s in zip(ks, in_sample) if s}, key=lambda k: (k[:4][::-1], k[4:]))
     index = {k: i for i, k in enumerate(uniq)}

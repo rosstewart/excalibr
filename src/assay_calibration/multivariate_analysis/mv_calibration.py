@@ -1679,6 +1679,22 @@ class MVCalibrationAnalysis:
                 f"partial_pattern_mode must be one of {_PARTIAL_PATTERN_MODES}, "
                 f"got {partial_pattern_mode!r}"
             )
+        # Paper scoring rule (Ross 2026-12-08): MV_PATTERN_WEIGHT_MODE, set by
+        # the paper pipeline and expanded into its MV_MARGINAL_WEIGHT_* knobs by
+        # mv_analysis.config (the bootstrap workers read those), turns pattern
+        # weight re-estimation on for every caller, whatever it passed. With
+        # MV_MARGINAL_WEIGHT_TRAIN=1 each fit's training rows come from
+        # MV_TRAIN_ROWS_PROVIDER ("module:function", called with the analysis).
+        if os.environ.get("MV_PATTERN_WEIGHT_MODE", "global") != "global":
+            if "MV_MARGINAL_WEIGHT_ITERS" not in os.environ:
+                raise RuntimeError("MV_PATTERN_WEIGHT_MODE is set but its MV_MARGINAL_WEIGHT_* knobs are not; "
+                                   "import mv_analysis.config before creating the analysis")
+            reestimate_marginal_weights = True
+            if (os.environ.get("MV_MARGINAL_WEIGHT_TRAIN") == "1"
+                    and getattr(self, "boot_train_rows", None) is None):
+                import importlib
+                _mod, _fn = os.environ["MV_TRAIN_ROWS_PROVIDER"].split(":")
+                self.boot_train_rows = getattr(importlib.import_module(_mod), _fn)(self)
         self.pathomechanism_method = pathomechanism_method
         ben_percentile = 100 - path_percentile
         _aux_path_pct = aux_path_percentile if aux_path_percentile is not None else path_percentile

@@ -287,8 +287,17 @@ def _extra_rows(m, ms):
         # a protein change can come from several nucleotide variants: assays
         # at the protein level average them (keeping every measured variant
         # can add some) and REVEL scores each, so a few shared variants
-        # differ; the scale must be the same
-        assert ok.mean() >= 0.9, f"{m['key']}: {(~ok).sum()}/{len(ok)} shared variants score differently"
+        # differ (v2 BRCA1 combined: 56/555, all Findlay, r = 0.995; v2 BRCA1
+        # predictors: REVEL 68/2114, r = 0.975 from one 0.59 gap). The scale
+        # must be the same: another scale changes nearly every value, so each
+        # readout's shared values must mostly agree exactly, or else correlate
+        for d in range(a.shape[1]):
+            both_ = ~np.isnan(a[:, d]) & ~np.isnan(b[:, d])
+            if both_.sum() > 2 and np.std(b[both_, d]) > 0:
+                agree = float(same[both_, d].mean())
+                r = float(np.corrcoef(a[both_, d], b[both_, d])[0, 1])
+                assert agree >= 0.5 or r >= 0.98, \
+                    f"{m['key']}: {names[d]} shared variants on another scale ({agree:.0%} agree, r = {r:.3f})"
         if not ok.all():
             print(f"  {m['key']}: {(~ok).sum()}/{len(ok)} model variants average further nucleotide variants "
                   "when all are kept (model values reported)")
@@ -325,7 +334,8 @@ def _score_extended(ms, m, cache_dir=None):
     if cache_dir is not None:
         st = Path(rj).stat()
         h = hashlib.md5(json.dumps([str(Path(rj).resolve()), st.st_size, st.st_mtime, m["dataset_name"],
-                                    m["config"], [str(v) for v in ms.kept_variants]]).encode())
+                                    m["config"], os.environ.get("MV_PATTERN_WEIGHT_MODE", "global"),
+                                    [str(v) for v in ms.kept_variants]]).encode())
         h.update(np.ascontiguousarray(np.asarray(ms.scores, float)).tobytes())
         f = Path(cache_dir) / f"extended_{h.hexdigest()}.npz"
         if f.exists():
@@ -396,7 +406,8 @@ def model_columns(key, meta, extra=False):
     ids_x, X_x = _extra_rows(m, ms)
     if len(ids_x):
         ms = _ExtendedMS(ms, ids_x, X_x)
-        L_all, pts_all = _score_extended(ms, m, cache_dir=OOB_DIR / key)
+        # cached beside, not inside, production_oob's outputs (the pipeline digests that folder)
+        L_all, pts_all = _score_extended(ms, m, cache_dir=OOB_DIR.parent / "variant_tables_cache" / key)
         n = len(variants)
         assert np.allclose(L_all[:, :n], L, equal_nan=True), f"{key}: extended scoring changes the model's LRs"
         assert np.array_equal(np.nan_to_num(pts_all[:n]), np.nan_to_num(points)), f"{key}: extended scoring changes points"

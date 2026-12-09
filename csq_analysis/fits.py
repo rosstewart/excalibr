@@ -37,7 +37,55 @@ FIT_CONFIGS = {
     "S2n5_m1": dict(min_stratum=1, scheme="groups", n_min=5),
     "S2n10_m1": dict(min_stratum=1, scheme="groups", n_min=10),
 }
+# all-assayed pilot (Ross 2026-12-09): unlabeled assayed rows as extra strata (unlabeled=True), optionally capped
+# (aux_lambda: the capped group's total M-step pull = lambda x the full-weight group's row count, never upweighted;
+# aux_full: which rows keep full weight, "cg" = clinical (P/LP or B/LB) + gnomAD, "c" = clinical only (gnomAD-only and
+# synonymous rows capped with the unlabeled), "cgs" = clinical + gnomAD + synonymous; everything else is capped), and
+# extra components (k_plus: K = production K + k_plus).
+AUX_FULL = {"cg": ("plp", "blb", "pop"), "c": ("plp", "blb"), "cgs": ("plp", "blb", "pop", "syn")}
+for _kp in (0, 1, 2):
+    _ks = f"_Kp{_kp}" if _kp else ""
+    if _kp:
+        FIT_CONFIGS[f"S1_m5{_ks}"] = dict(min_stratum=5, k_plus=_kp)
+    FIT_CONFIGS[f"S1_m5_U{_ks}"] = dict(min_stratum=5, unlabeled=True, k_plus=_kp)
+    for _full in AUX_FULL:
+        for _lam in (0.5, 1.0):
+            FIT_CONFIGS[f"S1_m5_U{_full}{int(_lam * 100)}{_ks}"] = dict(min_stratum=5, unlabeled=True, k_plus=_kp,
+                                                                     aux_lambda=_lam, aux_full=_full)
 ROWS_FILE = "rows.pkl"
+
+
+def fit_k(ds, cfg_name):
+    """Number of components of a fit configuration on a dataset: production K + the config's k_plus."""
+    from csq_analysis import config as C
+    return C.dataset_k(ds)[0] + int(FIT_CONFIGS.get(cfg_name, {}).get("k_plus", 0))
+
+
+def aux_weights(us, cfg):
+    """sample_proportions over strata for a capped all-assayed config (None if uncapped): full-weight strata keep
+    p_s = n_s; capped strata get p_s = f n_s with f = min(1, lambda N_full / N_capped). With anchor_weight_scale the
+    capped rows keep per-row weight 1 and full-weight rows get 1 / f (only the ratio matters for the component
+    means; the ridge / low-mass guards then see the full-weight rows' count inflated by 1 / f)."""
+    lam = cfg.get("aux_lambda")
+    if lam is None:
+        return None
+    cols = AUX_FULL[cfg["aux_full"]]
+    r = us.rows[us.fitted]
+    full_row = r[list(cols)].any(axis=1).to_numpy()
+    st = us.stratum[us.fitted]
+    S = len(us.names)
+    full = np.zeros(S, bool)
+    for c in range(S):
+        v = full_row[st == c]
+        if len(v) and v.any() != v.all():
+            raise ValueError(f"stratum {us.names[c]} mixes full-weight and capped rows")
+        full[c] = bool(len(v) and v.all())
+    n = np.asarray(us.counts, float)
+    n_full, n_cap = n[full].sum(), n[~full].sum()
+    f = 1.0 if n_cap == 0 else min(1.0, lam * n_full / n_cap)
+    p = np.where(full, n, f * n)
+    return dict(sample_proportions=p.tolist(), anchor_weight_scale=True, weighted_val_ll=True), dict(
+        f=f, n_full=int(n_full), n_capped=int(n_cap), full_strata=[us.names[c] for c in range(S) if full[c]])
 
 
 def label(cfg, R, sub=None):
@@ -77,8 +125,11 @@ def layout(out_dir, ds, cfg, sub=None):
 def layout_rows(ds, rows, cfg):
     """layout() on rows already in memory (csq_analysis.annotate format; also csq_analysis.sim replicates)."""
     from csq_analysis import strata_uni as U
-    us = U.build(ds, rows, min_stratum=cfg["min_stratum"])
+    us = U.build(ds, rows, min_stratum=cfg["min_stratum"], unlabeled=bool(cfg.get("unlabeled", False)))
     kw = {}
+    aw = aux_weights(us, cfg)
+    if aw is not None:
+        kw.update(aw[0])
     scheme = cfg.get("scheme")
     fitted = us.fitted
     if scheme == "composite":
@@ -91,9 +142,13 @@ def layout_rows(ds, rows, cfg):
     return us, kw
 
 
-def _strata_meta(us):
-    return dict(dataset=us.dataset, names=us.names, counts=us.counts.tolist(), merges=us.merges,
-                fitted_variant_ids=us.rows.variant_id[us.fitted].tolist())
+def _strata_meta(us, cfg=None):
+    d = dict(dataset=us.dataset, names=us.names, counts=us.counts.tolist(), merges=us.merges,
+             fitted_variant_ids=us.rows.variant_id[us.fitted].tolist())
+    aw = aux_weights(us, cfg) if cfg else None
+    if aw is not None:
+        d["aux_weights"] = dict(aw[1], sample_proportions=aw[0]["sample_proportions"])
+    return d
 
 
 def make(out_dir, configs, B, R, datasets=None, per_task=10, rows_src=None, subs=None):
@@ -109,7 +164,7 @@ def make(out_dir, configs, B, R, datasets=None, per_task=10, rows_src=None, subs
         if cfg not in FIT_CONFIGS:
             raise ValueError(f"unknown fit config {cfg}")
         for ds in dss:
-            K, _ = C.dataset_k(ds)
+            K = fit_k(ds, cfg)
             for sub in (subs or [None]):
                 for s0 in range(0, B, per_task):
                     t = dict(config=cfg, label=label(cfg, R, sub), dataset=ds, K=K,
@@ -138,7 +193,7 @@ def _run_one(out_dir, t):
     meta = out / "strata" / lab / f"{ds}.json"
     if not meta.exists():
         meta.parent.mkdir(parents=True, exist_ok=True)
-        meta.write_text(json.dumps(_strata_meta(us)))
+        meta.write_text(json.dumps(_strata_meta(us, FIT_CONFIGS[cfgname])))
     rec = fit_records(us, kw, K, seeds, int(t["R"]), ds, cfgname)
     f.parent.mkdir(parents=True, exist_ok=True)
     tmp = f.with_name(f.name + ".tmp")

@@ -204,6 +204,23 @@ PAPER_RESULTS_JSON = _env("MV_PAPER_RESULTS_JSON", f"{PAPER_FITS_DIR}/bootstrap_
 from mv_analysis.paper_models import load_merged_models as _load_merged_models  # noqa: E402
 PAPER_MODELS = _load_merged_models(PAPER_FITS_DIR)
 
+# Pattern-specific sample weights for partially measured variants (Ross
+# 2026-12-08): the paper scores with support0.1_loo_train, i.e. each bootstrap
+# fit re-estimates a sample's weights for an observation pattern from its own
+# training rows when < 10% of them are measured on the pattern, scoring each
+# row with weights estimated without it (mv_analysis/pattern_weights.py, sim:
+# analysis/bootstrap_design_sim/pattern_weight_sim.py). The paper pipeline sets
+# MV_PATTERN_WEIGHT_MODE=PAPER_PATTERN_WEIGHT_MODE for every stage; unset
+# (or "global") keeps production's one weight vector per sample. Expanded here
+# into the MV_MARGINAL_WEIGHT_* knobs before any worker pool starts, since the
+# bootstrap workers read them from the environment.
+PAPER_PATTERN_WEIGHT_MODE = "support0.1_loo_train"
+PATTERN_WEIGHT_MODE = _env("MV_PATTERN_WEIGHT_MODE", "global")
+if PATTERN_WEIGHT_MODE != "global":
+    from mv_analysis.pattern_weights import MODES as _PW_MODES  # noqa: E402
+    os.environ.update(_PW_MODES[PATTERN_WEIGHT_MODE])
+    os.environ.setdefault("MV_TRAIN_ROWS_PROVIDER", "mv_analysis.pattern_weights:provide_train_rows")
+
 # A run whose predictor readouts were fit on transformed scores (hpc/prepare.py
 # --predictor-transform) carries a predictor_transform.txt marker: rebuild the
 # scores on that same scale, or every predictor LR would be evaluated off-scale.

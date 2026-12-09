@@ -198,6 +198,8 @@ def _one(fit_dir, cfgname, ds, arms, mappings, n_jobs, oob=False):
     us, kw = layout(fit_dir, ds, FIT_CONFIGS[config_of(cfgname)], sub_of(cfgname))
     assert us.names == meta["names"], f"{ds}/{cfgname}: strata changed since the fits were made"
     st = production_settings(ds)
+    from csq_analysis.fits import fit_k
+    st["K"] = fit_k(ds, config_of(cfgname))     # production K + the config's k_plus (all-assayed pilot)
     # arms whose prior is fixed at another arm's prior run after it
     todo.sort(key=lambda am: bool(U.arm_options(am[0]).get("manual_prior_from")))
     for a, m in todo:

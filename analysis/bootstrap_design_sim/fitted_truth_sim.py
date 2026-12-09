@@ -49,6 +49,8 @@ percentile_sim.analyze reads the results unchanged.
     MODULE=fitted_truth_sim bash hpc/submit_percentile_sim.sh <out_dir>      # cluster (or: run <out_dir> --index i --workers 16)
     python -m analysis.bootstrap_design_sim.fitted_truth_sim collect <out_dir>   # scores MV chunks, writes results.csv
     python -m analysis.bootstrap_design_sim.percentile_sim analyze <out_dir>     # q*, arm contrast (as the synthetic grid)
+    python -m analysis.bootstrap_design_sim.fitted_truth_sim lr-score <out_dir> --workers 16   # LR-error rows (2026-12-09)
+    python -m analysis.bootstrap_design_sim.fitted_truth_sim lr-analyze <out_dir> [--tol 0.25]  # q* matched to univariate LR error
 """
 from __future__ import annotations
 
@@ -511,6 +513,166 @@ def collect(out_dir):
     return df
 
 
+# ── LR-error rule (Ross 2026-12-09) ──────────────────────────────────────
+# The overstatement-rate target (share of variants with more points than the
+# truth) is too strict. Instead, match univariate ExCALIBR by the size of the
+# LR error: per model, the most lenient q whose mean overstatement in
+# continuous points (percentile_sim.lr_error_metrics) is about the
+# univariate reference's on the same draws. MV parts are rescored from the
+# stored per-bootstrap log LR+ (chunks/), at any q and with separate
+# pathogenic / benign percentiles; univariate parts are refitted locally
+# (seconds each) because their runs/ rows hold points only.
+
+LR_GRID = (2.5, 5, 7.5, 10, 15, 20, 25, 30, 35, 40, 45, 50)
+# Univariate references refitted for the LR rule: the bundle's (gauss2: 2 Gaussian components, as the
+# calibration-quality sims) and production's univariate default (skew3: 3 skew-normal components). The
+# truths are skewed and can have 3 modes on one readout (SOS1 readout 2: gnomAD low tail, benign bulk,
+# P/LP above), where gauss2 gives no evidence at all and so is no target.
+LR_UV_MODELS = ("gauss2", "skew3")
+
+
+def _lr_mv_rows(t, tr, z):
+    data, Xe, cls = _eval(tr, t["rep"])
+    lc = _lc(tr)
+    true = truth_log_lr(tr, Xe)
+    L = z["L"]
+    arm, K = t["part"].rsplit("_K", 1)
+    out = []
+    for q in LR_GRID:
+        lo, hi = np.nanpercentile(L, q, 0), np.nanpercentile(L, 100 - q, 0)
+        e = P.reported_log_lr(lo, hi)
+        for k in data["eval"]:
+            m = cls == k
+            out.append(dict(method="mv", arm=arm, K=int(K), q=q, eval=k, n_boot=len(L),
+                            **P.lr_error_metrics(e[m], true[m], lc)))
+    return out
+
+
+def _lr_uv_rows(out_dir, t):
+    warnings.filterwarnings("ignore")
+    tr = get_truth(str(out_dir), t["gene"], *t["truth"])
+    data, _, _ = _eval(tr, t["rep"])
+    j = int(t["part"].rsplit("_r", 1)[1])
+
+    def marg(X1, dims):
+        Xf = np.full((len(X1), tr["D"]), np.nan)
+        Xf[:, dims] = X1
+        return truth_log_lr(tr, Xf)
+
+    return [r for m in LR_UV_MODELS for r in
+            P.univariate_reference(data, cell_of(tr), t["B"], t["R"], _lc(tr), readouts=[j], truth=marg, lr=True,
+                                   model=m)]
+
+
+def _lr_tag(rows, t, tr):
+    for r in rows:
+        r.update(cell_id=tr["id"], gene=tr["gene"].upper(), rep=int(t["rep"]), truth_run=tr["run"],
+                 truth_arm=ARM_OF[tr["arm"]], truth_K=tr["K"], D=tr["D"])
+    return rows
+
+
+def _lr_one(out_dir, t, files=None):
+    out = Path(out_dir)
+    tid = _part_id(t) if files else _task_id(t)
+    f = out / "lr_runs" / f"{tid}.csv"
+    if f.exists():
+        return
+    for v in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        os.environ.setdefault(v, "1")
+    tr = get_truth(str(out), t["gene"], *t["truth"])
+    if files:
+        zs = [dict(np.load(x)) for x in files]
+        rows = _lr_mv_rows(t, tr, {k: np.concatenate([q[k] for q in zs]) for k in zs[0]})
+    else:
+        rows = _lr_uv_rows(out, t)
+    tmp = f.with_suffix(".tmp")
+    pd.DataFrame(_lr_tag(rows, t, tr)).to_csv(tmp, index=False)
+    os.replace(tmp, f)
+
+
+def lr_score(out_dir, workers=1):
+    """LR-error rows for every complete MV part and every univariate part ->
+    lr_results.csv (lr_runs/ caches each part)."""
+    from joblib import Parallel, delayed
+    out = Path(out_dir)
+    (out / "lr_runs").mkdir(exist_ok=True)
+    tasks = json.loads((out / "tasks.json").read_text())
+    parts, jobs = {}, []
+    for t in tasks:
+        if t.get("kind") == "mv":
+            parts.setdefault(_part_id(t), []).append(t)
+        else:
+            jobs.append((t, None))
+    missing = 0
+    for pid, ts in sorted(parts.items()):
+        files = [out / "chunks" / f"{_task_id(t)}.npz" for t in sorted(ts, key=lambda t: t["b0"])]
+        if all(x.exists() for x in files):
+            jobs.append((ts[0], files))
+        else:
+            missing += 1
+    from analysis.bootstrap_design_sim import fitted_truth_sim as F
+    Parallel(n_jobs=workers, verbose=5)(delayed(F._lr_one)(str(out), t, fl) for t, fl in jobs)
+    df = pd.concat([pd.read_csv(f) for f in sorted((out / "lr_runs").glob("*.csv"))], ignore_index=True)
+    df.to_csv(out / "lr_results.csv", index=False)
+    print(f"{len(jobs)} parts scored ({missing} MV parts still missing chunks) -> {out / 'lr_results.csv'}")
+    return df
+
+
+def lr_analyze(out_dir, tol=0.25, eval_cls=None, uv_model="skew3"):
+    """Per truth x arm: the univariate target (mean over readouts, then
+    replicates) and q* = the most lenient q on LR_GRID whose MV overstatement
+    is at most (1 + tol) x the target, for one shared q (lr_over) and per
+    side (pathogenic q from lr_over_path, benign q from lr_over_ben); also
+    the q with the smallest total error (lr_over + lr_under), and the
+    understatement at each q*. eval_cls: held-out class to print (all are
+    written). uv_model: the univariate reference used as target
+    (LR_UV_MODELS). Writes lr_qstar_<uv_model>.csv and lr_curves_<uv_model>.csv
+    to <out_dir>/analysis/."""
+    out = Path(out_dir)
+    df = pd.read_csv(out / "lr_results.csv")
+    keys = ["gene", "truth_run", "truth_arm", "truth_K"]
+    met = ["lr_over", "lr_over_path", "lr_over_ben", "lr_under", "lr_under_path", "lr_under_ben", "lr_abs",
+           "lr_mean_abs", "lr_truth_mean_abs"]
+    uv = (df[(df.method == "univariate") & (df.uv_model == uv_model)].groupby(keys + ["eval", "rep"])[met].mean()
+          .groupby(keys + ["eval"]).mean().add_prefix("uv_").reset_index())
+    mv = df[df.method == "mv"].groupby(keys + ["arm", "K", "eval", "q"])[met].mean().reset_index()
+    cur = mv.merge(uv, on=keys + ["eval"], how="left")
+    rows = []
+    for g, d in cur.groupby(keys + ["arm", "K", "eval"]):
+        d = d.sort_values("q")
+        r = dict(zip(keys + ["arm", "K", "eval"], g))
+        for side, col, ucol in (("both", "lr_over", "lr_under"), ("path", "lr_over_path", "lr_under_path"),
+                                ("ben", "lr_over_ben", "lr_under_ben")):
+            target = d[f"uv_{col}"].iloc[0] * (1 + tol)
+            ok = (d[col] <= target).to_numpy()
+            # monotone: q* is the largest q such that every q below it also passes
+            n_ok = int(np.argmin(ok)) if not ok.all() else len(ok)
+            qs = d.q.iloc[n_ok - 1] if n_ok else np.nan
+            r[f"qstar_{side}"] = qs
+            r[f"uv_{col}"] = d[f"uv_{col}"].iloc[0]
+            r[f"uv_{ucol}"] = d[f"uv_{ucol}"].iloc[0]
+            at = d[d.q == qs] if n_ok else d.iloc[:0]
+            r[f"{col}_at_qstar"] = at[col].iloc[0] if len(at) else np.nan
+            r[f"{ucol}_at_qstar"] = at[ucol].iloc[0] if len(at) else np.nan
+            r[f"{ucol}_at_q5"] = d.loc[d.q == 5, ucol].iloc[0]
+            r[f"{col}_at_q5"] = d.loc[d.q == 5, col].iloc[0]
+        tot = d.lr_over + d.lr_under
+        r["q_minerr"] = d.q.iloc[int(np.argmin(tot.to_numpy()))]
+        r["err_at_minerr"] = float(tot.min())
+        r["err_at_q5"] = float(tot[d.q == 5].iloc[0])
+        r["uv_err"] = d.uv_lr_over.iloc[0] + d.uv_lr_under.iloc[0]
+        rows.append(r)
+    q = pd.DataFrame(rows)
+    (out / "analysis").mkdir(exist_ok=True)
+    q.to_csv(out / "analysis" / f"lr_qstar_{uv_model}.csv", index=False)
+    cur.to_csv(out / "analysis" / f"lr_curves_{uv_model}.csv", index=False)
+    show = q[q["eval"] == eval_cls] if eval_cls else q
+    with pd.option_context("display.width", 250, "display.max_columns", 40):
+        print(show[keys + ["arm", "K", "eval", "qstar_both", "qstar_path", "qstar_ben", "q_minerr",
+                           "err_at_q5", "err_at_minerr", "uv_err"]].round(3).to_string(index=False))
+    return q
+
+
 def pilot(out_dir, genes, B=2, R=2, workers=1, restarts="production"):
     """Local code check and timing: one replicate, every part, B bootstraps."""
     make(out_dir, genes, 1, B, R, restarts, n_index=1, workers=workers)
@@ -543,6 +705,9 @@ if __name__ == "__main__":
     r.add_argument("--per-index", type=int, default=None); r.add_argument("--workers", type=int, default=1)
     sc = sp.add_parser("score"); sc.add_argument("out_dir")
     c = sp.add_parser("collect"); c.add_argument("out_dir")
+    ls = sp.add_parser("lr-score"); ls.add_argument("out_dir"); ls.add_argument("--workers", type=int, default=1)
+    la = sp.add_parser("lr-analyze"); la.add_argument("out_dir"); la.add_argument("--tol", type=float, default=0.25)
+    la.add_argument("--eval", default=None); la.add_argument("--uv-model", default="skew3")
     a = ap.parse_args()
     if a.cmd == "truths":
         describe(a.genes)
@@ -554,5 +719,9 @@ if __name__ == "__main__":
         run(a.out_dir, a.index, a.workers, a.per_index)
     elif a.cmd == "score":
         score(a.out_dir)
+    elif a.cmd == "lr-score":
+        lr_score(a.out_dir, a.workers)
+    elif a.cmd == "lr-analyze":
+        lr_analyze(a.out_dir, a.tol, a.eval, a.uv_model)
     else:
         collect(a.out_dir)

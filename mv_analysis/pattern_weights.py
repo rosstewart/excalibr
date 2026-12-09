@@ -113,6 +113,33 @@ def train_rows(cond, ds, ms):
     return rows, counts, miss
 
 
+_TRAIN_ROWS_CACHE = {}
+
+
+def provide_train_rows(an):
+    """MV_TRAIN_ROWS_PROVIDER for the paper scoring rule: the training rows of
+    each bootstrap fit of analysis `an`. The job pickles sit above the pick's
+    source condition when MV_PAPER_FITS_DIR is a merged paper root
+    (paper_models.json), else above MV_PAPER_FITS_DIR itself."""
+    from mv_analysis import config
+    ds = an.dataset_name
+    cond = Path(config.PAPER_FITS_DIR)
+    models = cond / "paper_models.json"
+    if models.exists():
+        src = {m["dataset_key"]: m["source"] for m in json.load(open(models)).values()}
+        if ds not in src:
+            raise KeyError(f"{ds} is not a pick in {models}: no training rows for pattern weights")
+        cond = Path(src[ds])
+    X = np.nan_to_num(np.asarray(an.ms.scores, float), nan=-1e9)
+    key = (str(cond), ds, X.shape, hash(X.tobytes()))
+    if key not in _TRAIN_ROWS_CACHE:
+        rows, _, miss = train_rows(cond, ds, an.ms)
+        if miss:
+            print(f"  [pattern weights] {ds}: {miss} training rows not matched to the scoreset", flush=True)
+        _TRAIN_ROWS_CACHE[key] = rows
+    return _TRAIN_ROWS_CACHE[key]
+
+
 def one(cond, ds, mode, out):
     cond = Path(cond)
     os.environ["MV_PAPER_FITS_DIR"] = str(cond)

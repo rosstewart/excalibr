@@ -66,7 +66,11 @@ def _code_digest(code) -> bytes:
 def _code_hash(code: Iterable) -> str:
     h = hashlib.sha256()
     for obj in code:
-        if isinstance(obj, (str, Path)):
+        if isinstance(obj, (str, Path)) and Path(obj).is_dir():  # a package: every .py file in it
+            for f in sorted(Path(obj).rglob("*.py")):
+                h.update(str(f.relative_to(obj)).encode())
+                h.update(f.read_bytes())
+        elif isinstance(obj, (str, Path)):
             h.update(Path(obj).read_bytes())
         else:
             try:

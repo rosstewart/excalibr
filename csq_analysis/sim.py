@@ -452,6 +452,49 @@ def to_rows(d, c, ds="sim"):
                              detects_splice=c["assay"] == "fitness", path=d["path"]))
 
 
+def tilt_summary(us, recs, K, eps=1e-6):
+    """Component tilt of the B/LB missense stratum (Ross 2026-12-08, benign-side routing criterion): per bootstrap,
+    with composite weights w_P (P/LP missense), w_mis (B/LB missense) and w_ref (reference: B = all B/LB, arm
+    mis_Ball_b; C = mean of all B/LB and the synonymous sample, arm mis_Ball_syn) and component loadings
+    s_k = log(w_P,k / w_ref,k): tilt = (w_mis - w_ref) . s (> 0: B/LB missense lean toward the components P/LP
+    favour); tilt_rel = tilt / ((w_P - w_ref) . s). Returns est_tilt_{B,C}_{pos,med,rel_med,rel_p5,rel_p95}."""
+    from src.assay_calibration.fit_utils.strata import compose_weights
+    MA = np.asarray(us.composition("mis"))
+    MR = {"B": np.asarray(us.composition("mis_Ball_b")), "C": np.asarray(us.composition("mis_Ball_syn"))}
+    acc = {r: ([], []) for r in MR}
+    for rec in recs.values():
+        r = rec.get(f"{K}c")
+        if not r or "fit" not in r:
+            continue
+        W = np.asarray(r["fit"]["weights"], float)
+        A = compose_weights(W, MA)
+        wp, wm = A[0], A[1]
+        if not (np.isfinite(wm).all() and wm.sum() > 0 and np.isfinite(wp).all() and wp.sum() > 0):
+            continue
+        for code, M in MR.items():
+            R = compose_weights(W, M)
+            okb = np.isfinite(R[1]).all() and R[1].sum() > 0
+            oks = np.isfinite(R[3]).all() and R[3].sum() > 0
+            if not (okb or oks):
+                continue
+            wr = (R[1] + R[3]) / 2 if code == "C" and okb and oks else (R[1] if okb else R[3])
+            s = np.log(np.clip(wp, eps, None)) - np.log(np.clip(wr, eps, None))
+            d, den = float((wm - wr) @ s), float((wp - wr) @ s)
+            acc[code][0].append(d)
+            acc[code][1].append(d / den if den > 0 else np.nan)
+    out = {}
+    for code, (t, tr) in acc.items():
+        if not t:
+            continue
+        t, tr = np.array(t), np.array(tr)
+        out.update({f"est_tilt_{code}_pos": float((t > 0).mean()), f"est_tilt_{code}_med": float(np.median(t))})
+        if np.isfinite(tr).any():
+            out.update({f"est_tilt_{code}_rel_med": float(np.nanmedian(tr)),
+                        f"est_tilt_{code}_rel_p5": float(np.nanpercentile(tr, 5)),
+                        f"est_tilt_{code}_rel_p95": float(np.nanpercentile(tr, 95))})
+    return out
+
+
 # ── truth ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def true_log_lr(x, c, csq):
@@ -626,6 +669,10 @@ def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT, arms=STRATA_ARMS, mappings=MAPPIN
             kw = dict(kw, force_gaussian=True)              # truth (SX): production skew-normal components
         recs = fit_records(us, kw, K, list(range(B)), R, "sim", cfgname)
         row["strata_n_fits"] = sum(1 for r in recs.values() if f"{K}c" in r)
+        try:
+            row.update(tilt_summary(us, recs, K))
+        except Exception as e:                              # diagnostic only; never fails the replicate
+            row["est_tilt_error"] = repr(e)[:200]
         row["n_strata"] = len(us.names)
         S = CR.setup(us, "avg")
         per = [CR.one_fit(r[f"{K}c"]["fit"], S) for r in recs.values() if f"{K}c" in r]

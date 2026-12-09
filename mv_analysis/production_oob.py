@@ -116,7 +116,9 @@ def _mv_one(key, split_fits_dir=None):
         cond_f = Path(config.PAPER_FITS_DIR) / "conditions.json"
         split_fits_dir = json.loads(cond_f.read_text())["dataset_source"].get(meta["dataset_name"])
     ms = config.build_ms_for_gene_cluster(gs, gene, cluster_idx=cl, results_json=rj)
-    assert np.array_equal(np.asarray(ms.scores, float), d["X"], equal_nan=True)
+    # same rows and readouts as the prep; not bit-exact, since a PCA redundancy
+    # collapse (TP53 Kato) differs by ~1e-13 between BLAS thread counts
+    assert np.allclose(np.asarray(ms.scores, float), d["X"], rtol=0, atol=1e-9, equal_nan=True)
     an = build_gene_set_analysis(ms, gene.lower(), rj, dataset_name=meta["dataset_name"], gene_set=gs)
     an.configs = [cfg]
     seeds = [int(k) for k in an.raw_boots]
@@ -359,6 +361,7 @@ def _collect_one(key):
 
 
 def _pool(fn, tasks, workers, label):
+    failed = []
     with ProcessPoolExecutor(workers) as ex:
         futs = {ex.submit(fn, *t): t for t in tasks}
         for k, f in enumerate(as_completed(futs)):
@@ -367,7 +370,11 @@ def _pool(fn, tasks, workers, label):
                 if label == "mv" or k % 200 == 0:
                     print(f"  [{label}] {k + 1}/{len(tasks)} {res}", flush=True)
             except Exception:
+                failed.append(futs[f])
                 print(f"  [{label}] {futs[f]} FAILED\n{traceback.format_exc()}", flush=True)
+    # finish every task, then fail the stage so the pipeline doesn't mark it built
+    if failed:
+        raise RuntimeError(f"[{label}] {len(failed)}/{len(tasks)} tasks failed: {failed[:10]}")
 
 
 def run_all(workers=12, inner=2, keys=None):

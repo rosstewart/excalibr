@@ -26,6 +26,13 @@ params or upstream change, or an output is missing or older than an input):
                  (3-D for 3+ readouts, 2-D for 2)
   figures        per-gene evidence overview (MV vs univariate MCC; control
                  points), per-gene 3-D evidence by sample class
+  pw_model_<gene>  the same fit scored with the other pattern-weight mode
+                 (picks "pattern_weight_mode", default global = production;
+                 the comparison mode is PW_COMPARE_MODE, the MV paper's
+                 support0.1_loo_train) -> <work>/models/pattern_weights/
+  pattern_weights  with vs without pattern-weight re-estimation: control
+                 metrics (all controls and partially measured ones),
+                 phenotype metrics, changed variants -> results/pattern_weights_*.csv
   manuscript     macros.tex (registered numbers, \\Name{} in the .tex files of
                  the paper folder), tables/, figures (real files), manifest.json
                  (git, stage keys, picks hash, fit roots), build_report.md ->
@@ -55,6 +62,15 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+# The environment before anything here imports mv_analysis.config: config
+# exports run settings it derives from its own fits directory (MV_ROW_BUILDER,
+# MV_CLINVAR_DEFAULT_RELEASE, MV_STRATA, ...) into os.environ, and stages run
+# in this process (phenotype, ...) import it. Model subprocesses must start
+# from this clean copy, or they inherit e.g. rows=legacy and rebuild the
+# LABEL-seq rows differently from the fit (2026-12-08 bug: single-readout and
+# restart-family scorings after the phenotype stage ran with legacy rows).
+_CLEAN_ENV = dict(os.environ)
+
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
@@ -72,6 +88,7 @@ UV_CALIB_DIR = Path(os.environ.get("MV_LABELSEQ_UV_CALIB", "/data/ross/assay_cal
 MV = REPO_ROOT / "mv_analysis"
 SRC = REPO_ROOT / "src" / "assay_calibration"
 MODEL_CODE = [MV / "labelseq_report.py", MV / "phenotype_samples.py", MV / "report.py", MV / "uv_sources.py",
+              MV / "pattern_weights.py",
               MV / "uv_agg.py", SRC / "multivariate_data" / "labelseq.py",
               SRC / "multivariate_analysis" / "mv_calibration.py"]
 STRONG = 4  # "strong" evidence: >= +4 for P/LP, <= -4 for B/LB
@@ -95,11 +112,40 @@ def resolve_pick(gene, picks=None):
     arm, k = p["arm"], int(p["K"])
     q = float(p.get("q", picks.get("default_q", 5)))
     cond = p.get("condition") or f"{picks['runs'][p['run']]}/{arm}/labelseq/tau_0.1"
-    return dict(gene=gene, run=p.get("run"), arm=arm, K=k, condition=str(cond),
+    spec = dict(gene=gene, run=p.get("run"), arm=arm, K=k, condition=str(cond),
                 config=p.get("config", f"{k}c_unc"), dataset=p.get("dataset", f"{gene}_labelseq_mv"),
                 pool=bool(p.get("pool", arm.startswith("staged"))), q=q, q_ben=float(p.get("q_ben", 100 - q)),
                 q_phenotype=float(p.get("q_phenotype", q)), clinvar_release=str(picks["clinvar_release"]),
                 axes=p.get("axes"))
+    # pattern-weight re-estimation (MV paper rule since 2026-12-08); global =
+    # production, and then left out of the spec so existing stages keep their keys
+    pw = p.get("pattern_weight_mode", picks.get("pattern_weight_mode", "global"))
+    if pw != "global":
+        spec["pattern_weight_mode"] = pw
+    return spec
+
+
+def pw_mode(spec):
+    return spec.get("pattern_weight_mode", "global")
+
+
+def run_model(args, spec, log):
+    """labelseq_report paper-model in its own process, from the environment
+    this module started with (_CLEAN_ENV) plus model_env(spec)."""
+    saved = dict(os.environ)
+    try:
+        os.environ.clear()
+        os.environ.update(_CLEAN_ENV)
+        run_module("mv_analysis.labelseq_report", ["paper-model", *args], env=model_env(spec), log=log)
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+def model_env(spec):
+    """Environment of a labelseq_report paper-model process for this spec."""
+    return {"MV_LABELSEQ_FITS_DIR": str(spec["condition"]), "MV_LABELSEQ_CLINVAR_RELEASE": spec["clinvar_release"],
+            "MV_LABELSEQ_OUTPUT_DIR": str(WORK / "report_env"), "MV_PATTERN_WEIGHT_MODE": pw_mode(spec)}
 
 
 def model_label(spec):
@@ -154,11 +200,8 @@ def _model_stage(gene):
         SPECS.mkdir(parents=True, exist_ok=True)
         f = SPECS / f"{gene}.json"
         f.write_text(json.dumps(spec, indent=1))
-        run_module("mv_analysis.labelseq_report", ["paper-model", "--spec", f, "--out", MODELS,
-                                                   "--workers", MODEL_WORKERS],
-                   env={"MV_LABELSEQ_FITS_DIR": str(cond), "MV_LABELSEQ_CLINVAR_RELEASE": spec["clinvar_release"],
-                        "MV_LABELSEQ_OUTPUT_DIR": str(WORK / "report_env")},
-                   log=LOGS / f"model_{gene}.log")
+        run_model(["--spec", f, "--out", MODELS,
+                                                   "--workers", MODEL_WORKERS], spec, LOGS / f"model_{gene}.log")
     return Stage(f"model_{gene}", run=run, params=spec, code=MODEL_CODE,
                  inputs=[cond / "bootstrap_results.json.gz", cond / "bootscheme_oob.csv",
                          cond.parent / "clinvar_release.txt", LABELSEQ_INPUT,
@@ -167,10 +210,11 @@ def _model_stage(gene):
                  doc=f"{gene}: picked model scored at its q")
 
 
-def load_model(gene):
-    z = np.load(MODELS / f"{gene}.npz", allow_pickle=False)
+def load_model(gene, d=None):
+    d = Path(d or MODELS)
+    z = np.load(d / f"{gene}.npz", allow_pickle=False)
     m = {k: z[k] for k in z.files}
-    m["info"] = json.loads((MODELS / f"{gene}.json").read_text())
+    m["info"] = json.loads((d / f"{gene}.json").read_text())
     return m
 
 
@@ -576,11 +620,8 @@ def _single_model_stage(gene):
         for s in _single_specs(gene):
             f = SPECS / f"single__{s['name']}.json"
             f.write_text(json.dumps(s, indent=1))
-            run_module("mv_analysis.labelseq_report", ["paper-model", "--spec", f, "--out", MODELS / "single" / gene,
-                                                       "--workers", MODEL_WORKERS],
-                       env={"MV_LABELSEQ_FITS_DIR": s["condition"], "MV_LABELSEQ_CLINVAR_RELEASE": s["clinvar_release"],
-                            "MV_LABELSEQ_OUTPUT_DIR": str(WORK / "report_env")},
-                       log=LOGS / f"model_single__{s['name']}.log")
+            run_model(["--spec", f, "--out", MODELS / "single" / gene,
+                                                       "--workers", MODEL_WORKERS], s, LOGS / f"model_single__{s['name']}.log")
     return Stage(f"single_model_{gene}", run=run, deps=[f"single_fit_{gene}"], params=resolve_pick(gene),
                  code=MODEL_CODE, inputs=lambda: [Path(s["condition"]) / "bootstrap_results.json.gz"
                                                   for s in _single_specs(gene)],
@@ -675,11 +716,8 @@ def _restart_family_stage(gene):
         for s in _family_specs(gene):
             f = SPECS / f"family__{s['name']}.json"
             f.write_text(json.dumps(s, indent=1))
-            run_module("mv_analysis.labelseq_report", ["paper-model", "--spec", f, "--out",
-                                                       MODELS / "restart_family" / gene, "--workers", MODEL_WORKERS],
-                       env={"MV_LABELSEQ_FITS_DIR": s["condition"], "MV_LABELSEQ_CLINVAR_RELEASE": s["clinvar_release"],
-                            "MV_LABELSEQ_OUTPUT_DIR": str(WORK / "report_env")},
-                       log=LOGS / f"model_family__{s['name']}.log")
+            run_model(["--spec", f, "--out",
+                                                       MODELS / "restart_family" / gene, "--workers", MODEL_WORKERS], s, LOGS / f"model_family__{s['name']}.log")
         restart_family_compare(gene)
     return Stage(f"restart_family_{gene}", run=run, deps=[f"single_fit_{gene}", f"single_model_{gene}"],
                  params=dict(spec=resolve_pick(gene), families=FAMILIES),
@@ -687,6 +725,104 @@ def _restart_family_stage(gene):
                  inputs=lambda: [Path(s["condition"]) / "bootstrap_results.json.gz" for s in _family_specs(gene)],
                  outputs=[MODELS / "restart_family" / gene, RESULTS / f"restart_family_{gene}.csv"],
                  doc=f"{gene}: restart family chosen per bootstrap vs fixed (methods check, not in the paper)")
+
+
+# ---------------------------------------------------------------- pattern weights
+# Pattern-weight re-estimation (MV paper rule, Ross 2026-12-08;
+# mv_analysis/pattern_weights.py): for an observation pattern measured in
+# < 10% of a sample's training rows, the sample's weights are re-estimated from
+# those rows (components fixed), each row scored leaving itself out. Compared
+# here on the same stored fits, with the pick's mode against the other one.
+
+PW_COMPARE_MODE = "support0.1_loo_train"  # = mv_analysis.config.PAPER_PATTERN_WEIGHT_MODE
+PW_MODELS = MODELS / "pattern_weights"
+
+
+def pw_alt_spec(gene):
+    """The pick with the other pattern-weight mode: PW_COMPARE_MODE when the
+    pick is global, else global."""
+    spec = resolve_pick(gene)
+    alt = PW_COMPARE_MODE if pw_mode(spec) == "global" else "global"
+    spec = {k: v for k, v in spec.items() if k != "pattern_weight_mode"}
+    if alt != "global":
+        spec["pattern_weight_mode"] = alt
+    return spec
+
+
+def _pw_model_stage(gene):
+    spec = pw_alt_spec(gene)
+    cond = Path(spec["condition"])
+
+    def run():
+        SPECS.mkdir(parents=True, exist_ok=True)
+        f = SPECS / f"pw__{gene}.json"
+        f.write_text(json.dumps(spec, indent=1))
+        run_model(["--spec", f, "--out", PW_MODELS,
+                                                   "--workers", MODEL_WORKERS], spec, LOGS / f"model_pw__{gene}.log")
+    jobs = cond.parents[2] / "jobs" / "job_index.json"
+    return Stage(f"pw_model_{gene}", run=run, params=spec, code=MODEL_CODE, deps=["picks"],
+                 inputs=[cond / "bootstrap_results.json.gz", cond.parent / "clinvar_release.txt"]
+                 + ([jobs] if jobs.exists() else []),
+                 outputs=[PW_MODELS / f"{gene}.npz", PW_MODELS / f"{gene}.json"],
+                 doc=f"{gene}: picked fit scored with the other pattern-weight mode")
+
+
+def _pattern(x, dims):
+    return "+".join(d for d, o in zip(dims, ~np.isnan(x)) if o)
+
+
+def stage_pattern_weights():
+    """With vs without pattern-weight re-estimation, per gene on the pick's
+    fits at its q: control metrics over all controls and over the partially
+    measured ones, phenotype metrics, and every variant whose points change."""
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    rows, ph_rows, changes = [], [], []
+    for g in genes():
+        by = {}
+        for d in (MODELS, PW_MODELS):
+            m = load_model(g, d)
+            by[pw_mode(m["info"]["spec"])] = m
+        a, b = by["global"], by[PW_COMPARE_MODE]
+        assert np.array_equal(a["ids"], b["ids"]) and np.array_equal(a["eval_label"], b["eval_label"]), g
+        X, lab, dims = a["X"], a["eval_label"], [readout_label(d) for d in a["dims"]]
+        obs = ~np.isnan(X)
+        partial = obs.any(axis=1) & ~obs.all(axis=1)
+        pa, pb = np.nan_to_num(a["points_q"]), np.nan_to_num(b["points_q"])
+        changed = pa != pb
+        # re-estimation only touches partially measured rows
+        assert not (changed & ~partial).any(), f"{g}: points changed on fully measured rows"
+        pop = a["sa"][:, 2].astype(bool)
+        info = b["info"].get("pattern_weights") or {}
+        for mode, m in (("global", a), (PW_COMPARE_MODE, b)):
+            base = dict(gene=g.upper(), model=model_label(a["info"]["spec"]), mode=mode, n_rows=len(lab),
+                        n_partial_rows=int(partial.sum()), n_changed=int(changed.sum()),
+                        n_changed_controls=int((changed & (lab >= 0)).sum()),
+                        n_changed_population=int((changed & pop).sum()), train_seeds=info.get("n_seeds"))
+            pts = np.nan_to_num(m["points_q"])
+            rows.append({**base, "controls": "all", **control_metrics(pts, lab),
+                         "population_pathogenic": int((pts[pop] > 0).sum()),
+                         "population_benign": int((pts[pop] < 0).sum())})
+            rows.append({**base, "controls": "partially_measured", **control_metrics(pts, np.where(partial, lab, -1)),
+                         "population_pathogenic": int((pts[pop & partial] > 0).sum()),
+                         "population_benign": int((pts[pop & partial] < 0).sum())})
+            if len(m["groups"]):
+                ph, _ = phenotype_metrics(m)
+                ph_rows += [{"gene": g.upper(), "mode": mode, **r} for r in ph]
+        pk = [protein_key(i) for i in a["ids"]]
+        for i in np.flatnonzero(changed):
+            changes.append(dict(gene=g.upper(), protein_variant=pk[i], readouts=_pattern(X[i], dims),
+                                control_label={1: "P/LP", 0: "B/LB"}.get(int(lab[i]), ""),
+                                population=bool(pop[i]), in_standard_rows=bool(a["std_row"][i]),
+                                points_global=pa[i], points_pattern_weights=pb[i]))
+    df = pd.DataFrame(rows)
+    df.to_csv(RESULTS / "pattern_weights_compare.csv", index=False)
+    pd.DataFrame(ph_rows).to_csv(RESULTS / "pattern_weights_phenotype.csv", index=False)
+    pd.DataFrame(changes, columns=["gene", "protein_variant", "readouts", "control_label", "population",
+                                   "in_standard_rows", "points_global", "points_pattern_weights"]
+                 ).to_csv(RESULTS / "pattern_weights_changes.csv", index=False)
+    cols = ["gene", "model", "mode", "n_partial_rows", "n_changed", "n_changed_controls", "n_changed_population",
+            "tp", "fn", "tn", "fp", "mes_plp", "mes_blb", "mes_21"]
+    print(df.query("controls == 'all'")[cols].to_string(index=False))
 
 
 def _on_rows(m1, m):
@@ -1113,6 +1249,12 @@ def build_pipeline():
               outputs=[RESULTS / "phenotype_single_readout.csv", RESULTS / "phenotype_single_summary.csv"]
               + [FIGS / f"phenotype_single_{g}.png" for g in ph_genes],
               doc="phenotype evidence of each readout alone vs the joint pick"),
+        *[_pw_model_stage(g) for g in genes()],
+        Stage("pattern_weights", run=stage_pattern_weights, deps=all_models + [f"pw_model_{g}" for g in genes()],
+              code=[stage_pattern_weights, control_metrics, phenotype_metrics, _pattern, MV / "phenotype_evidence.py"],
+              outputs=[RESULTS / "pattern_weights_compare.csv", RESULTS / "pattern_weights_phenotype.csv",
+                       RESULTS / "pattern_weights_changes.csv"],
+              doc="evidence with vs without pattern-weight re-estimation (MV paper rule)"),
         Stage("figures", run=stage_figures, deps=["evidence"] + all_models,
               code=[stage_figures, MV / "gene_3d_evidence.py"], outputs=[FIGS / "gene_evidence.png"]),
         Stage("manuscript", run=stage_manuscript, deps=["picks", "evidence", "phenotype", "phenotype_single", "figures"],
