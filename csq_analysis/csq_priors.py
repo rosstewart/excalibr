@@ -357,6 +357,54 @@ def summarize_points():
     return s
 
 
+GRID = tuple(round(0.1 * i, 1) for i in range(1, 10))
+GRID_DATASETS = ("BRCA1_Findlay_2018_clinvar_2018", "LDLR_Tabet_2025_uptake", "KCNH2_O_Neill_2024_surface_expression",
+                 "GCK_Gersing_2024_abundance", "PTEN_Mighell_2018_clinvar_2018")
+
+
+def prior_grid(ds, inner=4, mappings=("tavtigian", "lp_anchored")):
+    """Symptomatic-patient scenario (prior not estimable from functional data): missense points of every measured
+    missense row under a fixed prior grid 0.1-0.9, c-specific P/LP arm when routed (else pooled), production benign
+    reference. Per prior: shares with pathogenic / benign evidence and the points distribution, by row group."""
+    from csq_analysis import metrics as Mx
+    from csq_analysis.calibrate import calibrate_arm, production_settings
+    from csq_analysis.fits import load_fits, layout, FIT_CONFIGS, config_of, sub_of
+    from src.assay_calibration.fit_utils.fit import assign_points
+    cfg = "S1_m5_R100" if ds in R100 else "S1_m5_R20"
+    rec, _ = load_fits(F, cfg, ds)
+    us, _ = layout(F, ds, FIT_CONFIGS[config_of(cfg)], sub_of(cfg))
+    r = us.rows
+    st = production_settings(ds)
+    plp_mis = (r.plp & ~r.blb & r.csq.eq("missense") & (us.stratum >= 0)).sum()
+    arm = "mis_Ball" if plp_mis >= 4 else "pool"
+    sel = r.csq.eq("missense").to_numpy() & np.isfinite(r.score.to_numpy(float))
+    t = r.loc[sel, ["variant_id", "score", "plp", "blb", "pop"]]
+    grp = np.select([t.plp & ~t.blb, t.blb & ~t.plp, t["pop"]], ["P/LP", "B/LB", "gnomAD"], "VUS / unobserved")
+    out = []
+    for m in mappings:
+        prod = Mx.std_loader(STD, m, oob=False)("pool", ds)
+        priors = [("grid", p) for p in GRID] + [("production", float(prod["prior"]) if prod else np.nan)]
+        for kind, p in priors:
+            if not np.isfinite(p):
+                continue
+            cal = calibrate_arm(us, rec, arm, m, st, manual_prior=float(p), n_jobs=inner)
+            if cal.get("status") != "ok":
+                out.append(dict(dataset=ds, arm=arm, mapping=m, kind=kind, prior=p, status=cal.get("status")))
+                continue
+            rg = {int(a): [(float(lo), float(hi)) for lo, hi in v] for a, v in cal["point_ranges"].items() if v}
+            pts = np.asarray(assign_points(t.score.to_numpy(float), rg), float)
+            for g in ("VUS / unobserved", "P/LP", "B/LB", "gnomAD"):
+                e = pts[grp == g]
+                if not len(e):
+                    continue
+                out.append(dict(dataset=ds, arm=arm, mapping=m, kind=kind, prior=p, status="ok", group=g, n=len(e),
+                                any_path=float((e > 0).mean()), any_benign=float((e < 0).mean()),
+                                ge4=float((e >= 4).mean()), ge8=float((e >= 8).mean()), le_m4=float((e <= -4).mean()),
+                                mean_path=float(np.clip(e, 0, None).mean()), mean_benign=float(np.clip(e, None, 0).mean()),
+                                max_path=float(e.max()), min_benign=float(e.min())))
+    return out
+
+
 def _safe_points(ds, master, windows, pri, inner):
     try:
         return scenario_points(ds, master, windows, pri, inner)
@@ -382,12 +430,20 @@ def main():
     ap.add_argument("--datasets", nargs="*", default=None)
     ap.add_argument("--points", action="store_true", help="points per scenario prior (needs the priors table)")
     ap.add_argument("--inner", type=int, default=4)
+    ap.add_argument("--grid", action="store_true", help="symptomatic-patient prior grid on GRID_DATASETS")
     a = ap.parse_args()
     from joblib import Parallel, delayed
     from analysis.missense_sensitivity.mutrate_prior import WINDOWS
     windows = pickle.load(open(WINDOWS, "rb"))
     master = pd.read_csv(MASTER, sep="\t", usecols=MCOLS, low_memory=False)
     ds = a.datasets or C.canonical_datasets()
+    if a.grid:
+        res = Parallel(n_jobs=min(a.n_jobs, len(GRID_DATASETS)))(delayed(prior_grid)(d, a.inner) for d in GRID_DATASETS)
+        t = pd.DataFrame([x for xs in res for x in xs])
+        t.to_csv(REC / f"csq_prior_grid_{TAG}.csv", index=False)
+        print(t[t.group.eq("VUS / unobserved")].pivot_table(index=["dataset", "mapping"], columns="prior",
+                                                             values="any_path").round(3).to_string())
+        return
     if a.points:
         pri = pd.read_csv(REC / f"csq_priors_{TAG}.csv")
         res = Parallel(n_jobs=a.n_jobs, verbose=5)(

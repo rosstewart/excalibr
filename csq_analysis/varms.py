@@ -75,7 +75,7 @@ def _prep_union(us, records, K, M, roles):
     from csq_analysis import strata_uni as U
     st = us.stratum
     f = us.rows.to_dict("records")
-    inb = np.array([U._role_in("mis_Ball_syn", 1, x) or U._role_in("mis_Ball_syn", 3, x) for x in f], bool)
+    inb = np.array([U._role_in("mis_Ball_syn", "B", x) or U._role_in("mis_Ball_syn", "s", x) for x in f], bool)
     m = inb & (st >= 0)
     return dict(M_union=np.bincount(st[m], minlength=len(us.names)).astype(float)[None, :])
 

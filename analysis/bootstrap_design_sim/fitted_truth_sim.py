@@ -50,6 +50,7 @@ percentile_sim.analyze reads the results unchanged.
     python -m analysis.bootstrap_design_sim.fitted_truth_sim collect <out_dir>   # scores MV chunks, writes results.csv
     python -m analysis.bootstrap_design_sim.percentile_sim analyze <out_dir>     # q*, arm contrast (as the synthetic grid)
     python -m analysis.bootstrap_design_sim.fitted_truth_sim lr-score <out_dir> --workers 16   # LR-error rows (2026-12-09)
+    python -m analysis.bootstrap_design_sim.fitted_truth_sim lr-uv-band <out_dir>  # univariate continuous measures consistent with production points (no refit)
     python -m analysis.bootstrap_design_sim.fitted_truth_sim lr-analyze <out_dir> [--tol 0]  # q* per conservatism measure, matched to univariate
 """
 from __future__ import annotations
@@ -660,7 +661,65 @@ def _grid_floor(x):
     return g[-1] if g else np.nan
 
 
-def lr_analyze(out_dir, tol=0.0, eval_cls="population", uv_model="skew3", n_boot=1000, seed=0):
+def _band(est_llr, est_pts, lc):
+    """The univariate continuous estimate made consistent with production's
+    points: production assigns univariate points from its point ranges (the
+    bootstrap curve thresholded on the score grid, then cleaned), which can
+    differ from the raw curve (tails beyond the grid, removed ranges). Keep
+    the points and take the continuous value only within that points band:
+    [k, k+1) points for k > 0, (k-1, k] for k < 0, (-1, 1) for 0. Returns log LR+."""
+    e = 8 * np.asarray(est_llr, float) / lc
+    k = np.asarray(est_pts, float)
+    eps = 1e-6
+    lo = np.where(k > 0, k, np.where(k < 0, k - 1 + eps, -1 + eps))
+    hi = np.where(k > 0, k + 1 - eps, np.where(k < 0, k, 1 - eps))
+    lo, hi = np.where(np.abs(k) == 8, k, lo), np.where(np.abs(k) == 8, k, hi)
+    return np.clip(e, lo, hi) * lc / 8
+
+
+def _band_one(out_dir, tid):
+    """lr_uv_band's rows for one univariate task (module level, for joblib)."""
+    out = Path(out_dir)
+    t = {_task_id(x): x for x in json.loads((out / "tasks.json").read_text()) if x.get("kind") != "mv"}[tid]
+    tr = get_truth(str(out), t["gene"], *t["truth"])
+    lc = _lc(tr)
+    z = np.load(out / "lr_arrays" / f"{tid}.npz")
+    rows = []
+    for key in z.files:
+        m, cls, fld = key.split("|")
+        if fld != "est_llr":
+            continue
+        e = _band(z[key], z[f"{m}|{cls}|est_pts"], lc)
+        rows.append(dict(uv_model=m, eval=cls, gene=tr["gene"].upper(), rep=int(t["rep"]),
+                         readout=int(t["part"].rsplit("_r", 1)[1]), truth_run=tr["run"],
+                         truth_arm=ARM_OF[tr["arm"]], truth_K=tr["K"],
+                         **P.lr_error_metrics(e, z[f"{m}|{cls}|true_llr"], lc)))
+    return rows
+
+
+def lr_uv_band(out_dir, workers=8):
+    """Univariate LR rows recomputed from lr_arrays/ with the band estimate
+    (_band) -> lr_uv_band.csv (same columns as the univariate rows of
+    lr_results.csv; the points metrics are unchanged, the lr_* ones use the
+    band). No refit."""
+    from joblib import Parallel, delayed
+    out = Path(out_dir)
+    old = pd.read_csv(out / "lr_results.csv")
+    old = old[old.method == "univariate"]
+
+    ids = sorted(f.stem for f in (out / "lr_arrays").glob("*.npz") if not f.stem.endswith(".tmp"))
+    from analysis.bootstrap_design_sim import fitted_truth_sim as F
+    new = pd.DataFrame([r for rs in Parallel(n_jobs=workers)(delayed(F._band_one)(str(out), i) for i in ids)
+                        for r in rs])
+    k = ["uv_model", "eval", "gene", "rep", "readout", "truth_run", "truth_arm", "truth_K"]
+    keep = old.drop(columns=[c for c in new.columns if c not in k and c in old.columns])
+    df = keep.merge(new, on=k, how="inner", validate="one_to_one")
+    df.to_csv(out / "lr_uv_band.csv", index=False)
+    print(f"{len(df)} univariate rows ({len(old)} in lr_results) -> {out / 'lr_uv_band.csv'}")
+    return df
+
+
+def lr_analyze(out_dir, tol=0.0, eval_cls="population", uv_model="skew3", n_boot=1000, seed=0, uv_band=True):
     """q per truth x MV model, eval class, conservatism measure (LR_MEASURES)
     and side (path, ben, both): the most lenient q on LR_GRID whose MV
     measure is at most the univariate one ((1 + tol) x, tol 0 by default;
@@ -670,9 +729,13 @@ def lr_analyze(out_dir, tol=0.0, eval_cls="population", uv_model="skew3", n_boot
     univariate together); qstar_lo = the grid value at or below the CI's
     lower end. Also the understatement and mean |points| at q*, and at q 5.
     Writes lr_qstar_<uv_model>.csv (long) and lr_curves_<uv_model>.csv to
-    <out_dir>/analysis/; prints eval_cls."""
+    <out_dir>/analysis/; prints eval_cls. uv_band: univariate continuous
+    measures from lr_uv_band.csv (production-consistent band, lr_uv_band),
+    else the raw-curve rows of lr_results.csv."""
     out = Path(out_dir)
     df = pd.read_csv(out / "lr_results.csv")
+    if uv_band:
+        df = pd.concat([df[df.method != "univariate"], pd.read_csv(out / "lr_uv_band.csv")], ignore_index=True)
     keys = ["gene", "truth_run", "truth_arm", "truth_K"]
     met = sorted({c for v in LR_MEASURES.values() for c in v} | set(UNDER.values()) | {"lr_mean_abs", "lr_truth_mean_abs"})
     met = [c for c in met if c in df.columns]
@@ -762,6 +825,7 @@ if __name__ == "__main__":
     sc = sp.add_parser("score"); sc.add_argument("out_dir")
     c = sp.add_parser("collect"); c.add_argument("out_dir")
     ls = sp.add_parser("lr-score"); ls.add_argument("out_dir"); ls.add_argument("--workers", type=int, default=1)
+    lb = sp.add_parser("lr-uv-band"); lb.add_argument("out_dir"); lb.add_argument("--workers", type=int, default=8)
     la = sp.add_parser("lr-analyze"); la.add_argument("out_dir"); la.add_argument("--tol", type=float, default=0.0)
     la.add_argument("--eval", default="population"); la.add_argument("--uv-model", default="skew3")
     a = ap.parse_args()
@@ -777,6 +841,8 @@ if __name__ == "__main__":
         score(a.out_dir)
     elif a.cmd == "lr-score":
         lr_score(a.out_dir, a.workers)
+    elif a.cmd == "lr-uv-band":
+        lr_uv_band(a.out_dir, a.workers)
     elif a.cmd == "lr-analyze":
         lr_analyze(a.out_dir, a.tol, a.eval, a.uv_model)
     else:
