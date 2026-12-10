@@ -397,7 +397,21 @@ def lr_error_metrics(est_llr, true_llr, lc, cap=LR_CAP):
                 lr_abs=float(np.abs(e - r).mean()), lr_mean_abs=float(np.abs(e).mean()),
                 lr_truth_mean_abs=float(np.abs(r).mean()),
                 lr_share_over=float(((op + ob) > 0).mean()), lr_share_over_path=float((op > 0).mean()),
-                lr_share_over_ben=float((ob > 0).mean()))
+                lr_share_over_ben=float((ob > 0).mean()), **_nats_metrics(est_llr, true_llr))
+
+
+def _nats_metrics(est_llr, true_llr):
+    """lr_error_metrics' overshoot / undershoot in uncapped log LR+ (nats):
+    the only fully prior-free version (Ross 2026-12-10); the capped points
+    version equals it x 8 / log c up to the +-8 cap."""
+    e, r = np.asarray(est_llr, float), np.asarray(true_llr, float)
+    op = np.where(e > 0, np.clip(e - np.maximum(r, 0), 0, None), 0.0)
+    ob = np.where(e < 0, np.clip(np.minimum(r, 0) - e, 0, None), 0.0)
+    up = np.where(r > 0, np.clip(r - np.maximum(e, 0), 0, None), 0.0)
+    ub = np.where(r < 0, np.clip(np.minimum(e, 0) - r, 0, None), 0.0)
+    return dict(nats_over=float((op + ob).mean()), nats_over_path=float(op.mean()), nats_over_ben=float(ob.mean()),
+                nats_under=float((up + ub).mean()), nats_under_path=float(up.mean()), nats_under_ben=float(ub.mean()),
+                nats_abs=float(np.abs(e - r).mean()))
 
 
 # ── MV fits ──────────────────────────────────────────────────────────────
@@ -624,6 +638,11 @@ def univariate_reference(data, c, B, R, lc, readouts=None, truth=None, lr=False,
         else:
             fits, seeds = _uv_fit(ss, B, R, model)
             cal = _uv_calibrate(ss, fits, seeds, model, c["pi"]) if fits else None
+        if store is not None and lr and cal is not None:
+            # the fit's bootstrap log LR+ curves on its score grid (any prior's points can be redone from these)
+            store.append(dict(readout=j, eval="curves", uv_model=model,
+                              score_range=np.asarray(cal["score_range"], np.float32),
+                              log_lr_plus=np.asarray(cal["log_lr_plus"], np.float32)))
         for cls, Xe in data["eval"].items():
             o = ~np.isnan(Xe[:, j])
             t = truth(Xe[o][:, [j]], [j])
@@ -642,7 +661,8 @@ def univariate_reference(data, c, B, R, lc, readouts=None, truth=None, lr=False,
                 row.update(lr_error_metrics(e, t, lc))
                 if store is not None:
                     store.append(dict(readout=j, eval=cls, uv_model=model, est_llr=np.asarray(e, float),
-                                      true_llr=np.asarray(t, float), est_pts=np.asarray(est), ref_pts=np.asarray(ref)))
+                                      true_llr=np.asarray(t, float), est_pts=np.asarray(est), ref_pts=np.asarray(ref),
+                                      x=np.asarray(Xe[o, j], np.float32)))
             rows.append(row)
     return rows
 

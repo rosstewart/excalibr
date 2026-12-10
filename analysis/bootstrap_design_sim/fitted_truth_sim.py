@@ -209,7 +209,8 @@ def cell_of(t):
     n = {c: int((t["code"] == c).sum()) for c in range(5)}
     return dict(cell_id=t["id"], factor="fitted_truth", D=t["D"], n_p=n[0], n_b=n[1], n_g=n[2], n_s=n[3],
                 n_a=n[4], kappa=np.nan, info="fitted", rho=np.nan, miss="real",
-                missfrac=float(np.isnan(t["X"]).mean()), gamma=np.nan, pi=t["prior"], plp_rep="none")
+                missfrac=float(np.isnan(t["X"]).mean()), gamma=np.nan, pi=t.get("prior_eval", t["prior"]),
+                plp_rep="none")
 
 
 def _eval(t, rep):
@@ -220,8 +221,12 @@ def _eval(t, rep):
 
 
 def _lc(t):
+    """log c of the evidence scale at the truth's evaluation prior
+    (prior_eval: the truth model's production median prior, attached by
+    get_truth when truth_prior_median.json exists; else the truth's own
+    single-fit prior, the original behaviour)."""
     from src.assay_calibration.fit_utils.evidence_thresholds import get_tavtigian_constant
-    return float(np.log(get_tavtigian_constant(round(t["prior"], 4))))
+    return float(np.log(get_tavtigian_constant(round(t.get("prior_eval", t["prior"]), 4))))
 
 
 def _tag(rows, t, rep, B, t0):
@@ -411,13 +416,67 @@ def export_truths(out_dir, genes):
 
 @lru_cache(maxsize=None)
 def get_truth(out_dir, gene, run, arm, K):
-    """The truth from the bundle (truths/<id>.pkl), else from the fit run."""
+    """The truth from the bundle (truths/<id>.pkl), else from the fit run.
+    With <out_dir>/truth_prior_median.json (truth_median_priors), attaches
+    prior_eval = the truth model's production median prior, used for the
+    evidence scale and the univariate prior only (Ross 2026-12-10: the prior
+    is always the median, and the percentile rule is about the LR); the data
+    generation (w_unlabelled) keeps the truth's own prior, as on the cluster."""
     import pickle
     f = Path(out_dir) / "truths" / f"{truth_id(gene, run, arm, K)}.pkl"
     if f.exists():
         with open(f, "rb") as fh:
-            return pickle.load(fh)
-    return load_truth(gene, run, arm, K)
+            t = pickle.load(fh)
+    else:
+        t = load_truth(gene, run, arm, K)
+    pm = Path(out_dir) / "truth_prior_median.json"
+    if pm.exists():
+        med = json.loads(pm.read_text()).get(t["id"])
+        if med is not None:
+            t = dict(t, prior_eval=float(med["median_prior"]))
+    return t
+
+
+def truth_median_priors(out_dir):
+    """Each truth model's production median prior: per stored bootstrap fit,
+    the production estimator on the real gnomAD rows (all rows of the
+    population sample, as MVCalibrationAnalysis; checked equal to production
+    on RET staged K6, all 200 fits), fits outside (0.001, 0.999) dropped as production does, then
+    the median -> <out_dir>/truth_prior_median.json."""
+    from src.assay_calibration.multivariate_analysis.mv_calibration import MVCalibrationAnalysis
+    out = Path(out_dir)
+    truths = sorted({(t["gene"], *t["truth"]) for t in json.loads((out / "tasks.json").read_text())})
+    runs = json.loads(PICKS.read_text())["runs"]
+    res, cache = {}, {}
+    for gene, run, arm, K in truths:
+        t0 = load_truth(gene, run, arm, K)
+        cond = Path(runs[run]) / arm / "labelseq" / "tau_0.1"
+        if cond not in cache:
+            cache.clear()
+            cache[cond] = json.load(gzip.open(cond / "bootstrap_results.json.gz"))
+        # every row of the population sample, labelled or not (production's prior rows; sample codes
+        # assign gnomAD rows that are also P/LP or B/LB to the labelled class, e.g. 217 of RET's 731)
+        m = np.load(MODELS / f"{gene.lower()}.npz", allow_pickle=True)
+        Xg = np.asarray(m["X"], float)[m["sa"][:, [str(x) for x in m["sample_names"]].index("population")].astype(bool)]
+        pri = []
+        for s, e in cache[cond][f"{gene.lower()}_labelseq_mv"].items():
+            e = e.get(f"{K}c_unc")
+            if not e or "fit" not in e:
+                continue
+            fit = MVCalibrationAnalysis._reconstitute_params(None, e["fit"])
+            w = dict(zip(list(t0["w"]), np.asarray(fit["weights"], float)))
+            try:
+                pri.append(P.production_prior(fit["component_params"], w["Pathogenic/Likely Pathogenic"],
+                                              (w["Benign/Likely Benign"] + w["Synonymous"]) / 2, Xg))
+            except Exception:
+                pass
+        pri = np.asarray(pri, float)
+        ok = np.isfinite(pri) & (pri > 0.001) & (pri < 0.999)
+        res[t0["id"]] = dict(median_prior=float(np.median(pri[ok])), n_fits=int(ok.sum()), n_dropped=int((~ok).sum()),
+                             seed0_prior=float(t0["prior"]))
+        print(t0["id"], res[t0["id"]], flush=True)
+    (out / "truth_prior_median.json").write_text(json.dumps(res, indent=1))
+    return res
 
 
 def _run_one(out_dir, t):
@@ -537,6 +596,7 @@ def _lr_mv_rows(t, tr, z):
     lc = _lc(tr)
     true = truth_log_lr(tr, Xe)
     ref = P.points(true, true, lc)
+    complete = ~np.isnan(Xe).any(axis=1)
     L = z["L"]
     arm, K = t["part"].rsplit("_K", 1)
     out = []
@@ -545,9 +605,12 @@ def _lr_mv_rows(t, tr, z):
         e = P.reported_log_lr(lo, hi)
         est = P.points(lo, hi, lc)
         for k in data["eval"]:
-            m = cls == k
-            out.append(dict(method="mv", arm=arm, K=int(K), q=q, eval=k, n_boot=len(L),
-                            **P.evidence_metrics(est[m], ref[m]), **P.lr_error_metrics(e[m], true[m], lc)))
+            # all draws of the class, and split by missingness pattern (every readout measured vs some missing)
+            for tag, m in ((k, cls == k), (f"{k}|complete", (cls == k) & complete),
+                           (f"{k}|partial", (cls == k) & ~complete)):
+                if m.any():
+                    out.append(dict(method="mv", arm=arm, K=int(K), q=q, eval=tag, n_boot=len(L), n_eval=int(m.sum()),
+                                    **P.evidence_metrics(est[m], ref[m]), **P.lr_error_metrics(e[m], true[m], lc)))
     return out
 
 
@@ -592,8 +655,8 @@ def _lr_one(out_dir, t, files=None):
         store = []
         rows = _lr_uv_rows(out, t, store)
         (out / "lr_arrays").mkdir(exist_ok=True)
-        arr = {f"{x['uv_model']}|{x['eval']}|{k}": x[k] for x in store
-               for k in ("est_llr", "true_llr", "est_pts", "ref_pts")}
+        arr = {f"{x['uv_model']}|{x['eval']}|{k}": v for x in store for k, v in x.items()
+               if isinstance(v, np.ndarray)}
         ta = out / "lr_arrays" / f"{tid}.tmp.npz"
         np.savez_compressed(ta, **arr)
         os.replace(ta, out / "lr_arrays" / f"{tid}.npz")
@@ -635,7 +698,8 @@ def lr_score(out_dir, workers=1):
 LR_MEASURES = {
     "share_pts": ("over_path", "over_ben", "over"),  # share overstated by >= 1 point
     "share_lr": ("lr_share_over_path", "lr_share_over_ben", "lr_share_over"),  # share overstated by any amount (coverage)
-    "mean_lr": ("lr_over_path", "lr_over_ben", "lr_over"),  # mean overshoot, continuous points
+    "mean_lr": ("lr_over_path", "lr_over_ben", "lr_over"),  # mean overshoot, continuous points (= nats capped at log c)
+    "mean_nats": ("nats_over_path", "nats_over_ben", "nats_over"),  # mean overshoot, uncapped log LR+ (prior-free)
 }
 UNDER = {"path": "lr_under_path", "ben": "lr_under_ben", "both": "lr_under"}
 
@@ -719,42 +783,16 @@ def lr_uv_band(out_dir, workers=8):
     return df
 
 
-def lr_analyze(out_dir, tol=0.0, eval_cls="population", uv_model="skew3", n_boot=1000, seed=0, uv_band=True):
-    """q per truth x MV model, eval class, conservatism measure (LR_MEASURES)
-    and side (path, ben, both): the most lenient q on LR_GRID whose MV
-    measure is at most the univariate one ((1 + tol) x, tol 0 by default;
-    univariate = each readout fit alone, scored against its own 1-D truth,
-    mean over readouts) in the same simulation (monotone rule), its linear
-    crossing, and a CI of the crossing from resampling replicates (MV and
-    univariate together); qstar_lo = the grid value at or below the CI's
-    lower end. Also the understatement and mean |points| at q*, and at q 5.
-    Writes lr_qstar_<uv_model>.csv (long) and lr_curves_<uv_model>.csv to
-    <out_dir>/analysis/; prints eval_cls. uv_band: univariate continuous
-    measures from lr_uv_band.csv (production-consistent band, lr_uv_band),
-    else the raw-curve rows of lr_results.csv."""
-    out = Path(out_dir)
-    df = pd.read_csv(out / "lr_results.csv")
-    if uv_band:
-        df = pd.concat([df[df.method != "univariate"], pd.read_csv(out / "lr_uv_band.csv")], ignore_index=True)
-    keys = ["gene", "truth_run", "truth_arm", "truth_K"]
-    met = sorted({c for v in LR_MEASURES.values() for c in v} | set(UNDER.values()) | {"lr_mean_abs", "lr_truth_mean_abs"})
-    met = [c for c in met if c in df.columns]
-    uvr = (df[(df.method == "univariate") & (df.uv_model == uv_model)]
-           .groupby(keys + ["eval", "rep"])[met].mean().add_prefix("uv_").reset_index())
-    mvr = df[df.method == "mv"].groupby(keys + ["arm", "K", "eval", "q", "rep"])[met].mean().reset_index()
-    cur = (mvr.groupby(keys + ["arm", "K", "eval", "q"])[met].mean().reset_index()
-           .merge(uvr.groupby(keys + ["eval"]).mean(numeric_only=True).drop(columns="rep").reset_index(),
-                  on=keys + ["eval"], how="left"))
-    rng = np.random.default_rng(seed)
-    qs = np.asarray(LR_GRID, float)
+def _lr_qrows(mvr, uvr, keys, met, qs, rng, n_boot, tol, how):
+    """lr_analyze's q rows for one univariate combination (how)."""
     rows = []
     for g, d in mvr.groupby(keys + ["arm", "K", "eval"]):
         r0 = dict(zip(keys + ["arm", "K", "eval"], g))
-        u = uvr.merge(pd.DataFrame([r0])[keys + ["eval"]], on=keys + ["eval"])
+        base = r0["eval"].split("|")[0]
+        u = uvr.merge(pd.DataFrame([dict(r0, eval=base)])[keys + ["eval"]], on=keys + ["eval"])
         reps = sorted(set(d.rep) & set(u.rep))
         if not reps:
             continue
-        # replicate x q arrays
         piv = {c: d.pivot_table(index="rep", columns="q", values=c).reindex(index=reps, columns=qs).to_numpy()
                for c in met}
         uvv = {c: u.set_index("rep").reindex(reps)[f"uv_{c}"].to_numpy() for c in met}
@@ -768,9 +806,9 @@ def lr_analyze(out_dir, tol=0.0, eval_cls="population", uv_model="skew3", n_boot
                 bc = np.array([_crossing(qs, np.nanmean(piv[col][b], 0), np.nanmean(uvv[col][b]) * (1 + tol))[1]
                                for b in boots])
                 lo_ci, hi_ci = (np.nanpercentile(bc, [2.5, 97.5]) if np.isfinite(bc).any() else (np.nan, np.nan))
-                r = dict(r0, measure=meas, side=side, n_rep=len(reps), uv_value=target, mv_at_q5=curve[qs == 5][0],
-                         qstar=qg, qstar_cont=qc, ci_lo=lo_ci, ci_hi=hi_ci, qstar_lo=_grid_floor(lo_ci),
-                         share_boot_none=float(np.isnan(bc).mean()))
+                r = dict(r0, uv_weight=how, measure=meas, side=side, n_rep=len(reps), uv_value=target,
+                         mv_at_q5=curve[qs == 5][0], qstar=qg, qstar_cont=qc, ci_lo=lo_ci, ci_hi=hi_ci,
+                         qstar_lo=_grid_floor(lo_ci), share_boot_none=float(np.isnan(bc).mean()))
                 ucol = UNDER[side]
                 under = np.nanmean(piv[ucol], 0)
                 mabs = np.nanmean(piv["lr_mean_abs"], 0)
@@ -779,15 +817,91 @@ def lr_analyze(out_dir, tol=0.0, eval_cls="population", uv_model="skew3", n_boot
                          uv_under=np.nanmean(uvv[ucol]), mean_abs_at_qstar=mabs[i[0]] if len(i) else np.nan,
                          mean_abs_at_q5=mabs[qs == 5][0], truth_mean_abs=np.nanmean(piv["lr_truth_mean_abs"]))
                 rows.append(r)
+    return rows
+
+
+def _truth_info(out_dir):
+    """Per truth (keys gene, truth_run, truth_arm, truth_K as in the rows):
+    observed P/LP per readout (what each univariate fit sees after
+    missingness) and whether the truth is usable: its log constant is > 0
+    (MET tier1 standard K4 and MRAS tier3 standard K3 have priors ~1e-8, so
+    every threshold collapses to 0)."""
+    out = Path(out_dir)
+    info = {}
+    for t in json.loads((out / "tasks.json").read_text()):
+        tr = get_truth(str(out), t["gene"], *t["truth"])
+        k = (tr["gene"].upper(), tr["run"], ARM_OF[tr["arm"]], tr["K"])
+        if k not in info:
+            obs = (~np.isnan(tr["X"][tr["code"] == 0])).sum(axis=0)
+            info[k] = dict(n_plp_obs=[int(x) for x in obs], usable=bool(_lc(tr) > 0))
+    return info
+
+
+def lr_analyze(out_dir, tol=0.0, eval_cls="population", uv_model="skew3", n_boot=1000, seed=0, uv_band=True,
+               min_plp=4, uv_weights=("flat", "plp")):
+    """q per truth x MV model, eval class, conservatism measure (LR_MEASURES)
+    and side (path, ben, both): the most lenient q on LR_GRID whose MV
+    measure is at most the univariate one ((1 + tol) x, tol 0 by default)
+    in the same simulation (monotone rule), its linear crossing, and a CI of
+    the crossing from resampling replicates (MV and univariate together);
+    qstar_lo = the grid value at or below the CI's lower end. Also the
+    understatement and mean |points| at q*, and at q 5.
+    Univariate target: each readout fit alone, scored against its own 1-D
+    truth; only readouts with >= min_plp observed P/LP (after missingness;
+    4 = the UV strata routing floor, Ross 2026-12-07); combined over readouts
+    per replicate by a flat mean and by a mean weighted by observed P/LP
+    (uv_weights; both reported, column uv_weight). Truths whose prior
+    rounds to 0 are skipped (_truth_info). MV evals include <class>|complete and <class>|partial (all
+    readouts measured vs some missing), compared with the class's target.
+    Writes lr_qstar_<uv_model>.csv (long) and lr_curves_<uv_model>.csv to
+    <out_dir>/analysis/; prints eval_cls. uv_band: univariate continuous
+    measures from lr_uv_band.csv (production-consistent band, lr_uv_band),
+    else the raw-curve rows of lr_results.csv."""
+    out = Path(out_dir)
+    df = pd.read_csv(out / "lr_results.csv")
+    if uv_band:
+        df = pd.concat([df[df.method != "univariate"], pd.read_csv(out / "lr_uv_band.csv")], ignore_index=True)
+    keys = ["gene", "truth_run", "truth_arm", "truth_K"]
+    info = _truth_info(out)
+    tkey = list(zip(df.gene, df.truth_run, df.truth_arm, df.truth_K))
+    df = df[[info.get(k, {}).get("usable", False) for k in tkey]].copy()
+    met = sorted({c for v in LR_MEASURES.values() for c in v} | set(UNDER.values()) | {"lr_mean_abs", "lr_truth_mean_abs"})
+    met = [c for c in met if c in df.columns]
+    u = df[(df.method == "univariate") & (df.uv_model == uv_model)].copy()
+    u["n_plp_obs"] = [info[(g, r, a, k)]["n_plp_obs"][int(j)]
+                      for g, r, a, k, j in zip(u.gene, u.truth_run, u.truth_arm, u.truth_K, u.readout)]
+    n_dropped = int((u.n_plp_obs < min_plp).sum())
+    u = u[u.n_plp_obs >= min_plp]
+
+    def combine(d, how):
+        w = d.n_plp_obs.to_numpy(float) if how == "plp" else np.ones(len(d))
+        return pd.Series({f"uv_{c}": np.nansum(w * d[c].to_numpy()) / w[np.isfinite(d[c].to_numpy())].sum()
+                          for c in met})
+
+    mvr = df[df.method == "mv"].groupby(keys + ["arm", "K", "eval", "q", "rep"])[met].mean().reset_index()
+    mvr["eval_base"] = mvr["eval"].str.split("|").str[0]
+    rng = np.random.default_rng(seed)
+    qs = np.asarray(LR_GRID, float)
+    rows, curves = [], []
+    for how in uv_weights:
+        uvr = u.groupby(keys + ["eval", "rep"]).apply(combine, how).reset_index()
+        cur = (mvr.groupby(keys + ["arm", "K", "eval", "eval_base", "q"])[met].mean().reset_index()
+               .merge(uvr.groupby(keys + ["eval"]).mean(numeric_only=True).drop(columns="rep").reset_index()
+                      .rename(columns={"eval": "eval_base"}), on=keys + ["eval_base"], how="left"))
+        cur["uv_weight"] = how
+        curves.append(cur)
+        rows += _lr_qrows(mvr, uvr, keys, met, qs, rng, n_boot, tol, how)
     q = pd.DataFrame(rows)
     (out / "analysis").mkdir(exist_ok=True)
     q.to_csv(out / "analysis" / f"lr_qstar_{uv_model}.csv", index=False)
-    cur.to_csv(out / "analysis" / f"lr_curves_{uv_model}.csv", index=False)
+    pd.concat(curves, ignore_index=True).to_csv(out / "analysis" / f"lr_curves_{uv_model}.csv", index=False)
+    print(f"univariate readouts dropped (< {min_plp} observed P/LP): {n_dropped} rows")
     if len(q):
         show = q[q["eval"] == eval_cls] if eval_cls else q
-        w = show.pivot_table(index=keys + ["arm", "K"], columns=["side", "measure"], values="qstar", aggfunc="first")
-        with pd.option_context("display.width", 250, "display.max_columns", 40):
-            print(f"q* by side x measure ({eval_cls}; univariate {uv_model}, tol {tol})")
+        w = show.pivot_table(index=keys + ["arm", "K"], columns=["uv_weight", "side", "measure"], values="qstar",
+                             aggfunc="first")
+        with pd.option_context("display.width", 300, "display.max_columns", 60):
+            print(f"q* by univariate weighting x side x measure ({eval_cls}; univariate {uv_model}, tol {tol})")
             print(w.to_string())
     return q
 
@@ -825,9 +939,11 @@ if __name__ == "__main__":
     sc = sp.add_parser("score"); sc.add_argument("out_dir")
     c = sp.add_parser("collect"); c.add_argument("out_dir")
     ls = sp.add_parser("lr-score"); ls.add_argument("out_dir"); ls.add_argument("--workers", type=int, default=1)
+    tm = sp.add_parser("truth-priors"); tm.add_argument("out_dir")
     lb = sp.add_parser("lr-uv-band"); lb.add_argument("out_dir"); lb.add_argument("--workers", type=int, default=8)
     la = sp.add_parser("lr-analyze"); la.add_argument("out_dir"); la.add_argument("--tol", type=float, default=0.0)
     la.add_argument("--eval", default="population"); la.add_argument("--uv-model", default="skew3")
+    la.add_argument("--min-plp", type=int, default=4)
     a = ap.parse_args()
     if a.cmd == "truths":
         describe(a.genes)
@@ -841,9 +957,11 @@ if __name__ == "__main__":
         score(a.out_dir)
     elif a.cmd == "lr-score":
         lr_score(a.out_dir, a.workers)
+    elif a.cmd == "truth-priors":
+        truth_median_priors(a.out_dir)
     elif a.cmd == "lr-uv-band":
         lr_uv_band(a.out_dir, a.workers)
     elif a.cmd == "lr-analyze":
-        lr_analyze(a.out_dir, a.tol, a.eval, a.uv_model)
+        lr_analyze(a.out_dir, a.tol, a.eval, a.uv_model, min_plp=a.min_plp)
     else:
         collect(a.out_dir)

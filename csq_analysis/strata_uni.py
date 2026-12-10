@@ -169,6 +169,14 @@ ARMS = {
     # mechanism-matched P/LP (SY mechanism block): missense P/LP whose mechanism the assay measures
     "mech_matched": (_pred(P=lambda f: f["csq"] == "missense" and bool(f.get("matched", False)),
                            g=_csq("missense")), None),
+    # per-consequence routing on real data (plan 1f, 2026-12-10), used at the production prior (population sample
+    # irrelevant): in-frame P/LP vs the production reference; consequence-specific B/LB references (B/LB of c only)
+    # with c-specific (splice) or pooled P/LP
+    "inframe": (_pred(P=_csq("inframe")), None),
+    "splice_Bsplice": (_pred(P=_csq("splice"), B=_csq("splice"), s=NONE), "benign"),
+    "pool_Bsplice": (_pred(B=_csq("splice"), s=NONE), "benign"),
+    "pool_Bintronic": (_pred(B=_csq("intronic"), s=NONE), "benign"),
+    "pool_Butr": (_pred(B=_csq("UTR"), s=NONE), "benign"),
 }
 
 
@@ -195,7 +203,8 @@ def _role_in(arm, r, f, fitted=True):
 # stratum enters the synonymous composite with that stratum's fitted mixture, as the fit itself assumes.
 ROW_LEVEL_ARMS = {"mis_Ball_synall", "mis_synall", "pool_Ball_b", "pool_Ball_syn", "pool_syn", "pool_Ball_synall",
                   "pool_synall", "ptv_Ball_b", "ptv_Ball_syn", "ptv_syn", "ptv_Ball_synall", "ptv_synall",
-                  "syn_Bsyn", "syn_S", "syn_C", "mis_Ball_gassayed", "mech_matched"}
+                  "syn_Bsyn", "syn_S", "syn_C", "mis_Ball_gassayed", "mech_matched", "inframe", "splice_Bsplice",
+                  "pool_Bsplice", "pool_Bintronic", "pool_Butr"}
 
 
 def role_signature(f):

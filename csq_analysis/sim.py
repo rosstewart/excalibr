@@ -613,20 +613,34 @@ def tilt_summary(us, recs, K, eps=1e-6):
     with composite weights w_P (P/LP missense), w_mis (B/LB missense) and w_ref (reference: B = all B/LB, arm
     mis_Ball_b; C = mean of all B/LB and the synonymous sample, arm mis_Ball_syn) and component loadings
     s_k = log(w_P,k / w_ref,k): tilt = (w_mis - w_ref) . s (> 0: B/LB missense lean toward the components P/LP
-    favour); tilt_rel = tilt / ((w_P - w_ref) . s). Returns est_tilt_{B,C}_{pos,med,rel_med,rel_p5,rel_p95}."""
+    favour); tilt_rel = tilt / ((w_P - w_ref) . s). Returns est_tilt_{B,C}_{pos,med,rel_med,rel_p5,rel_p95},
+    plus the score-level tilt of the accepted rule (routed P/LP) as est_stilt_{B,C}_{pos,med,rel_med,pos_tol,pos_abs}
+    (pos_abs: tilt > 1e-6, the real-data rule)."""
+    from scipy.stats import skewnorm
     from src.assay_calibration.fit_utils.strata import compose_weights
     MA = np.asarray(us.composition("mis"))
+    MPOOL = np.asarray(us.composition("pool"))
     MR = {"B": np.asarray(us.composition("mis_Ball_b")), "C": np.asarray(us.composition("mis_Ball_syn"))}
     acc = {r: ([], []) for r in MR}
-    for rec in recs.values():
-        r = rec.get(f"{K}c")
-        if not r or "fit" not in r:
-            continue
+    # score-level tilt (the accepted real-data rule, Ross 2026-12-09; csq_analysis.csq_routing): routed P/LP (missense
+    # if >= 4 P/LP missense, else pooled), stilt = int (f_mis - f_ref) log(f_P / f_ref) dx
+    p_mis = float(MA[0].sum()) >= 4
+    sacc = {r: [] for r in MR}
+    fits = [rec.get(f"{K}c") for rec in recs.values()]
+    fits = [r for r in fits if r and "fit" in r]
+    xg = None
+    if fits:
+        allp = np.array([np.asarray(r["fit"]["component_params"], float) for r in fits])
+        xg = np.linspace(np.percentile(allp[:, :, 1] - 5 * allp[:, :, 2], 1),
+                         np.percentile(allp[:, :, 1] + 5 * allp[:, :, 2], 99), 2000)
+    for r in fits:
         W = np.asarray(r["fit"]["weights"], float)
         A = compose_weights(W, MA)
         wp, wm = A[0], A[1]
         if not (np.isfinite(wm).all() and wm.sum() > 0 and np.isfinite(wp).all() and wp.sum() > 0):
             continue
+        wps = wp if p_mis else compose_weights(W, MPOOL)[0]
+        phi = np.array([skewnorm.pdf(xg, a, loc, sc) for a, loc, sc in np.asarray(r["fit"]["component_params"], float)])
         for code, M in MR.items():
             R = compose_weights(W, M)
             okb = np.isfinite(R[1]).all() and R[1].sum() > 0
@@ -638,7 +652,23 @@ def tilt_summary(us, recs, K, eps=1e-6):
             d, den = float((wm - wr) @ s), float((wp - wr) @ s)
             acc[code][0].append(d)
             acc[code][1].append(d / den if den > 0 else np.nan)
+            if np.isfinite(wps).all() and wps.sum() > 0:
+                fp, fm, fr = (wps / wps.sum()) @ phi, (wm / wm.sum()) @ phi, (wr / wr.sum()) @ phi
+                L = np.log(np.maximum(fp, 1e-300)) - np.log(np.maximum(fr, 1e-300))
+                m = (fp > 1e-12 * fp.max()) | (fr > 1e-12 * fr.max()) | (fm > 1e-12 * fm.max())
+                ts = float(((fm - fr) * L)[m].sum() * (xg[1] - xg[0]))
+                den = float(((fp - fr) * L)[m].sum() * (xg[1] - xg[0]))     # KL(P||ref) + KL(ref||P)
+                sacc[code].append((ts, ts / den if den > 0 else np.nan))
     out = {}
+    for code, t in sacc.items():
+        if t:
+            t, tr = np.array(t).T
+            # relative tilt (share of the P/LP-vs-reference divergence): > 1e-3 separates real tilt from rounding
+            # noise when B/LB missense and the reference coincide (tilt ~1e-12, whose sign is arbitrary)
+            out.update({f"est_stilt_{code}_pos": float((t > 0).mean()), f"est_stilt_{code}_med": float(np.median(t)),
+                        f"est_stilt_{code}_rel_med": float(np.nanmedian(tr)),
+                        f"est_stilt_{code}_pos_tol": float(np.mean(np.nan_to_num(tr) > 1e-3)),
+                        f"est_stilt_{code}_pos_abs": float(np.mean(t > 1e-6))})
     for code, (t, tr) in acc.items():
         if not t:
             continue
