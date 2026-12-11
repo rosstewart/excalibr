@@ -220,6 +220,16 @@ def row_annotations(ms, df_integrated: Optional[pd.DataFrame] = None, gene: Opti
     return pd.DataFrame({"consequence": [consequence_class(i) for i in ids], "splice": [False] * n})
 
 
+def membership_annotations(ms) -> pd.DataFrame:
+    """Annotations for membership-only strata (Ross 2026-12-10, MV without a
+    consequence split): one consequence class ("any") and no splice flag for
+    every row, so the strata are the membership combinations alone. With the
+    "pooled" arm the composites are then the samples themselves, each rebuilt
+    from all its rows (no one-hot split of multi-sample variants)."""
+    n = len(np.asarray(ms.scores))
+    return pd.DataFrame({"consequence": ["any"] * n, "splice": [False] * n})
+
+
 def build_strata(ms, annotations: pd.DataFrame, min_stratum: int = 5,
                  row_mask: Optional[np.ndarray] = None) -> Strata:
     """Strata of ``ms``'s rows from their membership pattern (standard

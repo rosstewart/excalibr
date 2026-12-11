@@ -190,6 +190,82 @@ def _calibrate_arm(us, records, arm, mapping, settings, manual_prior=None, n_job
                 **({"oob": oob_pts} if oob_pts is not None else {})), res
 
 
+def calibrate_hybrid(sources, role_arms, mapping, settings, bm_arm, manual_prior=None, n_jobs=1, name="hybrid"):
+    """Calibration whose composites come from DIFFERENT fits (Ross 2026-12-10: a consequence's own-component fit for
+    the sides with enough labels, the strata model's pooled density for the others). sources: {src: (us, records, K)}
+    with layouts over the same rows (same row order); role_arms: {role index (0 P, 1 B, 2 g, 3 s): (src, arm)},
+    roles left out are empty. Each bootstrap seed present in every source gives one combined record: the sources'
+    components side by side (K = sum of the K's), each composite weighted only on its own source's components (zeros
+    on the others), so production process_component_fits evaluates f_P and f_B from their own fits. Seeds pair by
+    index (independent resamples per fit). bm_arm: the arm whose benign method applies. Returns (compact, res)."""
+    import tempfile
+    from src.assay_calibration.data_utils.dataset import BasicScoreset
+    from src.assay_calibration.fit_utils.strata import compose_weights
+    from src.assay_calibration.pipeline.config import PipelineConfig
+    from src.assay_calibration.pipeline.visualize import process_component_fits
+    srcs = list(sources)
+    off = np.cumsum([0] + [sources[k][2] for k in srcs])
+    Ktot = int(off[-1])
+    us0 = sources[srcs[0]][0]
+    n = len(us0.rows)
+    mask = np.zeros((n, len(U.ROLES)), bool)
+    for r, (src, arm) in role_arms.items():
+        us = sources[src][0]
+        assert len(us.rows) == n, "hybrid sources must share rows"
+        recs_ = us.rows.to_dict("records")
+        mask[:, r] = [U._role_in(arm, U.ROLES[r], f, fitted=bool(fi)) for f, fi in zip(recs_, us.fitted)]
+    roles = [i for i in range(len(U.ROLES)) if mask[:, i].any()]
+    if 0 not in roles:
+        return dict(status="no P/LP composite"), None
+    keep = mask[:, roles].any(1)
+    ss = BasicScoreset(us0.rows.score.to_numpy(float)[keep], mask[keep], sample_names=[U.ROLE_NAMES[x] for x in U.ROLES])
+    Ms = {r: sources[src][0].composition(arm)[r:r + 1] for r, (src, arm) in role_arms.items() if r in roles}
+    seeds_all = [set(int(k) for k, v in sources[k2][1].items() if v and f"{sources[k2][2]}c" in v
+                     and "fit" in v[f"{sources[k2][2]}c"]) for k2 in srcs]
+    common = sorted(set.intersection(*seeds_all))
+    fits, seeds = [], []
+    for sd in common:
+        recs = {k: sources[k][1][str(sd)][f"{sources[k][2]}c"]["fit"] for k in srcs}
+        params = sum((list(recs[k]["component_params"]) for k in srcs), [])
+        Wc = np.zeros((len(roles), Ktot))
+        ok = True
+        for j, r in enumerate(roles):
+            src = role_arms[r][0]
+            w = compose_weights(np.asarray(recs[src]["weights"], float), Ms[r])[0]
+            if not np.isfinite(w).all():
+                ok = False
+                break
+            i0 = srcs.index(src)
+            Wc[j, off[i0]:off[i0 + 1]] = w
+        if not ok:
+            continue
+        xl = np.array([recs[k]["xlims"] for k in srcs], float)
+        fits.append({"fit": {"component_params": params, "weights": Wc,
+                             "xlims": [float(xl[:, 0].min()), float(xl[:, 1].max())]}})
+        seeds.append(sd)
+    if not fits:
+        return dict(status="no fits"), None
+    bm = _benign_method(bm_arm, roles, settings["benign_method"])
+    acmg, pct = split_mapping(mapping)
+    lg = logging.getLogger(f"csq.{us0.dataset}.{name}")
+    lg.setLevel(logging.ERROR)
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = PipelineConfig(dataset_csv="", dataset_name=us0.dataset, output_dir=tmp, components=[Ktot],
+                             benign_method=bm, use_median_prior=True, use_2c_equation=False,
+                             point_values=list(range(1, 9)), n_jobs=n_jobs, acmg_mapping_method=acmg,
+                             manual_prior=manual_prior,
+                             **({} if pct is None else dict(pathogenic_percentile=pct, benign_percentile=100 - pct)),
+                             liberal_monotonicity=settings["liberal_monotonicity"],
+                             clinvar_release=settings["clinvar_release"],
+                             scoreset_flipped_override=settings.get("flipped"))
+        res = process_component_fits(fits=fits, scoreset=ss, config=cfg, n_c=Ktot, logger=lg,
+                                     bootstrap_seeds=np.asarray(seeds))
+    if res is None:
+        return dict(status="no valid priors", n_fits=len(fits)), None
+    return dict(status="ok", arm=name, mapping=mapping, K=Ktot, benign_method=bm, n_fits=len(fits),
+                prior=float(res["prior"])), res
+
+
 def _one(fit_dir, cfgname, ds, arms, mappings, n_jobs, oob=False):
     from csq_analysis.fits import load_fits, layout, FIT_CONFIGS, config_of, sub_of
     out = Path(fit_dir) / "calib" / cfgname

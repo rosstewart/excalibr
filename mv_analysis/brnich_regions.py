@@ -207,12 +207,14 @@ def per_readout_brnich(X, names, synonymous, plp, blb, pseudocount="if_zero"):
     Each readout: z-scores against the synonymous rows, bins normal / abnormal
     / intermediate (one readout, so the any / all rules coincide), and its own
     OddsPaths from the controls measured in it (brnich_evidence on that
-    column). Readouts are ranked by: (1) 11 or more controls, (2) the evidence
-    strength their bins reach (abnormal points + |normal points|), (3) the
-    number of variants the readout gives evidence to, (4) the OddsPaths
-    themselves (log OddsPath of each bin in its own direction), (5) number of
-    controls. A readout without both P/LP and B/LB controls is not
-    used.
+    column). Readouts are ranked by (Ross 2026-12-10): (1) 11 or more
+    controls, (2) the pathogenic points of the abnormal bin, (3) the benign
+    points of the normal bin (|points|), (4) the share of measured variants
+    the readout gives evidence to, then (5) the OddsPaths themselves (log
+    OddsPath of each bin in its own direction) and (6) number of controls.
+    A readout without both P/LP and B/LB controls is not used. (Before
+    2026-12-10: combined points abnormal + |normal|, then the count of
+    variants with evidence.)
 
     Returns (per-row DataFrame: readout, bin, oddspath, code, points,
     readout_points {readout: points} over every usable readout the row was
@@ -234,13 +236,15 @@ def per_readout_brnich(X, names, synonymous, plp, blb, pseudocount="if_zero"):
         pa, pn = (_bin_points(op_a, "abnormal", n_ctrl), _bin_points(op_n, "normal", n_ctrl)) if usable else (0, 0)
         lo = (np.log(op_a) if op_a and op_a > 1 else 0.0) + (-np.log(op_n) if op_n and 0 < op_n < 1 else 0.0)
         n_ev = int((ev["points"].fillna(0) != 0).sum()) if usable else 0
+        n_meas = int((~np.isnan(X[:, j])).sum())
         stats.append(dict(readout=name, n_measured=int((~np.isnan(X[:, j])).sum()), n_plp=int(s["n_plp"]),
                           n_blb=int(s["n_blb"]), plp_abnormal=s["plp_abnormal"], plp_normal=s["plp_normal"],
                           blb_abnormal=s["blb_abnormal"], blb_normal=s["blb_normal"], oddspath_abnormal=op_a,
                           oddspath_normal=op_n, points_abnormal=pa, points_normal=pn, n_with_evidence=n_ev,
                           usable=bool(usable),
                           capped_supporting=bool(usable and n_ctrl <= MAX_CONTROLS_SUPPORTING),
-                          _key=(usable, n_ctrl > MAX_CONTROLS_SUPPORTING, pa + abs(pn), n_ev, lo, n_ctrl)))
+                          _key=(usable, n_ctrl > MAX_CONTROLS_SUPPORTING, pa, abs(pn), n_ev / max(n_meas, 1), lo,
+                                n_ctrl)))
         per[name] = ev
     st = pd.DataFrame(stats)
     out = pd.DataFrame({"readout": None, "bin": None, "oddspath": np.nan, "code": None, "points": np.nan,

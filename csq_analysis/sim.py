@@ -359,6 +359,113 @@ SY_P_ARMS = ("pool", "pool_gmis", "mis_Ball", "mis_Ball_gassayed", "ptv_gall", "
 SY_M_ARMS = ("mis_Ball", "mech_matched", "mis_Ball_pm")
 
 
+# SQ (plan 1j, rebuilt 2026-12-10 to Ross's design): per task, three fits of the same replicate: S1_m5 (current
+# strata model, labeled samples), S1_m5_U (+ every unlabeled assayed variant, all consequences in one standard
+# fit: the all-assayed pilot's model), Mmis (per-consequence all-assayed fit: the strata model on missense rows only
+# using all assayed, i.e. unlabeled missense + P/LP / B/LB / gnomAD missense, every sample's weights estimated
+# throughout; Ross 2026-12-10, replacing
+# the staged Pmis fit = components from all missense with pooled weights, then frozen; Pmis stays available as a
+# fit config). Arms on S1_m5 / S1_m5_U: mis (missense P/LP vs B/LB missense), mis_Ball (vs the default reference:
+# all B/LB + synonymous), pool (pooled P/LP); on Mmis only mis (no other consequence or reference rows in the fit).
+# Two-model fallbacks (calibrate.calibrate_hybrid) per consequence fit: hybB = missense P/LP + gnomAD missense from
+# it, benign reference from S1_m5 (too few B/LB missense); hybP = pooled P/LP from S1_m5, B/LB missense + gnomAD
+# missense from it (too few P/LP missense).
+SQ_FITS = ("S1_m5", "S1_m5_U", "Mmis")
+SQ_ARMS = ("mis", "mis_Ball", "pool")
+SQ_HYB = {
+    "hybB": ({0: ("{P}", "mis_Ball"), 2: ("{P}", "mis_Ball"), 1: ("S1_m5", "mis_Ball"), 3: ("S1_m5", "mis_Ball")},
+             "mis_Ball"),
+    "hybP": ({0: ("S1_m5", "pool"), 1: ("{P}", "mis"), 2: ("{P}", "mis")}, "mis"),
+}
+
+
+def _design_sq():
+    """SQ (opt-in, plan 1j; redesigned 2026-12-10 to Ross's specification): consequence-specific components (the
+    standard fit on the consequence's own variants only, all assayed: labeled and unlabeled), with fallback to the strata model's
+    pooled densities on a side with too few labels. Which missense calibration is closest to the exact missense LR, by the
+    PTV-vs-missense truth (PTV loss of function at the missense abnormal location / 1.5x / 0.6x), the unlabeled
+    assayed n (300 / 1,000 / 3,000; 73% missense), missense P/LP n (3 / 10 / 40; + 30 PTV P/LP in the pooled
+    sample) and B/LB missense n (5 / 30; + 55 synonymous)? One task fits all of SQ_FITS (so the two-model fallbacks
+    pair fits of the same data); the cell's fit_config is unused."""
+    out = []
+    base = dict(kappa=3.5, pi_prot=dict(missense=0.09), mis_mech=_mis_mech(0.8),
+                pop_share=dict(synonymous=0.22, missense=0.73, PTV=0.05))
+    truths = {"similar": dict(), "ptv_far": dict(ptv_loc=1.5), "ptv_close": dict(ptv_loc=0.6)}
+    for (tn, tr), na, npm, nb in itertools.product(truths.items(), (300, 1000, 3000), (3, 10, 40), (5, 30)):
+        over = dict(base, n_plp=npm + 30, plp_mix=dict(synonymous=0.0, missense=npm / (npm + 30), PTV=30 / (npm + 30)),
+                    n_assayed=na, **_blb(nb), **tr)
+        c = _cell("SQ", "mid", **over)
+        c["cell_id"] = f"SQ__{tn}_na{na}_p{npm}_b{nb}"      # the generic id exceeds the 255-byte file-name limit
+        out.append(dict(c, std=False, sq_fits=",".join(SQ_FITS), sx_block="sq_pool", sq_truth=tn, sq_nassayed=na,
+                        sy_nplp=npm, sq_nblb=nb))
+    return out
+
+
+def run_cell_sq(c, rep, B, R, mappings):
+    """One SQ replicate (see SQ_FITS): every fit of SQ_FITS on the same data, SQ_ARMS on each ("<arm>_<fit>"), and
+    the SQ_HYB two-model fallbacks per Pmis fit ("<hyb>_<fit>"); missense evaluated against the exact LR."""
+    from analysis.consequence_cells_sim import generate as G
+    from csq_analysis.calibrate import calibrate_arm, calibrate_hybrid
+    from csq_analysis.fits import FIT_CONFIGS, fit_records, layout_rows
+    t0 = time.time()
+    row = {k: (v if not isinstance(v, dict) else json.dumps(v, sort_keys=True)) for k, v in c.items()}
+    row.update(rep=int(rep), B=B, R=R, **truth_row(c))
+    K = int(c.get("fit_K") or G.n_components(c))
+    row.update(true_K=G.n_components(c), fit_K=K)
+    try:
+        d = make_data(c, rep)
+        ev = d["eval"]
+        rows = to_rows(d, c)
+        mis = rows.csq.eq("missense")
+        row.update(n_plp_mis=int((rows.plp & mis).sum()), n_blb_mis=int((rows.blb & mis).sum()),
+                   n_blb=int(rows.blb.sum()), n_pop_mis=int((rows["pop"] & mis).sum()), n_mis_all=int(mis.sum()))
+        fits = {}
+        for cfg in c["sq_fits"].split(","):
+            tf = time.time()
+            Kc = K + int(FIT_CONFIGS[cfg].get("k_plus", 0))
+            us, kw = layout_rows("sim", rows, FIT_CONFIGS[cfg])
+            if c.get("shape") != "skew":
+                kw = dict(kw, force_gaussian=True)
+            recs = fit_records(us, kw, Kc, list(range(B)), R, "sim", cfg)
+            row[f"fit_{cfg}_n_fits"] = sum(1 for r in recs.values() if f"{Kc}c" in r)
+            row[f"fit_{cfg}_seconds"] = round(time.time() - tf, 1)
+            fits[cfg] = (us, recs, Kc)
+        stb = dict(benign_method=c.get("benign_method", "avg"), liberal_monotonicity=True, clinvar_release="2025")
+        for mapping in mappings:
+            for cfg, (us, recs, Kc) in fits.items():
+                for arm in (("mis",) if cfg.startswith(("M", "P")) else SQ_ARMS):
+                    name = f"{arm}_{cfg}"
+                    try:
+                        cal, res = calibrate_arm(us, recs, arm, mapping, dict(stb, K=Kc), n_jobs=1, return_res=True)
+                    except Exception as e:
+                        cal, res = dict(status=f"error: {repr(e)[:200]}"), None
+                    row[f"{name}__{mapping}_ok"] = res is not None
+                    if res is not None:
+                        evaluate(row, f"{name}__{mapping}__missense", "missense", res, ev, c, mapping)
+            for P in [f for f in fits if f.startswith(("M", "P"))]:
+                if "S1_m5" not in fits:
+                    break
+                for hn, (ra, bm_arm) in SQ_HYB.items():
+                    name = f"{hn}_{P}"
+                    ra = {r: (src.replace("{P}", P), arm) for r, (src, arm) in ra.items()}
+                    try:
+                        cal, res = calibrate_hybrid({k: fits[k] for k in sorted({v[0] for v in ra.values()})}, ra,
+                                                    mapping, stb, bm_arm, name=name)
+                    except Exception as e:
+                        cal, res = dict(status=f"error: {repr(e)[:200]}"), None
+                    row[f"{name}__{mapping}_ok"] = res is not None
+                    if res is None:
+                        row[f"{name}__{mapping}_status"] = str(cal.get("status"))[:200]
+                        continue
+                    evaluate(row, f"{name}__{mapping}__missense", "missense", res, ev, c, mapping)
+        row["status"] = "ok"
+    except Exception as e:  # recorded, not raised
+        import traceback
+        row["status"] = f"error: {type(e).__name__}: {e} | {traceback.format_exc()[-400:]}"[:700]
+    row["seconds"] = round(time.time() - t0, 1)
+    return row
+
+
 def _design_sy():
     """SY (opt-in, plan 2026-12-09): benign reference framework and consequence-specific routing. No generator change;
     new data options are applied in make_data (pop_keep_path, n_assayed, mechanism labels). Each cell carries its own
@@ -488,6 +595,8 @@ def design(experiments=EXPERIMENTS):
         cells += _design_sv()
     if "SY" in experiments:
         cells += _design_sy()
+    if "SQ" in experiments:
+        cells += _design_sq()
     seen, out = set(), []
     for c in cells:
         if c["cell_id"] not in seen:
@@ -935,6 +1044,8 @@ def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT, arms=STRATA_ARMS, mappings=MAPPIN
     from csq_analysis import criteria as CR
     from csq_analysis.calibrate import calibrate_arm
     from csq_analysis.fits import FIT_CONFIGS, fit_records, layout_rows
+    if c.get("sq_fits"):                                   # SQ cells: several fits per replicate (run_cell_sq)
+        return run_cell_sq(c, rep, B, R, mappings)
     t0 = time.time()
     if c.get("sy_arms"):                                   # SY cells carry their own arm list
         arms = tuple(c["sy_arms"].split(","))

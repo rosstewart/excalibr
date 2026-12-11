@@ -255,16 +255,31 @@ class UniStrata:
         return M
 
 
-def build(dataset, rows, min_stratum=5, proxy_af=PROXY_AF, unlabeled=False):
+def build(dataset, rows, min_stratum=5, proxy_af=PROXY_AF, unlabeled=False, csq_keep=None, csq_only=False):
     """Strata of one dataset's rows (csq_analysis.annotate rows). Rows in no sample are not fitted (-1), unless
     unlabeled=True (all-assayed pilot, Ross 2026-12-09): then every row with a finite score is fitted, the unlabeled
     ones in their own strata keyed like the rest ("assayed|<consequence>[|splice]"). They enter no composite (except
     the population composite of g_all_rows arms, which already took every assayed row as its points), so they only
-    shape the shared components. Default False: layouts identical to before."""
+    shape the shared components. Default False: layouts identical to before.
+
+    csq_keep (plan 1j, consequence-specific components, Ross 2026-12-10; default None = unchanged): fit only rows of
+    that consequence (P/LP, B/LB, gnomAD and, with unlabeled=True, unlabeled assayed) plus the default benign
+    reference samples (B/LB of any consequence, the synonymous sample), so the components are shaped by consequence c
+    and the benign reference, not by other consequences' P/LP or unlabeled variants. Arms of other consequences have
+    empty composites on such a layout.
+
+    csq_only (per-consequence all-assayed fit, Ross 2026-12-10; needs csq_keep): fit consequence c's rows only, without the
+    benign reference samples of other consequences: the strata model restricted to c (P/LP_c, B/LB_c, gnomAD_c and
+    their overlaps, plus c's unlabeled assayed variants with unlabeled=True; each row in one stratum, so the
+    unlabeled stratum excludes the labeled variants). A side without enough labels of c falls back to another fit
+    (csq_analysis.calibrate.calibrate_hybrid)."""
     r = row_features(rows, proxy_af).reset_index(drop=True)
     in_sample = (r.plp | r.blb | r["pop"] | r.syn).to_numpy()
     if unlabeled:
         in_sample = in_sample | np.isfinite(r.score.to_numpy(float))
+    if csq_keep is not None:
+        keep = r.csq.eq(csq_keep) if csq_only else (r.csq.eq(csq_keep) | r.blb | r.syn)
+        in_sample = in_sample & keep.to_numpy(bool)
     ks = keys(r)
     uniq = sorted({k for k, s in zip(ks, in_sample) if s}, key=lambda k: (k[:4][::-1], k[4:]))
     index = {k: i for i, k in enumerate(uniq)}

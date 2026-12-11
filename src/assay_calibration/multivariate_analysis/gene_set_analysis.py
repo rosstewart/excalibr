@@ -105,7 +105,7 @@ def stratify_for_scoring(ms, gene, gene_set, dataset_name=None):
     $MV_STRATA_EVAL_ARM, else the gene set's main arm (so sensitivity arms
     are evaluated on the same controls). Returns (strata, arm)."""
     import json
-    from ..fit_utils.strata import row_annotations, build_strata, apply_arm, ARMS
+    from ..fit_utils.strata import row_annotations, build_strata, apply_arm, ARMS, membership_annotations
     main = "missense" if str(gene_set).startswith("combined") else "pooled"
     arm = os.environ.get("MV_STRATA_ARM") or main
     eval_arm = os.environ.get("MV_STRATA_EVAL_ARM") or main
@@ -123,8 +123,11 @@ def stratify_for_scoring(ms, gene, gene_set, dataset_name=None):
     if sdir and dataset_name and os.path.exists(os.path.join(sdir, f"{dataset_name}.json")):
         with open(os.path.join(sdir, f"{dataset_name}.json")) as f:
             sidecar = json.load(f)
-    strata = build_strata(ms, row_annotations(ms, df, gene=gene),
-                          min_stratum=int(os.environ.get("MV_STRATA_MIN", 5)))
+    # membership-only strata (fit with --strata-by membership): from the run's
+    # sidecar, or $MV_STRATA_BY=membership when there is none
+    by = (sidecar or {}).get("strata_by") or os.environ.get("MV_STRATA_BY") or "consequence"
+    ann = membership_annotations(ms) if by == "membership" else row_annotations(ms, df, gene=gene)
+    strata = build_strata(ms, ann, min_stratum=int(os.environ.get("MV_STRATA_MIN", 5)))
     if sidecar is not None and (sidecar["names"] != list(strata.names)
                                 or sidecar["counts"] != strata.counts.tolist()):
         raise ValueError(f"{dataset_name}: rebuilt strata differ from the fit's "

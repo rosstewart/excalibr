@@ -529,9 +529,12 @@ def process_component_fits(
                 else:
                     fit_priors_pathogenic = fit_priors_pathogenic_direct
 
-                # pathomechanism_method discards (rather than silently falls back
-                # on) any individual bootstrap fit whose excess/mask is degenerate
-                # everywhere (see compute_pathomechanism_pathogenic_density[_masked]).
+                # 'masking' discards (rather than silently falls back on) any
+                # individual bootstrap fit whose mask is degenerate everywhere
+                # (see compute_pathomechanism_pathogenic_density_masked);
+                # 'subtraction' and 'boundary' keep such fits with f_D == f_N
+                # (LR 1) since 2026-12-10, so for them this only triggers on
+                # invalid (nan) estimates.
                 # If that wipes out every fit for this combo, there's no
                 # pathogenic-direction correction to apply at all -- fall back to
                 # the benign-direction's already-computed raw estimate for P(Y=1,M=1) too

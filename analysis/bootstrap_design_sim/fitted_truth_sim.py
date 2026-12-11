@@ -49,7 +49,8 @@ percentile_sim.analyze reads the results unchanged.
     MODULE=fitted_truth_sim bash hpc/submit_percentile_sim.sh <out_dir>      # cluster (or: run <out_dir> --index i --workers 16)
     python -m analysis.bootstrap_design_sim.fitted_truth_sim collect <out_dir>   # scores MV chunks, writes results.csv
     python -m analysis.bootstrap_design_sim.percentile_sim analyze <out_dir>     # q*, arm contrast (as the synthetic grid)
-    python -m analysis.bootstrap_design_sim.fitted_truth_sim lr-score <out_dir> --workers 16   # LR-error rows (2026-12-09)
+    python -m analysis.bootstrap_design_sim.fitted_truth_sim lr-score <out_dir> --workers 16 --mv-only   # MV LR-error rows (2026-12-09)
+    python -m analysis.bootstrap_design_sim.fitted_truth_sim lr-uv-recompute <out_dir> <arrays_dir>  # univariate rows from stored arrays at the median prior (no refit)
     python -m analysis.bootstrap_design_sim.fitted_truth_sim lr-uv-band <out_dir>  # univariate continuous measures consistent with production points (no refit)
     python -m analysis.bootstrap_design_sim.fitted_truth_sim lr-analyze <out_dir> [--tol 0]  # q* per conservatism measure, matched to univariate
 """
@@ -218,6 +219,26 @@ def _eval(t, rep):
     Xe = np.vstack(list(data["eval"].values()))
     cls = np.concatenate([np.full(len(v), k) for k, v in data["eval"].items()])
     return data, Xe, cls
+
+
+def monotone_ok(t, Xe, cls, q_support=0.1):
+    """Draws kept under the monotone-density assumption (Ross 2026-12-10:
+    true densities don't violate monotonicity; e.g. a P/LP component's tail
+    reaching past the benign distribution on the benign side is not seen in
+    practice and signals poor data). A draw is dropped when it lies outside
+    both labelled classes' support (log density below the class's own
+    q_support % quantile on its own eval draws) AND the truth's evidence (>=
+    1 point) points against its side of the P/LP-vs-B/LB axis: pathogenic on
+    the benign side or benign on the pathogenic side. Side = sign of the sum
+    over the draw's observed readouts of (x - midpoint) (mean_P - mean_B) /
+    sd_B^2 (eval-class means). Unsupported draws whose evidence agrees with
+    their side (extrapolation in the monotone direction) are kept."""
+    lp, lb = P._log_mix(t["params"], t["wP"], Xe), P._log_mix(t["params"], t["wB"], Xe)
+    uns = (lp < np.nanpercentile(lp[cls == "P/LP"], q_support)) & (lb < np.nanpercentile(lb[cls == "B/LB"], q_support))
+    mP, mB = np.nanmean(Xe[cls == "P/LP"], 0), np.nanmean(Xe[cls == "B/LB"], 0)
+    side = np.nansum((Xe - (mP + mB) / 2) * (mP - mB) / np.nanstd(Xe[cls == "B/LB"], 0) ** 2, 1)
+    ref = P.points(lp - lb, lp - lb, _lc(t))
+    return ~(uns & (((side < 0) & (ref > 0)) | ((side > 0) & (ref < 0))))
 
 
 def _lc(t):
@@ -597,6 +618,7 @@ def _lr_mv_rows(t, tr, z):
     true = truth_log_lr(tr, Xe)
     ref = P.points(true, true, lc)
     complete = ~np.isnan(Xe).any(axis=1)
+    keep = monotone_ok(tr, Xe, cls)
     L = z["L"]
     arm, K = t["part"].rsplit("_K", 1)
     out = []
@@ -606,8 +628,10 @@ def _lr_mv_rows(t, tr, z):
         est = P.points(lo, hi, lc)
         for k in data["eval"]:
             # all draws of the class, and split by missingness pattern (every readout measured vs some missing)
+            # all draws of the class, split by missingness pattern (every readout measured vs some missing),
+            # and without the draws where the truth violates monotonicity (monotone_ok)
             for tag, m in ((k, cls == k), (f"{k}|complete", (cls == k) & complete),
-                           (f"{k}|partial", (cls == k) & ~complete)):
+                           (f"{k}|partial", (cls == k) & ~complete), (f"{k}|monotone", (cls == k) & keep)):
                 if m.any():
                     out.append(dict(method="mv", arm=arm, K=int(K), q=q, eval=tag, n_boot=len(L), n_eval=int(m.sum()),
                                     **P.evidence_metrics(est[m], ref[m]), **P.lr_error_metrics(e[m], true[m], lc)))
@@ -665,9 +689,11 @@ def _lr_one(out_dir, t, files=None):
     os.replace(tmp, f)
 
 
-def lr_score(out_dir, workers=1):
-    """LR-error rows for every complete MV part and every univariate part ->
-    lr_results.csv (lr_runs/ caches each part)."""
+def lr_score(out_dir, workers=1, univariate=True):
+    """LR-error rows for every complete MV part and (univariate=True) every
+    univariate part, which refits each readout -> lr_results.csv (lr_runs/
+    caches each part). With stored univariate arrays use univariate=False
+    and lr_uv_recompute instead (no refit)."""
     from joblib import Parallel, delayed
     out = Path(out_dir)
     (out / "lr_runs").mkdir(exist_ok=True)
@@ -676,7 +702,7 @@ def lr_score(out_dir, workers=1):
     for t in tasks:
         if t.get("kind") == "mv":
             parts.setdefault(_part_id(t), []).append(t)
-        else:
+        elif univariate:
             jobs.append((t, None))
     missing = 0
     for pid, ts in sorted(parts.items()):
@@ -699,8 +725,9 @@ LR_MEASURES = {
     "share_pts": ("over_path", "over_ben", "over"),  # share overstated by >= 1 point
     "share_lr": ("lr_share_over_path", "lr_share_over_ben", "lr_share_over"),  # share overstated by any amount (coverage)
     "mean_lr": ("lr_over_path", "lr_over_ben", "lr_over"),  # mean overshoot, continuous points (= nats capped at log c)
-    "mean_nats": ("nats_over_path", "nats_over_ben", "nats_over"),  # mean overshoot, uncapped log LR+ (prior-free)
 }
+# Uncapped nats (nats_* columns) are kept as a diagnostic only, not a selection measure (Ross 2026-12-10:
+# they let tail differences such as log LR+ 1000 vs 1100 dominate, and beyond +-8 points the LR doesn't matter).
 UNDER = {"path": "lr_under_path", "ben": "lr_under_ben", "both": "lr_under"}
 
 
@@ -731,13 +758,15 @@ def _band(est_llr, est_pts, lc):
     bootstrap curve thresholded on the score grid, then cleaned), which can
     differ from the raw curve (tails beyond the grid, removed ranges). Keep
     the points and take the continuous value only within that points band:
-    [k, k+1) points for k > 0, (k-1, k] for k < 0, (-1, 1) for 0. Returns log LR+."""
+    [k, k+1) points for k > 0, (k-1, k] for k < 0, (-1, 1) for 0, and
+    open-ended at +-8 (>= 8, <= -8; the capped metrics are unchanged, and a
+    re-threshold at another log c keeps the LR beyond the cap). Returns log LR+."""
     e = 8 * np.asarray(est_llr, float) / lc
     k = np.asarray(est_pts, float)
     eps = 1e-6
     lo = np.where(k > 0, k, np.where(k < 0, k - 1 + eps, -1 + eps))
     hi = np.where(k > 0, k + 1 - eps, np.where(k < 0, k, 1 - eps))
-    lo, hi = np.where(np.abs(k) == 8, k, lo), np.where(np.abs(k) == 8, k, hi)
+    lo, hi = np.where(k == -8, -np.inf, np.where(k == 8, 8, lo)), np.where(k == 8, np.inf, np.where(k == -8, -8, hi))
     return np.clip(e, lo, hi) * lc / 8
 
 
@@ -783,12 +812,90 @@ def lr_uv_band(out_dir, workers=8):
     return df
 
 
+def _recompute_one(out_dir, arrays_dir, tid, no_cal, how="raw"):
+    """lr_uv_recompute's rows for one univariate task (module level, for joblib)."""
+    out = Path(out_dir)
+    t = {_task_id(x): x for x in json.loads((out / "tasks.json").read_text()) if x.get("kind") != "mv"}[tid]
+    tr = get_truth(str(out), t["gene"], *t["truth"])
+    lc = _lc(tr)
+    lc0 = _lc({k: v for k, v in tr.items() if k != "prior_eval"})  # the prior the stored points were made at
+    j = int(t["part"].rsplit("_r", 1)[1])
+    z = np.load(Path(arrays_dir) / f"{tid}.npz")
+    data, Xe, ecls = _eval(tr, t["rep"])
+    # the univariate fit is scored against readout j's 1-D marginal truth, so monotonicity is judged there:
+    # monotone_ok on the draws observed on j with every other readout marginalized out
+    oj = ~np.isnan(Xe[:, j])
+    Xj = np.full_like(Xe, np.nan)
+    Xj[:, j] = Xe[:, j]
+    keep_all = np.ones(len(Xe), bool)
+    keep_all[oj] = monotone_ok(tr, Xj[oj], ecls[oj])
+    rows = []
+    for key in z.files:
+        m, cls, fld = key.split("|")
+        if fld != "est_llr":
+            continue
+        e, true = z[key].astype(float), z[f"{m}|{cls}|true_llr"].astype(float)
+        keep = keep_all[ecls == cls][~np.isnan(data["eval"][cls][:, j])]  # the stored rows: class draws observed on j
+        assert len(keep) == len(e)
+        src = how
+        if no_cal.get((m, tr["gene"].upper(), int(t["rep"]), j, tr["run"], ARM_OF[tr["arm"]], tr["K"]), False):
+            e, src = np.zeros_like(e), "no_calibration"  # production gave this readout no calibration: no evidence
+        elif how == "band" and lc0 > 0:
+            e = _band(e, z[f"{m}|{cls}|est_pts"], lc0)
+        elif how == "band":
+            src = "raw"  # stored points made at a prior ~0 (log c 0) carry no information
+        for tag, k in ((cls, np.ones(len(e), bool)), (f"{cls}|monotone", keep)):
+            rows.append(dict(method="univariate", readout=j, eval=tag, uv_model=m, cell_id=tr["id"], uv_points=src,
+                             gene=tr["gene"].upper(), rep=int(t["rep"]), truth_run=tr["run"],
+                             truth_arm=ARM_OF[tr["arm"]], truth_K=tr["K"], D=tr["D"], log_c=lc,
+                             prior_eval=tr.get("prior_eval", tr["prior"]), n_eval=int(k.sum()),
+                             **P.evidence_metrics(P.points(e[k], e[k], lc), P.points(true[k], true[k], lc)),
+                             **P.lr_error_metrics(e[k], true[k], lc)))
+    return rows
+
+
+def lr_uv_recompute(out_dir, arrays_dir, workers=8, how="raw", name=None):
+    """Univariate LR rows recomputed from stored per-variant arrays at each
+    truth's evaluation prior (prior_eval, truth_prior_median.json), with no
+    refit (Ross 2026-12-10). The univariate log LR+ bounds are prior-free
+    (density ratios); only the evidence scale log c depends on the prior.
+    how="raw" (default, Ross 2026-12-10): the stored bound (per-variant
+    5th / 95th percentile of the bootstrap log LR+, as the MV side) is
+    thresholded directly, so univariate and MV are compared on the same raw
+    percentile bounds; production's univariate point-range cleaning has no
+    MV counterpart and is about smoothing, not bootstrap spread. how="band"
+    (sensitivity): the bound is first clipped into the band of the
+    production points stored with it (_band, at the prior the arrays were
+    made at), carrying the cleaning over, then thresholded at the new log c
+    (cleaning lengthens benign ranges: SOS1 standard benign overstatement
+    13.0% with it vs 4.7% raw at the seed-0 prior).
+    Readouts production left uncalibrated (no_calibration in
+    <arrays_dir>/../lr_results.csv) stay at 0. Writes
+    <out_dir>/lr_uv_recomputed[_band].csv with the columns lr_analyze reads."""
+    from joblib import Parallel, delayed
+    out, ad = Path(out_dir), Path(arrays_dir)
+    old = pd.read_csv(ad.parent / "lr_results.csv")
+    old = old[old.method == "univariate"]
+    no_cal = {(m, g, int(r), int(j), tr_, a, int(k)): bool(v) for m, g, r, j, tr_, a, k, v in
+              old.groupby(["uv_model", "gene", "rep", "readout", "truth_run", "truth_arm", "truth_K"])
+              ["no_calibration"].all().reset_index().itertuples(index=False)}
+    ids = sorted(f.stem for f in ad.glob("*.npz") if not f.stem.endswith(".tmp"))
+    from analysis.bootstrap_design_sim import fitted_truth_sim as F
+    df = pd.DataFrame([r for rs in Parallel(n_jobs=workers)(delayed(F._recompute_one)(str(out), str(ad), i, no_cal, how)
+                                                              for i in ids) for r in rs])
+    name = name or ("lr_uv_recomputed.csv" if how == "raw" else f"lr_uv_recomputed_{how}.csv")
+    df.to_csv(out / name, index=False)
+    print(f"{len(df)} univariate rows from {len(ids)} tasks (no calibration: {sum(no_cal.values())}) -> {out / name}")
+    return df
+
+
 def _lr_qrows(mvr, uvr, keys, met, qs, rng, n_boot, tol, how):
     """lr_analyze's q rows for one univariate combination (how)."""
     rows = []
     for g, d in mvr.groupby(keys + ["arm", "K", "eval"]):
         r0 = dict(zip(keys + ["arm", "K", "eval"], g))
-        base = r0["eval"].split("|")[0]
+        # complete / partial compare with the class's target; |monotone with the univariate |monotone target
+        base = r0["eval"] if r0["eval"].endswith("|monotone") else r0["eval"].split("|")[0]
         u = uvr.merge(pd.DataFrame([dict(r0, eval=base)])[keys + ["eval"]], on=keys + ["eval"])
         reps = sorted(set(d.rep) & set(u.rep))
         if not reps:
@@ -837,8 +944,8 @@ def _truth_info(out_dir):
     return info
 
 
-def lr_analyze(out_dir, tol=0.0, eval_cls="population", uv_model="skew3", n_boot=1000, seed=0, uv_band=True,
-               min_plp=4, uv_weights=("flat", "plp")):
+def lr_analyze(out_dir, tol=0.0, eval_cls=("population|monotone", "population"), uv_model="skew3", n_boot=1000, seed=0,
+               uv_file="lr_uv_recomputed.csv", min_plp=4, uv_weights=("flat", "plp")):
     """q per truth x MV model, eval class, conservatism measure (LR_MEASURES)
     and side (path, ben, both): the most lenient q on LR_GRID whose MV
     measure is at most the univariate one ((1 + tol) x, tol 0 by default)
@@ -854,13 +961,14 @@ def lr_analyze(out_dir, tol=0.0, eval_cls="population", uv_model="skew3", n_boot
     rounds to 0 are skipped (_truth_info). MV evals include <class>|complete and <class>|partial (all
     readouts measured vs some missing), compared with the class's target.
     Writes lr_qstar_<uv_model>.csv (long) and lr_curves_<uv_model>.csv to
-    <out_dir>/analysis/; prints eval_cls. uv_band: univariate continuous
-    measures from lr_uv_band.csv (production-consistent band, lr_uv_band),
-    else the raw-curve rows of lr_results.csv."""
+    <out_dir>/analysis/; prints eval_cls. uv_file: univariate rows from
+    <out_dir>/<uv_file> (lr_uv_recompute's raw bounds at the median prior
+    by default; lr_uv_recomputed_band.csv with production's cleaning), replacing any univariate
+    rows of lr_results.csv; None keeps lr_results.csv's."""
     out = Path(out_dir)
     df = pd.read_csv(out / "lr_results.csv")
-    if uv_band:
-        df = pd.concat([df[df.method != "univariate"], pd.read_csv(out / "lr_uv_band.csv")], ignore_index=True)
+    if uv_file:
+        df = pd.concat([df[df.method != "univariate"], pd.read_csv(out / uv_file)], ignore_index=True)
     keys = ["gene", "truth_run", "truth_arm", "truth_K"]
     info = _truth_info(out)
     tkey = list(zip(df.gene, df.truth_run, df.truth_arm, df.truth_K))
@@ -879,7 +987,7 @@ def lr_analyze(out_dir, tol=0.0, eval_cls="population", uv_model="skew3", n_boot
                           for c in met})
 
     mvr = df[df.method == "mv"].groupby(keys + ["arm", "K", "eval", "q", "rep"])[met].mean().reset_index()
-    mvr["eval_base"] = mvr["eval"].str.split("|").str[0]
+    mvr["eval_base"] = np.where(mvr["eval"].str.endswith("|monotone"), mvr["eval"], mvr["eval"].str.split("|").str[0])
     rng = np.random.default_rng(seed)
     qs = np.asarray(LR_GRID, float)
     rows, curves = [], []
@@ -897,13 +1005,80 @@ def lr_analyze(out_dir, tol=0.0, eval_cls="population", uv_model="skew3", n_boot
     pd.concat(curves, ignore_index=True).to_csv(out / "analysis" / f"lr_curves_{uv_model}.csv", index=False)
     print(f"univariate readouts dropped (< {min_plp} observed P/LP): {n_dropped} rows")
     if len(q):
-        show = q[q["eval"] == eval_cls] if eval_cls else q
-        w = show.pivot_table(index=keys + ["arm", "K"], columns=["uv_weight", "side", "measure"], values="qstar",
-                             aggfunc="first")
-        with pd.option_context("display.width", 300, "display.max_columns", 60):
-            print(f"q* by univariate weighting x side x measure ({eval_cls}; univariate {uv_model}, tol {tol})")
-            print(w.to_string())
+        # main: population draws without truth monotonicity violations; sensitivity: all population draws
+        # (Ross 2026-12-10). All eval subsets are in the csv either way.
+        for ec in ([eval_cls] if isinstance(eval_cls, str) else list(eval_cls or [None])):
+            show = q[q["eval"] == ec] if ec else q
+            w = show.pivot_table(index=keys + ["arm", "K"], columns=["uv_weight", "side", "measure"], values="qstar",
+                                 aggfunc="first")
+            with pd.option_context("display.width", 300, "display.max_columns", 60):
+                print(f"q* by univariate weighting x side x measure ({ec}; univariate {uv_model}, tol {tol})")
+                print(w.to_string())
     return q
+
+
+def truth_features(out_dir, diagnostics=None):
+    """Candidate predictors of q per truth (plan Step 4: q formula), from the
+    real rows and the truth -> <out_dir>/analysis/truth_features.csv:
+      D, n_plp / n_ben (B/LB + synonymous) with any readout observed;
+      n_plp_obs_min / _median: observed P/LP per readout (what each
+        univariate fit sees);
+      miss_share (all rows), miss_share_labelled (controls);
+      eff_dim: participation ratio (sum lambda)^2 / sum lambda^2 of the
+        readout correlation on complete rows (1 = one direction, D = independent);
+      uv_auc_max / _mean: per-readout AUC of P/LP vs benign controls,
+        folded to >= 0.5 (information per readout);
+      truth_info_pop: mean |true points| of the truth's population draws
+        (rep 0; how much evidence the truth holds), and its P/LP / B/LB
+        versions; mono_violation_pop: share of population draws dropped by
+        monotone_ok;
+      plus auc_controls (joint cross-validated AUC, complete cases) and
+      rep_gap from the real-data diagnostics csv (percentile_sim real-diagnose;
+      gene-level), and info_gain = auc_controls - uv_auc_max."""
+    from sklearn.metrics import roc_auc_score
+    out = Path(out_dir)
+    diagnostics = diagnostics or ("/data/ross/assay_calibration/labelseq/model_dev/percentile_sim_v2_120726/"
+                                  "analysis/real_diagnostics.csv")
+    seen, rows = set(), []
+    for t in json.loads((out / "tasks.json").read_text()):
+        key = (t["gene"], *t["truth"])
+        if key in seen:
+            continue
+        seen.add(key)
+        tr = get_truth(str(out), t["gene"], *t["truth"])
+        X, code = tr["X"], tr["code"]
+        obs = ~np.isnan(X)
+        plp, ben = code == 0, (code == 1) | (code == 3)
+        nobs = obs[plp].sum(axis=0)
+        cc = obs.all(axis=1)
+        lam = np.clip(np.linalg.eigvalsh(np.corrcoef(X[cc].T)), 0, None) if tr["D"] > 1 else np.ones(1)
+        aucs = []
+        for j in range(tr["D"]):
+            m = obs[:, j] & (plp | ben)
+            a = roc_auc_score(plp[m], X[m, j]) if plp[m].any() and ben[m].any() else np.nan
+            aucs.append(max(a, 1 - a))
+        data, Xe, cls = _eval(tr, 0)
+        lc = _lc(tr)
+        tp = np.abs(P.points(*(2 * [truth_log_lr(tr, Xe)]), lc))
+        keep = monotone_ok(tr, Xe, cls)
+        rows.append(dict(gene=tr["gene"].upper(), truth_run=tr["run"], truth_arm=ARM_OF[tr["arm"]], truth_K=tr["K"],
+                         D=tr["D"], n_plp=int((plp & obs.any(axis=1)).sum()), n_ben=int((ben & obs.any(axis=1)).sum()),
+                         n_plp_obs_min=int(nobs.min()), n_plp_obs_median=float(np.median(nobs)),
+                         miss_share=float(1 - obs.mean()), miss_share_labelled=float(1 - obs[plp | ben].mean()),
+                         eff_dim=float(lam.sum() ** 2 / (lam ** 2).sum()), uv_auc_max=float(np.nanmax(aucs)),
+                         uv_auc_mean=float(np.nanmean(aucs)),
+                         truth_info_pop=float(tp[cls == "population"].mean()),
+                         truth_info_plp=float(tp[cls == "P/LP"].mean()), truth_info_blb=float(tp[cls == "B/LB"].mean()),
+                         mono_violation_pop=float(1 - keep[cls == "population"].mean()),
+                         prior_eval=tr.get("prior_eval", tr["prior"])))
+    df = pd.DataFrame(rows)
+    if Path(diagnostics).exists():
+        dg = pd.read_csv(diagnostics)[["gene", "auc_controls", "rep_gap", "complete_share"]]
+        df = df.merge(dg, on="gene", how="left")
+        df["info_gain"] = df["auc_controls"] - df["uv_auc_max"]
+    (out / "analysis").mkdir(exist_ok=True)
+    df.to_csv(out / "analysis" / "truth_features.csv", index=False)
+    return df
 
 
 def pilot(out_dir, genes, B=2, R=2, workers=1, restarts="production"):
@@ -939,11 +1114,15 @@ if __name__ == "__main__":
     sc = sp.add_parser("score"); sc.add_argument("out_dir")
     c = sp.add_parser("collect"); c.add_argument("out_dir")
     ls = sp.add_parser("lr-score"); ls.add_argument("out_dir"); ls.add_argument("--workers", type=int, default=1)
+    ls.add_argument("--mv-only", action="store_true")
+    ur = sp.add_parser("lr-uv-recompute"); ur.add_argument("out_dir"); ur.add_argument("arrays_dir")
+    ur.add_argument("--workers", type=int, default=8); ur.add_argument("--how", default="raw", choices=("raw", "band"))
     tm = sp.add_parser("truth-priors"); tm.add_argument("out_dir")
+    tf = sp.add_parser("truth-features"); tf.add_argument("out_dir")
     lb = sp.add_parser("lr-uv-band"); lb.add_argument("out_dir"); lb.add_argument("--workers", type=int, default=8)
     la = sp.add_parser("lr-analyze"); la.add_argument("out_dir"); la.add_argument("--tol", type=float, default=0.0)
-    la.add_argument("--eval", default="population"); la.add_argument("--uv-model", default="skew3")
-    la.add_argument("--min-plp", type=int, default=4)
+    la.add_argument("--eval", nargs="+", default=["population|monotone", "population"]); la.add_argument("--uv-model", default="skew3")
+    la.add_argument("--min-plp", type=int, default=4); la.add_argument("--uv-file", default="lr_uv_recomputed.csv")
     a = ap.parse_args()
     if a.cmd == "truths":
         describe(a.genes)
@@ -956,12 +1135,16 @@ if __name__ == "__main__":
     elif a.cmd == "score":
         score(a.out_dir)
     elif a.cmd == "lr-score":
-        lr_score(a.out_dir, a.workers)
+        lr_score(a.out_dir, a.workers, univariate=not a.mv_only)
+    elif a.cmd == "lr-uv-recompute":
+        lr_uv_recompute(a.out_dir, a.arrays_dir, a.workers, a.how)
     elif a.cmd == "truth-priors":
         truth_median_priors(a.out_dir)
+    elif a.cmd == "truth-features":
+        print(truth_features(a.out_dir).round(3).to_string(index=False))
     elif a.cmd == "lr-uv-band":
         lr_uv_band(a.out_dir, a.workers)
     elif a.cmd == "lr-analyze":
-        lr_analyze(a.out_dir, a.tol, a.eval, a.uv_model, min_plp=a.min_plp)
+        lr_analyze(a.out_dir, a.tol, a.eval, a.uv_model, min_plp=a.min_plp, uv_file=a.uv_file)
     else:
         collect(a.out_dir)

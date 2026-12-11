@@ -243,8 +243,13 @@ def odds_path_from_counts(path_abnormal, path_normal, benign_abnormal, benign_no
         notes.append("Added 1 misclassified pathogenic variant to normal function class")
     if pathogenic_controls == 0 or benign_controls == 0:
         return None, None, notes
+    # no benign control in the normal class (the rule adds no pseudocount
+    # there): its OddsPath is undefined (division by zero) -> None, no evidence
+    if benign_normal == 0:
+        notes.append("No benign control in normal function class: no OddsPath")
     return (odds_path_ratio(path_abnormal, pathogenic_controls, benign_abnormal, benign_controls),
-            odds_path_ratio(path_normal, pathogenic_controls, benign_normal, benign_controls), notes)
+            odds_path_ratio(path_normal, pathogenic_controls, benign_normal, benign_controls)
+            if benign_normal else None, notes)
 
 
 def odds_lr(df: pd.DataFrame, clnsig_group: str = "clnsig_group_18_25") -> dict:

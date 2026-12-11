@@ -129,14 +129,15 @@ def pw_mode(spec):
     return spec.get("pattern_weight_mode", "global")
 
 
-def run_model(args, spec, log):
-    """labelseq_report paper-model in its own process, from the environment
-    this module started with (_CLEAN_ENV) plus model_env(spec)."""
+def run_model(args, spec, log, cmd="paper-model", env=None):
+    """labelseq_report `cmd` (default paper-model) in its own process, from
+    the environment this module started with (_CLEAN_ENV) plus
+    model_env(spec) and `env`."""
     saved = dict(os.environ)
     try:
         os.environ.clear()
         os.environ.update(_CLEAN_ENV)
-        run_module("mv_analysis.labelseq_report", ["paper-model", *args], env=model_env(spec), log=log)
+        run_module("mv_analysis.labelseq_report", [cmd, *args], env={**model_env(spec), **(env or {})}, log=log)
     finally:
         os.environ.clear()
         os.environ.update(saved)
@@ -273,15 +274,18 @@ def _pct(L, q):
 
 def stage_evidence():
     RESULTS.mkdir(parents=True, exist_ok=True)
-    rows, tables = [], []
+    rows, rows_multi, tables = [], [], []
     for g in genes():
         m = load_model(g)
         s, lab = m["info"]["spec"], m["eval_label"]
+        # non-default metrics (Ross 2026-12-01): controls measured in >= 2 readouts only
+        lab_multi = np.where((~np.isnan(m["X"])).sum(1) >= 2, lab, -1)
         base = dict(gene=g.upper(), model=model_label(s), arm=s["arm"], K=s["K"], q=s["q"], q_ben=s["q_ben"],
                     n_readouts=len(m["dims"]), n_boots=m["info"]["n_boots"], prior=m["median_prior"])
         for src, pts in (("insample_q", m["points_q"]), ("insample_p5", m["points_p5"]),
                          ("oob_p5", m["oob_points_p5"]), ("univariate", m["uv_points"])):
             rows.append({**base, "source": src, **control_metrics(pts, lab)})
+            rows_multi.append({**base, "source": src, "subset": "multi_readout", **control_metrics(pts, lab_multi)})
         # per-variant table: every assayed variant of the gene
         X, dims = m["X"], [str(d) for d in m["dims"]]
         sa, names = m["sa"], [str(n) for n in m["sample_names"]]
@@ -310,6 +314,7 @@ def stage_evidence():
             t[f"phenotype_{grp}_log_lr_median"] = _median(m[f"aux_L__{grp}"])
         tables.append(t)
     pd.DataFrame(rows).to_csv(RESULTS / "gene_evidence.csv", index=False)
+    pd.DataFrame(rows_multi).to_csv(RESULTS / "gene_evidence_multi_readout.csv", index=False)
     v = pd.concat(tables, ignore_index=True)
     lead = [c for c in v.columns if not c.startswith(("score__", "phenotype_"))]
     v = v[lead[:3] + sorted(c for c in v.columns if c.startswith("score__")) + lead[3:]
@@ -1049,6 +1054,69 @@ def stage_figures():
         plt.close(fig)
 
 
+# ---------------------------------------------------------------- data release (part 2)
+#
+# The data-release outputs of labelseq_report (per-variant release table with
+# Brnich and readout attribution, sankeys, attribution figures, downloads) on the
+# picks: labelseq_report paper-attribution / paper-table / paper-figures /
+# paper-bundle, each in its own process, writing to <work>/release (the same
+# layout as the archived-fit report in mv_outputs/).
+
+RELEASE = WORK / "release"
+ATTR = RELEASE / "attribution"
+ATTR_WORKERS = int(os.environ.get("MV_LABELSEQ_ATTR_WORKERS", "24"))
+RELEASE_FIGS = {"figures_non_nu/excalibr_to_mv_panels.png": "release_excalibr_to_mv_panels.png",
+                "figures_non_nu/brnich_to_mv_panels.png": "release_brnich_to_mv_panels.png",
+                "fig_attribution_non_nu.png": "release_attribution.png",
+                "fig_attribution_non_nu.pdf": "release_attribution.pdf"}
+
+
+def release_env():
+    return {"MV_LABELSEQ_OUTPUT_DIR": str(RELEASE)}
+
+
+def _attribution_stage(gene):
+    spec = resolve_pick(gene)
+    cond = Path(spec["condition"])
+
+    def run():
+        SPECS.mkdir(parents=True, exist_ok=True)
+        f = SPECS / f"attr__{gene}.json"
+        f.write_text(json.dumps(spec, indent=1))
+        run_model(["--spec", f, "--models", MODELS, "--workers", ATTR_WORKERS], spec,
+                  LOGS / f"attribution_{gene}.log", cmd="paper-attribution", env=release_env())
+    return Stage(f"attribution_{gene}", run=run, params=spec, deps=[f"model_{gene}"],
+                 code=MODEL_CODE + [MV / "review_assay_contribution.py", MV / "review_decomposition.py",
+                                    MV / "brnich_regions.py"],
+                 inputs=[cond / "bootstrap_results.json.gz", cond / "bootscheme_oob.csv", (UV_CALIB_DIR, f"{gene}_*/*")],
+                 outputs=[ATTR / f"{gene}.npz", ATTR / f"{gene}.json"],
+                 doc=f"{gene}: readout attribution (exact Shapley, leave-one-out) and per-readout univariate points")
+
+
+def _first_spec():
+    return resolve_pick(genes()[0])
+
+
+def stage_release_table():
+    run_model(["--picks", WORK / "picks_resolved.json", "--models", MODELS], _first_spec(),
+              LOGS / "release_table.log", cmd="paper-table", env=release_env())
+
+
+def stage_release_figures():
+    run_model(["--picks", WORK / "picks_resolved.json"], _first_spec(), LOGS / "release_figures.log",
+              cmd="paper-figures", env=release_env())
+    FIGS.mkdir(parents=True, exist_ok=True)
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    for src, dst in RELEASE_FIGS.items():
+        shutil.copyfile(RELEASE / src, FIGS / dst)
+    shutil.copyfile(RELEASE / "sankeys" / "summary.csv", RESULTS / "release_sankey_summary.csv")
+
+
+def stage_release_bundle():
+    run_model(["--picks", WORK / "picks_resolved.json"], _first_spec(), LOGS / "release_bundle.log",
+              cmd="paper-bundle", env=release_env())
+
+
 # ---------------------------------------------------------------- manuscript
 
 SOURCE_TEX = {"IGVF2_grant_proposal_details.tex"}  # source material in the paper folder, not paper text
@@ -1204,7 +1272,7 @@ def stage_manuscript():
     reg.table("tab:labelseq_phenotype_single", "\n".join(lines), inputs=src_ps)
     # data tables and figures as real files
     (GEN / "tables").mkdir(parents=True, exist_ok=True)
-    for f in ("gene_evidence.csv", "phenotype_evidence.csv", "phenotype_single_readout.csv",
+    for f in ("gene_evidence.csv", "gene_evidence_multi_readout.csv", "phenotype_evidence.csv", "phenotype_single_readout.csv",
               "labelseq_variant_evidence.tsv.gz"):
         shutil.copyfile(RESULTS / f, GEN / "tables" / f)
         reg.output(GEN / "tables" / f, "A", f)
@@ -1238,7 +1306,8 @@ def build_pipeline():
               doc="resolve picks; ClinVar marker per condition"),
         *model_stages,
         Stage("evidence", run=stage_evidence, deps=all_models, code=[stage_evidence, control_metrics, _mcc],
-              outputs=[RESULTS / "gene_evidence.csv", RESULTS / "labelseq_variant_evidence.tsv.gz"]),
+              outputs=[RESULTS / "gene_evidence.csv", RESULTS / "gene_evidence_multi_readout.csv",
+                       RESULTS / "labelseq_variant_evidence.tsv.gz"]),
         Stage("phenotype", run=stage_phenotype, deps=ph,
               code=[stage_phenotype, phenotype_metrics, MV / "phenotype_evidence.py", MV / "phenotype_samples.py"],
               outputs=[RESULTS / "phenotype_evidence.csv"] + [FIGS / f"phenotype_{g}.png" for g in phenotype_genes()]),
@@ -1257,7 +1326,25 @@ def build_pipeline():
               doc="evidence with vs without pattern-weight re-estimation (MV paper rule)"),
         Stage("figures", run=stage_figures, deps=["evidence"] + all_models,
               code=[stage_figures, MV / "gene_3d_evidence.py"], outputs=[FIGS / "gene_evidence.png"]),
-        Stage("manuscript", run=stage_manuscript, deps=["picks", "evidence", "phenotype", "phenotype_single", "figures"],
+        *[_attribution_stage(g) for g in genes()],
+        Stage("release_table", run=stage_release_table, deps=["picks"] + all_models + [f"attribution_{g}" for g in genes()],
+              code=[stage_release_table, run_model, MV / "labelseq_report.py", MV / "brnich_regions.py",
+                    MV / "variant_tables.py", REPO_ROOT / "analysis" / "oddspath_computation" / "compute_oddspath.py"],
+              inputs=[LABELSEQ_INPUT],
+              outputs=[RELEASE / "labelseq_variant_table.tsv.gz", RELEASE / "brnich_readouts.csv",
+                       RELEASE / "checks.json", RELEASE / "README.md"],
+              doc="release table on the picks: evidence, Brnich, attribution, univariate, ClinVar labels"),
+        Stage("release_figures", run=stage_release_figures, deps=["release_table"],
+              code=[stage_release_figures, MV / "labelseq_report.py", MV / "sankey_plot_flat.py"],
+              outputs=[RELEASE / "sankeys", RELEASE / "figures_non_nu", RESULTS / "release_sankey_summary.csv"]
+              + [FIGS / d for d in RELEASE_FIGS.values()],
+              doc="sankeys (ExCALIBR / Brnich -> MV), panels, attribution figure"),
+        Stage("release_bundle", run=stage_release_bundle, deps=["release_table", "release_figures"],
+              code=[stage_release_bundle, MV / "labelseq_report.py"],
+              outputs=[RELEASE / "labelseq_input_with_evidence.tsv.gz"],
+              doc="input-joined table and the main / full downloads (tar.gz beside release/)"),
+        Stage("manuscript", run=stage_manuscript, deps=["picks", "evidence", "phenotype", "phenotype_single", "figures",
+                                                        "release_table", "release_figures"],
               inputs=paper_tex, code=[stage_manuscript, tok, paper_tex],
               outputs=[GEN / "macros.tex", META / "manifest.json"]),
     ]

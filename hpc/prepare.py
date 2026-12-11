@@ -1229,11 +1229,15 @@ def _generate_bootstrap_fit_jobs(ms, dataset_label, gene, save_dir, N_BOOTSTRAPS
     # can check it rebuilt the same strata.
     ms_fit, strata = ms, None
     if fit_options.get("strata"):
-        from src.assay_calibration.fit_utils.strata import row_annotations, build_strata, StrataView
+        from src.assay_calibration.fit_utils.strata import (row_annotations, build_strata, StrataView,
+                                                            membership_annotations)
         if fit_options.get("tied_population"):
             raise NotImplementedError("tied_population is not defined for a stratified fit")
-        ann = row_annotations(ms, _integrated_df_cached() if getattr(ms, "_row_atoms", None) is not None
-                              and getattr(ms, "row_meta", None) is None else None, gene=gene)
+        if fit_options.get("strata_by", "consequence") == "membership":
+            ann = membership_annotations(ms)
+        else:
+            ann = row_annotations(ms, _integrated_df_cached() if getattr(ms, "_row_atoms", None) is not None
+                                  and getattr(ms, "row_meta", None) is None else None, gene=gene)
         # Rows the fit will use: observed in its calibrated dimensions (a
         # single calibration cluster may drop a poorly connected assay; the
         # fitter then drops rows measured only there). Scoring rebuilds the
@@ -1250,7 +1254,9 @@ def _generate_bootstrap_fit_jobs(ms, dataset_label, gene, save_dir, N_BOOTSTRAPS
         sdir = os.path.join(os.path.dirname(save_dir.rstrip("/")), "strata")
         os.makedirs(sdir, exist_ok=True)
         with open(os.path.join(sdir, f"{dataset_label}.json"), "w") as f:
-            json.dump(dict(strata.to_dict(), bootstrap_scheme=fit_options.get("bootstrap_scheme", "stratum_pattern"),
+            json.dump(dict(strata.to_dict(),
+                           **({"strata_by": "membership"} if fit_options.get("strata_by") == "membership" else {}),
+                           bootstrap_scheme=fit_options.get("bootstrap_scheme", "stratum_pattern"),
                            bootstrap_min_cell=int(fit_options.get("bootstrap_min_cell", 5)),
                            bootstrap_n_minus_one=bool(fit_options.get("bootstrap_n_minus_one", False))), f, indent=1)
     proportions, path_factor = pathogenic_share_proportions(ms_fit, pathogenic_share)
@@ -1329,6 +1335,12 @@ def _generate_bootstrap_fit_jobs(ms, dataset_label, gene, save_dir, N_BOOTSTRAPS
                 # Opt-in, approximate: only added when set.
                 if fit_options.get("component_pool", "standard") != "standard":
                     fit_kwargs["component_pool"] = fit_options["component_pool"]
+                if fit_options.get("pool_fit", "staged") != "staged":
+                    fit_kwargs["pool_fit"] = fit_options["pool_fit"]
+                if fit_options.get("staged_source", "plp") != "plp":
+                    fit_kwargs["staged_source"] = fit_options["staged_source"]
+                if fit_options.get("staged_estep"):
+                    fit_kwargs["staged_estep"] = True
                 if fit_options.get("bootstrap_strata", "sample") != "sample":
                     fit_kwargs["bootstrap_strata"] = fit_options["bootstrap_strata"]
                 if fit_options.get("completed_moments_einsum", "exact") != "exact":
@@ -2105,6 +2117,10 @@ def _add_pathogenic_share_arg(p):
                         "(membership x consequence x splice flag; fit_utils/strata.py) as the "
                         "samples, composites rebuilt at scoring. Writes strata/<dataset>.json "
                         "and a strata.txt marker that mv_analysis/config.py reads.")
+    p.add_argument("--strata-by", default="consequence", choices=["consequence", "membership"],
+                   help="--strata: consequence (default) = membership x consequence x splice flag; "
+                        "membership = membership combinations only (no consequence split; every "
+                        "sample rebuilt from all its rows, no one-hot split).")
     p.add_argument("--strata-min", type=int, default=5,
                    help="--strata: strata with fewer rows merge into a same-role sibling (default 5).")
     p.add_argument("--bootstrap-scheme", default=None,
@@ -2194,6 +2210,9 @@ def _fit_options(args):
     if (getattr(args, "component_pool", "standard") != "standard"
             and getattr(args, "regularization_type", None) != args.component_pool):
         raise SystemExit(f"--component-pool {args.component_pool} needs --extra-sample {args.component_pool}")
+    if (getattr(args, "pool_fit", "staged") != "staged"
+            and getattr(args, "component_pool", "standard") == "standard"):
+        raise SystemExit("--pool-fit standard needs --component-pool all_assayed")
     return {"weight_neff": getattr(args, "weight_neff", "weighted"),
             "tied_population": bool(getattr(args, "tied_population", False)),
             "noise_floor": bool(getattr(args, "noise_floor", False)),
@@ -2202,6 +2221,8 @@ def _fit_options(args):
                                       if getattr(args, "components_file", None) else None),
             "strata": bool(getattr(args, "strata", False)),
             "strata_min": getattr(args, "strata_min", 5),
+            **({"strata_by": args.strata_by}
+               if getattr(args, "strata_by", "consequence") != "consequence" else {}),
             "bootstrap_scheme": getattr(args, "bootstrap_scheme", None),
             "bootstrap_min_cell": getattr(args, "bootstrap_min_cell", 5),
             "bootstrap_n_minus_one": bool(getattr(args, "bootstrap_n_minus_one", False)),
@@ -2216,6 +2237,11 @@ def _fit_options(args):
                if getattr(args, "component_pool", "standard") != "standard" else {}),
             **({"bootstrap_strata": args.bootstrap_strata}
                if getattr(args, "bootstrap_strata", "sample") != "sample" else {}),
+            **({"pool_fit": args.pool_fit}
+               if getattr(args, "pool_fit", "staged") != "staged" else {}),
+            **({"staged_source": args.staged_source}
+               if getattr(args, "staged_source", "plp") != "plp" else {}),
+            **({"staged_estep": True} if getattr(args, "staged_estep", False) else {}),
             **({"row_balance_beta": float(args.row_balance_beta)}
                if getattr(args, "row_balance_beta", None) is not None else {}),
             **({"gaussian_only": True} if getattr(args, "gaussian_only", False) else {})}
@@ -2526,6 +2552,11 @@ def main():
                               "assayed variant (needs --extra-sample all_assayed), then refit each "
                               "labelled sample's weights with the components frozen. Default "
                               "standard leaves jobs unchanged.")
+    p_multi.add_argument("--pool-fit", default="staged", choices=["staged", "standard"],
+                         help="EXPERIMENTAL, with --component-pool all_assayed. staged (default): EM on "
+                              "the pool alone, then frozen-component weight refit (staged all-assayed). "
+                              "standard: the all-assayed sample (assayed minus labelled) beside the "
+                              "labelled samples in the usual EM (standard all-assayed).")
     p_multi.add_argument("--max-dimensions", type=int, default=None,
                          help="Skip genes with more datasets than this")
     p_multi.add_argument("--population-type", default=None)
@@ -2724,6 +2755,16 @@ def main():
                                "all_assayed sample (needed by --component-pool all_assayed).")
     p_mv_all.add_argument("--component-pool", default="standard", choices=["standard", "all_assayed"],
                           help="See `multivariate --help`.")
+    p_mv_all.add_argument("--pool-fit", default="staged", choices=["staged", "standard"],
+                          help="See `multivariate --help`.")
+    p_mv_all.add_argument("--staged-source", default="plp", choices=["plp", "tail"],
+                          help="EXPERIMENTAL, --init-strategy staged: where the K-1 non-benign start "
+                               "components come from. plp (default): P/LP rows, padded with the nearest "
+                               "low-benign-density rows when too few. tail: P/LP rows plus every row in "
+                               "the bottom 10%% of benign density.")
+    p_mv_all.add_argument("--staged-estep", action="store_true",
+                          help="EXPERIMENTAL, --init-strategy staged: start the EM from one E-step's "
+                               "weights on the uniform 1/K (as the k-means start does), not 1/K itself.")
     p_mv_all.add_argument("--bootstrap-strata", "--pool-strata", dest="bootstrap_strata", default="sample",
                           choices=["sample", "membership"],
                           help="EXPERIMENTAL, any MV fit: bootstrap strata. sample "

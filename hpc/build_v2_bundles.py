@@ -364,7 +364,35 @@ LABELSEQ_ARMS = {
     "kmeans_allassayed": ["--extra-sample", "all_assayed", "--component-pool", "all_assayed"],
     "staged_allassayed": ["--init-strategy", "staged", "--extra-sample", "all_assayed",
                           "--component-pool", "all_assayed"],
+    # standard all-assayed (Ross 2026-12-10): staged start, the all-assayed sample
+    # (assayed minus labelled) beside the labelled samples in the usual EM, no frozen refit
+    "standard_allassayed": ["--init-strategy", "staged", "--extra-sample", "all_assayed",
+                            "--component-pool", "all_assayed", "--pool-fit", "standard"],
+    "kmeans_standard_allassayed": ["--extra-sample", "all_assayed", "--component-pool", "all_assayed",
+                                   "--pool-fit", "standard"],
 }
+# Start x fit grid (Ross 2026-12-10): starts k-means / staged (P/LP, padded) / tail
+# (P/LP + bottom 10% benign density of all assayed); staged starts begin from one
+# E-step's weights like the k-means start (--staged-estep). Fits: standard one-hot
+# or membership-only strata (each sample rebuilt from all its rows), each with or
+# without the all-assayed sample.
+_ST = ["--init-strategy", "staged", "--staged-estep"]
+_STR = ["--strata", "--strata-by", "membership"]
+_AA = ["--extra-sample", "all_assayed"]
+_AAS = [*_AA, "--component-pool", "all_assayed", "--pool-fit", "standard"]
+LABELSEQ_ARMS.update({
+    "staged_standard_e": _ST,
+    "strata_kmeans": _STR,
+    "strata_staged": [*_STR, *_ST],
+    "standard_allassayed_e": [*_AAS, *_ST],
+    "standard_allassayed_tail": [*_AAS, *_ST, "--staged-source", "tail"],
+    "strata_kmeans_allassayed": [*_AA, *_STR],
+    "strata_staged_allassayed": [*_AA, *_STR, *_ST],
+    "strata_tail_allassayed": [*_AA, *_STR, *_ST, "--staged-source", "tail"],
+})
+LABELSEQ_START_GRID = ["kmeans_standard", "staged_standard_e", "strata_kmeans", "strata_staged",
+                       "kmeans_standard_allassayed", "standard_allassayed_e", "standard_allassayed_tail",
+                       "strata_kmeans_allassayed", "strata_staged_allassayed", "strata_tail_allassayed"]
 LABELSEQ_DEFAULT_ARMS = ["kmeans_standard", "staged_allassayed"]  # Ross 2026-12-01: standard vs staged all-assayed only
 LABELSEQ_GENES = ["BRAF", "CRAF", "EGFR", "KRAS", "MEK1", "MEK2", "MET", "MRAS", "RET", "SHP2", "SOS1"]
 LABELSEQ_K = [3, 4, 5, 6]

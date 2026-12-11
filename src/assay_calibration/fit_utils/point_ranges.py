@@ -16,51 +16,74 @@ from collections import defaultdict
 # import seaborn as sns
 # logging.getLogger('matplotlib').setLevel(logging.ERROR)
 
+def _liberal_envelope_monotonicity(point_ranges, scoreset_flipped=False, log_f=None):
+    """Liberal monotonicity as a running envelope over the raw fragments (in place).
+
+    For each direction, the fragments of all its tiers are walked outward, from the indeterminate middle
+    toward that direction's tail (pathogenic toward low scores, benign toward high; reversed if
+    ``scoreset_flipped``). The tier never decreases along the walk:
+      - a fragment weaker than a tier already reached is raised to it;
+      - a gap between two fragments (a hole where the LR+ bound wobbles back across a threshold) takes the
+        tier reached before the gap, i.e. the weaker, inner side;
+      - the space before the innermost fragment is not filled (that is the indeterminate zone), and nothing
+        beyond the outermost fragment is added here (extend_points_to_xlims does that).
+    Holes at several positions or tiers are each filled this way, so the output is one contiguous,
+    non-decreasing run of tiers per direction.
+
+    Fragments separated by evidence of the other direction are not one run: there the walk keeps only the
+    run at the direction's own tail and drops the rest (e.g. a benign fragment far out on the pathogenic
+    side), so a gap is never filled across opposite evidence.
+
+    Replaces (2026-12-10, Ross) the earlier rule that kept only the innermost fragment of each tier and
+    dropped the others without reassigning their span, which left zero-evidence holes inside an evidence
+    range (CARD11 lof_cadins_blb p.Glu856Lys OOB -7 -> 0; TP53 Kato NOXA / Fortuno OOB holes).
+    """
+    frags = [(float(lo), float(hi), int(k)) for k, v in point_ranges.items() if v is not None
+             for lo, hi in v]
+    new = {k: [] for k in point_ranges}
+    for sign in (1, -1):
+        own = [f for f in frags if sign * f[2] > 0]
+        if not own:
+            continue
+        opp_mids = [(lo + hi) / 2 for lo, hi, k in frags if sign * k < 0]
+        increasing = (sign < 0) != bool(scoreset_flipped)  # outward = toward higher scores
+        own.sort(key=lambda f: f[0] if increasing else -f[1])
+        start = 0
+        for i in range(1, len(own)):
+            a, b = (own[i - 1][1], own[i][0]) if increasing else (own[i][1], own[i - 1][0])
+            if any(a < m < b for m in opp_mids):
+                start = i
+        if start:
+            print(f"  liberal monotonicity: dropping {own[:start]} (separated from the tail by opposite evidence)",
+                  file=log_f)
+        segs, cur = [], 0
+        for lo, hi, k in own[start:]:
+            if segs:  # fill the gap with the tier reached so far
+                if increasing and lo > segs[-1][1]:
+                    segs[-1][1] = lo
+                elif not increasing and hi < segs[-1][0]:
+                    segs[-1][0] = hi
+            if abs(k) > abs(cur):
+                cur = k
+            if segs and segs[-1][2] == cur:
+                if increasing:
+                    segs[-1][1] = max(segs[-1][1], hi)
+                else:
+                    segs[-1][0] = min(segs[-1][0], lo)
+            else:
+                segs.append([lo, hi, cur])
+        for lo, hi, k in segs:
+            new[k].append([lo, hi])
+    for k in point_ranges:
+        point_ranges[k] = new.get(k, [])
+
+
 def enforce_monotonicity_point_ranges(point_ranges, point_values, score_range, scoreset_flipped=False, liberal=False, log_f=None):
 
-    
     if liberal:
-        # print('enforcing monotonicity in points...',file=log_f)
-        for i in point_values:
-            point = i # pathogenic
-            if len(point_ranges[point]) != 0:
-                point_ranges[point] = [point_ranges[point][-1]] if not scoreset_flipped else [point_ranges[point][0]]
-                    
-            point = -i # benign
-            if len(point_ranges[point]) != 0:
-                point_ranges[point] = [point_ranges[point][0]] if not scoreset_flipped else [point_ranges[point][-1]]
-
-        # make sure none overlap
-        for i in point_values:
-            for j in point_values:
-                if j <= i:
-                    continue
-
-                
-                point_i = i # pathogenic
-                point_j = j # pathogenic
-
-                if len(point_ranges[point_i]) != 0 and len(point_ranges[point_j]) != 0:
-                    # 2d array, should be flattened but idk if will break things
-                    # if point_j encompasses point_i (in case of sudden spike), remove point_i
-                    if point_ranges[point_i][0][0] >= point_ranges[point_j][0][0] and point_ranges[point_i][0][1] <= point_ranges[point_j][0][1]:
-                        point_ranges[point_i] = []
-
-                
-                point_i = -i # benign
-                point_j = -j # benign
-                
-                if len(point_ranges[point_i]) != 0 and len(point_ranges[point_j]) != 0:
-                    # print(f"Checking if {point_j} encompasses {point_i}: "
-                          # f"{point_ranges[point_i][0]} vs {point_ranges[point_j][0]}", file=log_f)
-                    
-                    if point_ranges[point_i][0][0] >= point_ranges[point_j][0][0] and \
-                       point_ranges[point_i][0][1] <= point_ranges[point_j][0][1]:
-                        print(f"  -> Removing {point_i}", file=log_f)
-                        point_ranges[point_i] = []
-                
+        _liberal_envelope_monotonicity(point_ranges, scoreset_flipped=scoreset_flipped, log_f=log_f)
         return
-    
+
     max_path_points = None
     max_ben_points = None
     
@@ -195,8 +218,10 @@ def drop_wrong_side_pathogenic_fragments(point_ranges, point_values, benign_cent
     """Single-direction postprocessing: drop raw pathogenic fragments on the wrong side of the benign reference.
 
     Called on the RAW point ranges, before the first enforce_monotonicity_point_ranges pass of the plain
-    (non-bidirectional) postprocessing. On that path, liberal monotonicity keeps, per tier, the fragment
-    nearest the benign side, and extend_points_to_xlims then stretches it to the pathogenic-side limit. A
+    (non-bidirectional) postprocessing. On that path, liberal monotonicity (before 2026-12-10) kept, per
+    tier, the fragment nearest the benign side, and extend_points_to_xlims then stretched it to the
+    pathogenic-side limit; the envelope rule that replaced it fills gaps between same-direction fragments
+    that have no benign evidence between them, which would bridge the same spurious rise. A
     spurious far-tail rise of LR+ on the benign side (e.g. a handful of variants past the benign peak)
     therefore either becomes evidence across the whole score range (BARD1_IGVF at assay scale; SFPQ_IGVF
     with prior 0.1) or cuts the genuine pathogenic range back to an island (PALB2_IGVF, CTCF_IGVF at
@@ -536,9 +561,9 @@ def clean_benign_fragments_no_extend(point_ranges, point_values, score_range=Non
     -- i.e. a clean -1,-2,-1, with the noisy middle -1 fragment correctly
     absorbed into -2's territory. (Plain liberal-mode
     enforce_monotonicity_point_ranges is NOT used here even though
-    liberal=True mirrors it conceptually -- its "keep only one fragment
-    total" rule would discard one of the two genuine flanking regions
-    rather than merely absorbing the noise between them.)
+    liberal=True mirrors it conceptually -- its envelope walks outward
+    from the middle to ONE tail, so it would raise the -1 flanks to -2
+    rather than keep two genuine flanking regions around a -2 core.)
 
     liberal=False: reuses the EXACT canonical strict
     enforce_monotonicity_point_ranges algorithm, called TWICE with no
@@ -892,18 +917,36 @@ def compute_lr_filtered_pathogenic_mask(
     return mask, n_labeled, int(keep.sum())
 
 
+def _subtraction_excess(w_P_raw, w_N):
+    """Total per-component excess of the raw pathogenic weights over the anchor: sum_k max(0, w_P_raw[k] - w_N[k])."""
+    return float(np.maximum(np.asarray(w_P_raw, dtype=float) - np.asarray(w_N, dtype=float), 0.0).sum())
+
+
 def _w_D_subtraction(w_P_raw, w_N):
     """Excess-weight w_D construction: max(0, w_P_raw - w_N), renormalized.
 
-    Returns None (degenerate) when w_P_raw <= w_N on every component. See
-    compute_pathomechanism_pathogenic_density's docstring for the full
+    See compute_pathomechanism_pathogenic_density's docstring for the full
     rationale -- N gets priority on ambiguous/overlapping mass, D only gets
     credit for clearly exceeding it.
+
+    Degenerate fits (total excess <= _PATHOMECHANISM_MATCH_FRAC_FLOOR, i.e. the
+    pathogenic-labeled mixture is the anchor mixture up to at most 1% of its
+    weight) return the anchor weights themselves, so f_D == f_N: the
+    pathogenic-direction LR is exactly 1 everywhere and the fit is KEPT. This
+    matches the standard (no-correction) path, which keeps a bootstrap fit
+    whose pathogenic and benign mixtures coincide (LR 1, prior at its EM
+    start), and the boundary estimator's floor below. Dropping such fits
+    instead would keep only the resamples in which the P/LP happen to separate
+    from the anchor, biasing the bootstrap bounds toward evidence. The floor
+    (rather than an exact-zero test) also catches fits whose excess is only
+    floating-point residue (~1e-10), which renormalizing would otherwise
+    blow up into a full measured-mechanism density. (Decision 2026-12-10.)
     """
     excess = np.maximum(np.asarray(w_P_raw, dtype=float) - np.asarray(w_N, dtype=float), 0.0)
     total = float(excess.sum())
-    if total <= 0.0:
-        return None
+    if total <= _PATHOMECHANISM_MATCH_FRAC_FLOOR:
+        w_N = np.asarray(w_N, dtype=float)
+        return w_N / w_N.sum()
     return excess / total
 
 
@@ -1036,16 +1079,13 @@ def compute_pathomechanism_pathogenic_density(
     vs 0.1).
 
     Returns (pathogenic_density_at_population_points, mechanism_match_frac_hat).
-    Returns (None, np.nan) when w_P_raw <= w_N on every component (no
-    assay-relevant excess signal at all -- degenerate). get_fit_prior
-    discards this individual bootstrap fit from prior estimation rather
-    than falling back to the raw pathogenic density for it: that raw
-    density is itself the degenerate case this correction exists to move
-    away from (e.g. a fit that collapses w_P_raw onto the same component as
-    the anchor, so the two densities are identical and any downstream prior
-    EM is a trivial fixed point). process_component_fits falls back to
-    raw-density prior estimation only if every bootstrap fit for the combo
-    is degenerate this way.
+    Degenerate fits (no excess beyond _PATHOMECHANISM_MATCH_FRAC_FLOOR, e.g. a
+    fit that collapses w_P_raw onto the anchor's components) are kept with
+    f_D == f_N (see _w_D_subtraction): their pathogenic-direction LR is 1
+    everywhere and the EM, having no likelihood signal, stays at its start --
+    the same handling the standard path gives a fit whose pathogenic and
+    benign mixtures coincide. (Before 2026-12-10 these fits returned
+    (None, np.nan) and were dropped from both directions.)
     """
     w_D = _w_D_subtraction(w_P_raw, w_N)
     if w_D is None:
@@ -1141,6 +1181,29 @@ def _pathomechanism_boundary_match_frac(f_N_at_labeled, f_Praw_at_labeled):
     return 1.0 - boundary
 
 
+def _pathomechanism_densities_identical(f_N_at_labeled, f_Praw_at_labeled):
+    """True when the pathogenic-labeled and anchor densities coincide at every informative labeled point
+    (relative tolerance 1e-6): a degenerate bootstrap fit whose P/LP mixture is the anchor mixture."""
+    f_N_at_labeled = np.asarray(f_N_at_labeled, dtype=float)
+    f_Praw_at_labeled = np.asarray(f_Praw_at_labeled, dtype=float)
+    valid = f_N_at_labeled > 0
+    return bool(np.any(valid)) and bool(np.allclose(f_Praw_at_labeled[valid], f_N_at_labeled[valid], rtol=1e-6, atol=0))
+
+
+def _pathomechanism_boundary_match_frac_kept(f_N_at_labeled, f_Praw_at_labeled):
+    """_pathomechanism_boundary_match_frac for the correction itself (prior and LR curves), keeping degenerate fits.
+
+    When the two densities coincide, the boundary identity gives 1 - 1 = 0 and the fit used to be dropped from
+    both directions. Instead it is kept as match_frac = 1 (nothing shows an unmeasured share), so f_D = f_Praw =
+    f_N: pathogenic-direction LR 1 everywhere and, in the default product joint-prior mode, P(Y=1,M=1) = P(Y=1)
+    as on the standard path -- the same keep-not-drop handling as _w_D_subtraction (decision 2026-12-10).
+    _pathomechanism_boundary_match_frac itself is unchanged, since analyses call it directly as a share estimate.
+    """
+    if _pathomechanism_densities_identical(f_N_at_labeled, f_Praw_at_labeled):
+        return 1.0
+    return _pathomechanism_boundary_match_frac(f_N_at_labeled, f_Praw_at_labeled)
+
+
 def compute_pathomechanism_pathogenic_density_boundary(
     labeled_scores, population, params, w_P_raw, w_N, multivariate=False,
 ):
@@ -1190,7 +1253,7 @@ def compute_pathomechanism_pathogenic_density_boundary(
     f_Praw_at_labeled = density_utils.joint_densities(
         labeled_scores, params, w_P_raw, multivariate=multivariate
     ).sum(axis=0)
-    match_frac = _pathomechanism_boundary_match_frac(f_N_at_labeled, f_Praw_at_labeled)
+    match_frac = _pathomechanism_boundary_match_frac_kept(f_N_at_labeled, f_Praw_at_labeled)
     # match_frac == 1 is a legitimate value here (see
     # _pathomechanism_boundary_match_frac's docstring) -- unlike every other
     # prior-type quantity in this module, so this uses <= 1, not < 1.
@@ -1308,7 +1371,7 @@ def compute_pathomechanism_lr_curves(fit, score_range, w_P_raw, w_N_anchor,
             labeled_scores, params, w_N_anchor, multivariate=multivariate).sum(axis=0)
         f_Praw_at_labeled = density_utils.joint_densities(
             labeled_scores, params, w_P_raw, multivariate=multivariate).sum(axis=0)
-        match_frac = _pathomechanism_boundary_match_frac(f_N_at_labeled, f_Praw_at_labeled)
+        match_frac = _pathomechanism_boundary_match_frac_kept(f_N_at_labeled, f_Praw_at_labeled)
         log_fD = None
         # match_frac == 1 is legitimate here (see
         # _pathomechanism_boundary_match_frac's docstring) -- <= 1, not < 1.
@@ -1411,6 +1474,15 @@ def mechanism_match_frac_per_fit(fit, scores, sample_assignments, benign_method,
     if method == "boundary" and boundary_points is not None:
         labeled = np.asarray(boundary_points, dtype=float)
     population = scores[sa[:, gnomad_idx]]
+    # Degenerate fits are kept by the correction itself (f_D == f_N, LR 1), but their share is not identified:
+    # the diagnostic leaves them out (nan), as it did before they were kept.
+    w_P = np.asarray(weights[pathogenic_idx], dtype=float)
+    if method == "subtraction" and _subtraction_excess(w_P, w_N) <= _PATHOMECHANISM_MATCH_FRAC_FLOOR:
+        return np.nan
+    if method == "boundary" and _pathomechanism_densities_identical(
+            density_utils.joint_densities(labeled, params, np.asarray(w_N, dtype=float)).sum(axis=0),
+            density_utils.joint_densities(labeled, params, w_P).sum(axis=0)):
+        return np.nan
     try:
         _, frac = apply_pathomechanism_correction(method, labeled, population, params, weights[pathogenic_idx],
                                                   np.asarray(w_N, dtype=float))
@@ -1567,6 +1639,11 @@ def get_fit_prior(fit, scoreset_or_scores, benign_method, pathogenic_idx=0, beni
             weights[pathogenic_idx], w_N_anchor, **pathomechanism_kwargs,
         )
         if corrected is None:
+            # Reached only by 'masking' (no component with w_P_raw > w_N) and
+            # by an invalid boundary estimate (nan). 'subtraction' and the
+            # boundary estimator keep degenerate fits with f_D == f_N instead
+            # (see _w_D_subtraction / _pathomechanism_boundary_match_frac_kept,
+            # decision 2026-12-10). Original rationale for discarding:
             # No assay-relevant excess anywhere (w_P_raw <= w_N on every
             # component) -- this bootstrap fit's own raw pathogenic density
             # IS the degenerate reference this correction exists to move
