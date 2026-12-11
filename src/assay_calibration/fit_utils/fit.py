@@ -306,6 +306,40 @@ def _gauss_marginal_logpdf(X, mu, cov):
     return out
 
 
+def _kmeans_init_observed(Xs, Xref, **kw):
+    """kmeans_init_mv on the rows Xs, robust to readouts with no observed value
+    in Xs (MV main 2026-12-11: PTEN bootstraps whose B/LB + synonymous rows
+    miss the Mighell readout gave a NaN benign start). Such readouts are left
+    out of the k-means and given every row's (Xref) mean and variance, no skew
+    and no covariance with the other readouts. All readouts observed -> the
+    plain call, unchanged."""
+    from .cfusn.initializations import kmeans_init_mv
+    obs = ~np.isnan(Xs).all(axis=0)
+    if obs.all():
+        return kmeans_init_mv(Xs, **kw)
+    d = Xs.shape[1]
+    mu_ref = np.nanmean(Xref, axis=0)
+    var_ref = np.nanvar(Xref, axis=0)
+    var_ref = np.where(np.isfinite(var_ref) & (var_ref > 0), var_ref, 1.0)
+    mu_ref = np.where(np.isfinite(mu_ref), mu_ref, 0.0)
+    if obs.any():
+        sub, km = kmeans_init_mv(Xs[:, obs], **kw)
+    else:
+        sub, km = [(np.zeros(0), np.zeros((0, max(int(kw.get("latent_q", 1)), 1))), np.zeros((0, 0)))] \
+            * int(kw.get("n_clusters", 1)), None
+    out = []
+    for mu_s, De_s, G_s in sub:
+        mu = mu_ref.copy()
+        mu[obs] = np.asarray(mu_s, float)
+        De_s = np.asarray(De_s, float)
+        De = np.zeros((d,) + De_s.shape[1:])
+        De[obs] = De_s
+        G = np.diag(var_ref)
+        G[np.ix_(obs, obs)] = np.asarray(G_s, float)
+        out.append((mu, De, G))
+    return out, km
+
+
 def staged_initial_params(X, membership, n_components, latent_q, rng, pathogenic_idx, benign_idx,
                           candidate_mask=None, outlier_quantile=10.0, lambda_index=0, source="plp"):
     """Staged starting point: 1 k-means component on the benign rows (B/LB +
@@ -324,15 +358,14 @@ def staged_initial_params(X, membership, n_components, latent_q, rng, pathogenic
     the bottom ``outlier_quantile`` % of benign log-density (the abnormal tail
     of the assayed variants), not only the shortfall nearest the P/LP.
     Returns (params, info)."""
-    from .cfusn.initializations import kmeans_init_mv
     membership = np.asarray(membership, dtype=bool)
     d = X.shape[1]
     ben = membership[:, list(benign_idx)].any(axis=1)
     pth = membership[:, pathogenic_idx]
     n_sign = 2 ** int(latent_q)
     lambda_index = int(lambda_index or 0)
-    benign_params, _ = kmeans_init_mv(X[ben], n_clusters=1, constrained=False, latent_q=latent_q, rng=rng,
-                                      lambdaIndex=lambda_index % n_sign)
+    benign_params, _ = _kmeans_init_observed(X[ben], X, n_clusters=1, constrained=False, latent_q=latent_q,
+                                             rng=rng, lambdaIndex=lambda_index % n_sign)
     mu_b = np.asarray(benign_params[0][0], float)
     De = np.asarray(benign_params[0][1], float).reshape(d, -1)
     cov_b = np.asarray(benign_params[0][2], float) + De @ De.T
@@ -371,8 +404,8 @@ def staged_initial_params(X, membership, n_components, latent_q, rng, pathogenic
                 n_aug = int(len(take))
     params = list(benign_params)
     if n_components > 1:
-        path_params, _ = kmeans_init_mv(P, n_clusters=n_components - 1, constrained=False,
-                                        latent_q=latent_q, rng=rng, lambdaIndex=lambda_index // n_sign)
+        path_params, _ = _kmeans_init_observed(P, X, n_clusters=n_components - 1, constrained=False,
+                                               latent_q=latent_q, rng=rng, lambdaIndex=lambda_index // n_sign)
         params += list(path_params)
     info = {"benign_mu_init": mu_b.tolist(), "n_plp_rows": int(pth.sum()), "n_benign_rows": int(ben.sum()),
             "n_augmented_rows": n_aug, "n_needed_rows": int(need)}

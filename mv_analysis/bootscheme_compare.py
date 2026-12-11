@@ -112,6 +112,9 @@ def score(cond):
     # earlier scoring (e.g. the pooled arm's bootscheme_oob.csv) instead of
     # this arm's own prior.
     tag = os.environ.get("MV_SCORE_TAG")
+    # MV_SCORE_INSAMPLE=1 (opt-in): every bootstrap counts for every control (in-sample
+    # p5/p95, as the review pages), written to bootscheme_insample[_<tag>].csv
+    insample = os.environ.get("MV_SCORE_INSAMPLE") == "1"
     prior_thr = None
     if os.environ.get("MV_PRIOR_FROM_CSV"):
         pc = pd.read_csv(os.environ["MV_PRIOR_FROM_CSV"])
@@ -157,6 +160,8 @@ def score(cond):
             oob = np.zeros(L.shape, bool)
             for i, b in enumerate(kept):
                 oob[i, splits[b]] = True
+            if insample:
+                oob[:] = True
             priors = np.asarray(r["priors"], float)
             ev, lab = report._eval_labels(ms, an.p_idx, an.b_idx, gene_set=gs)
             it = zip(np.flatnonzero(ev), lab)
@@ -190,7 +195,8 @@ def score(cond):
                                  consequence=ann["consequence"].iat[j], splice=bool(ann["splice"].iat[j]),
                                  **({} if orc is None else dict(prior_est=float(np.median(priors[o])),
                                                                 **orc.iloc[j].to_dict()))))
-    out = Path(cond) / (f"bootscheme_oob_{tag}.csv" if tag else "bootscheme_oob.csv")
+    stem = "bootscheme_insample" if insample else "bootscheme_oob"
+    out = Path(cond) / (f"{stem}_{tag}.csv" if tag else f"{stem}.csv")
     pd.DataFrame(rows).to_csv(out, index=False)
     print(f"{cond}: {len(rows)} rows -> {out}")
 

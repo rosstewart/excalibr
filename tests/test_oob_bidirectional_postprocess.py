@@ -71,26 +71,28 @@ def _make_bidirectional_ensemble(n_boot=40, n_grid=121):
 
 
 @pytest.mark.parametrize("liberal", [True, False])
-def test_force_no_postprocess_changes_center_variant_evidence(liberal):
-    """A variant sitting at the center of a genuinely bidirectional score
-    range must be classified differently by the bidirectional-cleanup branch
-    (correct: benign-direction evidence, since it's the true middle island)
-    than by the plain path (which flattens the two disjoint pathogenic
-    islands into one contiguous span covering the whole range, swallowing the
-    center) -- proving the branch selection is not a no-op.
+def test_force_no_postprocess_changes_island_variant_evidence(liberal):
+    """A variant in the high-score pathogenic island of a genuinely
+    bidirectional score range must be classified differently by the
+    bidirectional-cleanup branch (correct: pathogenic, it is a real island)
+    than by the plain path -- proving the branch selection is not a no-op.
+    The plain liberal path keeps one pathogenic run (the low-score tail) and
+    drops the high-score island, which lies past the benign middle; before
+    2026-12-10 it instead flattened both islands across the center, so this
+    test probed the center variant.
     """
     oob_indices, priors, log_fp, log_fb, score_range = _make_bidirectional_ensemble()
-    center_score = 0.0
+    probe_score = 2.5  # inside the high-score pathogenic island
     benign_center = 0.0  # true center of the synthetic U-shape
 
     _, plain_result = _process_variant_oob(
-        variant_idx=0, oob_indices=oob_indices, score=center_score,
+        variant_idx=0, oob_indices=oob_indices, score=probe_score,
         priors=priors, log_fp=log_fp, log_fb=log_fb, score_range=score_range,
         point_values=POINT_VALUES, flipped=False, liberal=liberal,
         postprocess=True, force_no_postprocess=False, benign_center=None,
     )
     _, bidir_result = _process_variant_oob(
-        variant_idx=0, oob_indices=oob_indices, score=center_score,
+        variant_idx=0, oob_indices=oob_indices, score=probe_score,
         priors=priors, log_fp=log_fp, log_fb=log_fb, score_range=score_range,
         point_values=POINT_VALUES, flipped=False, liberal=liberal,
         postprocess=True, force_no_postprocess=True, benign_center=benign_center,
@@ -107,14 +109,10 @@ def test_force_no_postprocess_changes_center_variant_evidence(liberal):
         "exact bug this test guards against (OOB always took the plain path)"
     )
     if liberal:
-        # Under liberal monotonicity, clean_benign_fragments_no_extend
-        # correctly preserves the middle island as benign-direction
-        # (negative) evidence, while the plain path flattens the two
-        # disjoint pathogenic islands into one span covering the whole
-        # range (including the true benign center), giving
-        # pathogenic-direction (positive) points at the center.
-        assert bidir_points < 0, bidir_points
-        assert plain_points > 0, plain_points
+        # The bidirectional branch keeps the high-score pathogenic island;
+        # the plain liberal path drops it and extends benign evidence over it.
+        assert bidir_points > 0, bidir_points
+        assert plain_points < 0, plain_points
     else:
         # Under strict (non-liberal) monotonicity,
         # clean_benign_fragments_no_extend's liberal=False branch
@@ -199,7 +197,7 @@ def test_compute_oob_evidence_forwards_force_no_postprocess_and_benign_center():
         benign_percentile = None
 
     oob_indices, priors, log_fp, log_fb, score_range = _make_bidirectional_ensemble()
-    scoreset = _FakeScoreset(scores=np.array([0.0]))
+    scoreset = _FakeScoreset(scores=np.array([2.5]))  # inside the high-score pathogenic island
 
     calibration_with_override = {
         "priors": priors, "log_fp": log_fp, "log_fb": log_fb,
@@ -222,10 +220,9 @@ def test_compute_oob_evidence_forwards_force_no_postprocess_and_benign_center():
     assert out_with, "expected at least one OOB result with override"
     assert out_without, "expected at least one OOB result without override (safe default)"
     key = next(iter(out_with))
-    # With the override (force_no_postprocess=True), the center variant should
-    # get benign-direction (negative) points; without it (safe default False,
-    # matching pre-fix / no-override behavior), plain-path flattening gives
-    # pathogenic-direction (positive) points -- same distinction as the first
-    # test above, now proven end-to-end through the calibration-dict plumbing.
-    assert out_with[key]["points"] < 0
-    assert out_without[next(iter(out_without))]["points"] > 0
+    # With the override (force_no_postprocess=True), the island variant keeps
+    # its pathogenic points; without it (safe default False), the plain liberal
+    # path drops the island and gives benign points -- same distinction as the
+    # first test above, now proven end-to-end through the calibration-dict plumbing.
+    assert out_with[key]["points"] > 0
+    assert out_without[next(iter(out_without))]["points"] < 0

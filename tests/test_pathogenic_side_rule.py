@@ -39,8 +39,10 @@ def test_both_sides_drops_far_tail_and_fixes_whole_range():
     pr[1] = [[-3.0, -1.0], [2.5, 3.0]]; pr[-1] = [[-0.5, 2.0]]
     raw = copy.deepcopy(pr)
     current = _post(copy.deepcopy(raw), sr, False)
-    # current code keeps the island nearest the benign side and extends it to -inf: +1 over [-inf, 3]
-    assert current[1] == [[-np.inf, 3.0]]
+    # Before 2026-12-10, liberal monotonicity kept the island nearest the benign side and extended it to
+    # -inf (+1 over [-inf, 3]). The envelope's opposite-evidence safeguard now drops the island on its own,
+    # because the -1 benign range lies between it and the pathogenic tail.
+    assert current[1] == [[-np.inf, -1.0]]
     info = drop_wrong_side_pathogenic_fragments(pr, PV, 0.0, False, support_scores=np.r_[np.full(50, -2.0), 2.8])
     assert info["action"] == "dropped_high_side" and info["dropped"] == [[1, 2.5, 3.0]]
     assert info["support_low"] == 50 and info["support_high"] == 1 and info["flag"] is None
@@ -85,26 +87,34 @@ def test_no_benign_center_skips():
     assert pr == before and info["action"] == "skipped_no_benign_center"
 
 
-def _asymmetric_ensemble(n_boot=40):
-    """Genuine pathogenic rise at low scores plus a spurious far-tail rise at high scores (BARD1-like)."""
+def _asymmetric_ensemble(n_boot=40, base=-3.0):
+    """Genuine pathogenic rise at low scores plus a spurious far-tail rise at high scores (BARD1-like).
+    base -3: benign evidence between the two rises; base 0: no evidence between them."""
     x = np.linspace(-3.0, 3.0, 121)
-    log_lr = -3.0 + 9.0 / (1 + np.exp((x + 1.3) / 0.15)) + 7.0 / (1 + np.exp(-(x - 2.6) / 0.15))
+    log_lr = base + 9.0 / (1 + np.exp((x + 1.3) / 0.15)) + 7.0 / (1 + np.exp(-(x - 2.6) / 0.15))
     boot = np.tile(log_lr, (n_boot, 1))
     return list(range(n_boot)), np.full(n_boot, 0.1), boot / 2.0, -boot / 2.0, x
 
 
 def test_oob_plain_path_applies_rule_only_when_enabled():
     from src.assay_calibration.pipeline.variant_evidence import _process_variant_oob
-    oob, priors, log_fp, log_fb, x = _asymmetric_ensemble()
-    kw = dict(variant_idx=0, oob_indices=oob, score=2.9, priors=priors, log_fp=log_fp, log_fb=log_fb,
-              score_range=x, point_values=PV, flipped=False, liberal=True, postprocess=True,
-              force_no_postprocess=False, benign_center=0.0)
-    _, off = _process_variant_oob(**kw)
-    _, on = _process_variant_oob(**kw, drop_wrong_side_pathogenic=True,
-                                 pathogenic_side_support_scores=np.full(30, -2.0))
-    # a variant in the spurious far tail: pathogenic without the rule, benign with it
-    assert off["points"] > 0
-    assert on["points"] < 0
+
+    def run(base, **extra):
+        oob, priors, log_fp, log_fb, x = _asymmetric_ensemble(base=base)
+        kw = dict(variant_idx=0, oob_indices=oob, score=2.9, priors=priors, log_fp=log_fp, log_fb=log_fb,
+                  score_range=x, point_values=PV, flipped=False, liberal=True, postprocess=True,
+                  force_no_postprocess=False, benign_center=0.0)
+        return _process_variant_oob(**kw, **extra)[1]["points"]
+
+    rule = dict(drop_wrong_side_pathogenic=True, pathogenic_side_support_scores=np.full(30, -2.0))
+    # No evidence between the two rises: liberal monotonicity alone bridges them, so the far-tail variant is
+    # pathogenic without the rule; the rule removes the far-tail rise.
+    assert run(0.0) > 0
+    assert run(0.0, **rule) == 0
+    # Benign evidence between them: the envelope's opposite-evidence safeguard already drops the far-tail
+    # rise, so the variant is benign with or without the rule.
+    assert run(-3.0) < 0
+    assert run(-3.0, **rule) < 0
 
 
 def test_bidirectional_oob_branch_ignores_rule():
