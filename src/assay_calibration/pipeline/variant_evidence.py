@@ -14,8 +14,9 @@ from typing import Dict, List, Optional, Tuple
 from joblib import Parallel, delayed
 import logging
 
-from ..fit_utils.fit import calculate_score_ranges, thresholds_from_prior
+from ..fit_utils.fit import calculate_score_ranges, calculate_score_ranges_dual, thresholds_from_prior
 from ..fit_utils.point_ranges import (
+    _PATHOMECHANISM_MATCH_FRAC_FLOOR,
     enforce_monotonicity_point_ranges,
     drop_wrong_side_pathogenic_fragments,
     extend_points_to_xlims,
@@ -890,6 +891,8 @@ def _process_variant_oob(
     keep_extreme_prior: bool = False,
     drop_wrong_side_pathogenic: bool = False,
     pathogenic_side_support_scores: Optional[np.ndarray] = None,
+    priors_pathogenic: Optional[np.ndarray] = None,
+    log_lr_pathogenic: Optional[np.ndarray] = None,
 ) -> Tuple[int, Optional[Dict]]:
     """
     Compute OOB evidence for one variant using FULL in-bag processing logic.
@@ -897,6 +900,16 @@ def _process_variant_oob(
     prior_degenerate (aligned with priors): fits whose prior is undefined
     (PipelineConfig.exclude_degenerate_prior_fits) are left out of this
     variant's OOB median prior but kept for its OOB LR+.
+
+    priors_pathogenic / log_lr_pathogenic (aligned with priors / log_fp; both
+    or neither): the pathomechanism two-LR/two-prior scheme
+    (PipelineConfig.pathomechanism_method). Pathogenic-direction ranges come
+    from the unmixed curve log_lr_pathogenic at the OOB median of
+    priors_pathogenic (P(Y=1,M=1)); benign-direction ranges from
+    log_fp - log_fb at the OOB median of priors (P(Y=1)) -- the same
+    calculate_score_ranges_dual call, floor and fit filter as the in-bag
+    branch in visualize.py's process_component_fits. Without them (default)
+    the single-prior path below is unchanged.
 
     Steps (the same as the in-bag calibration in visualize.py's process_component_fits):
     1. Subset to OOB bootstraps
@@ -921,18 +934,26 @@ def _process_variant_oob(
     if len(oob_indices) < min_samples:
         return variant_idx, {"_fail": f"too_few_oob ({len(oob_indices)}<{min_samples})"}
 
+    dual = priors_pathogenic is not None and log_lr_pathogenic is not None
     oob_priors = priors[oob_indices]
     oob_fp = log_fp[oob_indices]
     oob_fb = log_fb[oob_indices]
     oob_degen = (np.asarray(prior_degenerate, dtype=bool)[oob_indices] if prior_degenerate is not None
                  else np.zeros(len(oob_indices), dtype=bool))
 
-    # Filter invalid priors
-    if keep_extreme_prior:
-        # PipelineConfig.keep_extreme_prior_fits: 0/1 priors kept, median clipped below
-        valid = ~np.isnan(oob_priors) & (oob_priors >= 0) & (oob_priors <= 1)
-    else:
-        valid = ~np.isnan(oob_priors) & (oob_priors > 0) & (oob_priors < 1)
+    def _prior_ok(pr_arr):
+        if keep_extreme_prior:
+            # PipelineConfig.keep_extreme_prior_fits: 0/1 priors kept, median clipped below
+            return ~np.isnan(pr_arr) & (pr_arr >= 0) & (pr_arr <= 1)
+        return ~np.isnan(pr_arr) & (pr_arr > 0) & (pr_arr < 1)
+
+    # Filter invalid priors (dual: a fit counts only if both priors are valid, as in-bag)
+    valid = _prior_ok(oob_priors)
+    if dual:
+        oob_priors_p = np.asarray(priors_pathogenic, dtype=float)[oob_indices]
+        oob_llp = np.asarray(log_lr_pathogenic, dtype=float)[oob_indices]
+        valid &= _prior_ok(oob_priors_p)
+        oob_priors_p, oob_llp = oob_priors_p[valid], oob_llp[valid]
     n_valid = int(valid.sum())
     oob_priors, oob_fp, oob_fb = oob_priors[valid], oob_fp[valid], oob_fb[valid]
     oob_degen = oob_degen[valid]
@@ -948,6 +969,7 @@ def _process_variant_oob(
         prior = float(np.clip(prior, EXTREME_PRIOR_CLIP, 1 - EXTREME_PRIOR_CLIP))
     if prior <= 0 or prior >= 1:
         return variant_idx, {"_fail": f"invalid_median_prior ({prior})"}
+    prior_p = float(np.nanmedian(oob_priors_p)) if dual else np.nan
 
     # Compute OOB LR+
     lr_plus = oob_fp - oob_fb
@@ -962,12 +984,24 @@ def _process_variant_oob(
 
     try:
         # Step 5: calculate_score_ranges (same as in-bag median_prior branch)
-        pr_p, pr_b, C = calculate_score_ranges(
-            np.nanpercentile(vlr, percentile, axis=0),
-            np.nanpercentile(vlr, _benign_percentile, axis=0),
-            prior, vsr, point_values, acmg_mapping_method=acmg_mapping_method,
-        )
-        pr = {**pr_p, **pr_b}
+        if dual:
+            pr_p, pr_b, _, _ = calculate_score_ranges_dual(
+                np.nanpercentile(oob_llp[:, subset], percentile, axis=0),
+                np.nanpercentile(vlr, _benign_percentile, axis=0),
+                prior_p, prior, vsr, point_values, acmg_mapping_method=acmg_mapping_method,
+            )
+            pr = {**pr_p, **pr_b}
+            # Same floor as in-bag: a tiny P(Y=1,M=1) degenerates the C search, so no pathogenic ranges
+            if not np.isfinite(prior_p) or prior_p < _PATHOMECHANISM_MATCH_FRAC_FLOOR or prior_p >= 1:
+                for point in pr_p:
+                    pr[point] = []
+        else:
+            pr_p, pr_b, C = calculate_score_ranges(
+                np.nanpercentile(vlr, percentile, axis=0),
+                np.nanpercentile(vlr, _benign_percentile, axis=0),
+                prior, vsr, point_values, acmg_mapping_method=acmg_mapping_method,
+            )
+            pr = {**pr_p, **pr_b}
 
         # Check if prior is valid (matches in-bag check)
         if prior <= 0 or prior >= 1:
@@ -1009,13 +1043,16 @@ def _process_variant_oob(
     except Exception as e:
         return variant_idx, {"_fail": f"exception: {type(e).__name__}: {str(e)[:200]}"}
 
-    return variant_idx, {
+    out = {
         "points": pts,
         "n_oob": len(oob_indices),
         "n_oob_valid": n_valid,
         "oob_prior": prior,
         "score": float(score),
     }
+    if dual:
+        out["oob_prior_pathogenic"] = prior_p
+    return variant_idx, out
 
 
 def _compute_oob_evidence(
@@ -1033,6 +1070,20 @@ def _compute_oob_evidence(
     priors = np.asarray(calibration["priors"])
     log_fp = np.asarray(calibration["log_fp"])
     log_fb = np.asarray(calibration["log_fb"])
+    # Pathomechanism calibrations (two-LR/two-prior): OOB pathogenic evidence from the
+    # unmixed curve at P(Y=1,M=1), as in-bag. Absent/None otherwise -> single-prior path.
+    priors_pathogenic = calibration.get("priors_pathogenic", None)
+    log_lr_pathogenic = calibration.get("log_lr_pathogenic", None)
+    if priors_pathogenic is None or log_lr_pathogenic is None:
+        priors_pathogenic = log_lr_pathogenic = None
+    else:
+        priors_pathogenic = np.asarray(priors_pathogenic, dtype=float)
+        log_lr_pathogenic = np.asarray(log_lr_pathogenic, dtype=float)
+        if len(priors_pathogenic) != len(priors) or log_lr_pathogenic.shape != log_fp.shape:
+            raise ValueError(
+                f"pathomechanism OOB: priors_pathogenic {priors_pathogenic.shape} / log_lr_pathogenic "
+                f"{log_lr_pathogenic.shape} not aligned with priors {priors.shape} / log_fp {log_fp.shape}")
+        log(f"  OOB pathomechanism scheme: pathogenic side from log_lr_pathogenic at P(Y=1,M=1)")
     score_range = np.asarray(calibration["score_range"])
     flipped = calibration.get("scoreset_flipped", False)
     # Dataset-level bidirectional-postprocessing decision from the global
@@ -1087,6 +1138,8 @@ def _compute_oob_evidence(
             keep_extreme_prior=getattr(config, "keep_extreme_prior_fits", False),
             drop_wrong_side_pathogenic=drop_wrong_side,
             pathogenic_side_support_scores=side_support,
+            priors_pathogenic=priors_pathogenic,
+            log_lr_pathogenic=log_lr_pathogenic,
         )
         for vidx, oob_idx in oob_map.items()
     )

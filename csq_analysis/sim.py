@@ -32,6 +32,8 @@ Experiments (design(); frozen with the git hash in bundle.json):
         experiment has 0.097) x detection, PTV severity and benign-missense shift (each in both directions), plus a
         seeded space-filling block over all generative factors incl. skew-normal classes (fit with skew-normal
         components), label noise, assay type, control mix and size
+    SL  (opt-in) selection noise in the B/LB missense labels (blb_sel_shift: only the labelled sample shifted) vs a
+        real population shift (blb_mis_shift), x B/LB missense n x assay; see _design_sl
 
     python -m csq_analysis.sim make <out_dir> [--reps 20] [--B 50] [--R 8] [--experiments SA,SB,...]
                                     [--arms pool,mis_Ball] [--mappings tavtigian] [--no-std] [--variants]
@@ -314,6 +316,32 @@ def _design_sr():
     return out
 
 
+SL_SHIFT = (-0.6, -0.3, 0.0, 0.3, 0.6)
+SL_NBLB = (3, 5, 8, 10, 20, 40)
+
+
+def _design_sl():
+    """SL (opt-in, Ross 2026-12-11): selection noise in the B/LB missense labels vs a real population shift. In
+    blb_sel_shift cells only the LABELLED B/LB missense sample is shifted (by -shift; > 0 more abnormal, < 0 more
+    normal), as when variants are labelled benign partly because they score normal (circularity / ascertainment):
+    the truly benign missense population, the gnomAD-like sample and the evaluation draws are unchanged, so the true
+    LR is the unshifted one. For Gaussian benign scores, keeping each benign missense with probability ~exp(-l x)
+    (exponential-tilt selection) gives exactly such a shifted normal. blb_mis_shift cells (as SR: the whole benign
+    missense population shifted, truth included) give the contrast at the same counts. Shift 0 is one shared cell.
+    Grid: shift -0.6 / -0.3 / 0 / 0.3 / 0.6 x mechanism (selection, population) x B/LB missense n 3 / 5 / 8 / 10 /
+    20 / 40 (55 B/LB synonymous) x assay (fitness = splice-detecting, abundance); SR's settings otherwise."""
+    out = []
+    for dl, nb, assay, mech in itertools.product(SL_SHIFT, SL_NBLB, ("fitness", "abundance"), ("sel", "pop")):
+        if dl == 0 and mech == "pop":
+            continue
+        over = dict(kappa=3.5, pi_prot=dict(missense=0.09), mis_mech=_mis_mech(0.8), assay=assay, **_blb(nb))
+        if dl:
+            over["blb_sel_shift" if mech == "sel" else "blb_mis_shift"] = dl
+        out.append(dict(_cell("SL", "mid", **over), sx_block="sl_core", sl_shift=dl, sl_nblb=nb,
+                        sl_mech=mech if dl else "none"))
+    return out
+
+
 SV_NPLP = (20, 80, 300)
 SV_NBLB = (5, 10, 30, 100)
 
@@ -593,6 +621,8 @@ def design(experiments=EXPERIMENTS):
         cells += _design_sr()
     if "SV" in experiments:
         cells += _design_sv()
+    if "SL" in experiments:
+        cells += _design_sl()
     if "SY" in experiments:
         cells += _design_sy()
     if "SQ" in experiments:
@@ -665,6 +695,11 @@ def make_data(c, rep):
         d["score"] = np.where(sel, d["score"] - dl, d["score"])
         e = d["eval"]["missense"]
         e["x"] = np.where(~e["is_path"], e["x"] - dl, e["x"])
+    sl = float(c.get("blb_sel_shift", 0.0))
+    if sl:
+        # SL selection noise: only the labelled B/LB missense rows move; population, evaluation and truth unchanged
+        sel = d["mask"][:, 1] & (d["csq"] == "missense") & ~d["path"]
+        d["score"] = np.where(sel, d["score"] - sl, d["score"])
     return d
 
 
