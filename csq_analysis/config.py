@@ -40,13 +40,23 @@ def dataset_configs():
     return json.loads(DATASET_CONFIGS.read_text())
 
 
-def dataset_k(ds):
-    """K and benign_method from the production dataset config (same rule as membership_cells.metrics)."""
+# The paper's strata model only (Ross 2026-12-12): K differs from production for these datasets. Production configs and
+# results are unchanged. RHO Wan: 3 components (final/strata RHO fit files carry both the "2c" and the "3c" records;
+# the 2c-only originals are in final/strata/backup_rho2c_20261212/).
+STRATA_K_OVERRIDE = {"RHO_Wan_2019": 3}
+
+
+def dataset_k(ds, production=False):
+    """K and benign_method from the production dataset config (same rule as membership_cells.metrics); K replaced
+    by STRATA_K_OVERRIDE for the paper's strata model unless production=True (production / standard-refit files)."""
     cfg = dataset_configs()
     e = cfg.get(ds) or cfg.get(ds.replace("_clinvar_2018", "")) or {}
     kc = (e.get("n_c") if isinstance(e, dict) else e[0]) or "3c"
     bm = e.get("benign_method", "avg") if isinstance(e, dict) else "avg"
-    return int(str(kc)[0]), bm
+    k = int(str(kc)[0])
+    if not production:
+        k = STRATA_K_OVERRIDE.get(ds, k)
+    return k, bm
 
 
 def canonical_datasets():

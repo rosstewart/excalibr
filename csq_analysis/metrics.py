@@ -98,7 +98,7 @@ def std_loader(calib_dir, mapping, oob=False):
         if not d.exists():
             return None
         f = sorted(d.glob("*_calibration.json"))
-        K, bm = C.dataset_k(ds)
+        K, bm = C.dataset_k(ds, production=True)      # production / standard-refit files keep production K
         pref = [x for x in f if x.name == f"{ds}_{K}c_{bm}_calibration.json"]
         f = pref or f
         if not f:

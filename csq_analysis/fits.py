@@ -87,7 +87,9 @@ ROWS_FILE = "rows.pkl"
 def fit_k(ds, cfg_name):
     """Number of components of a fit configuration on a dataset: production K + the config's k_plus."""
     from csq_analysis import config as C
-    return C.dataset_k(ds)[0] + int(FIT_CONFIGS.get(cfg_name, {}).get("k_plus", 0))
+    # STRATA_K_OVERRIDE applies to the final strata model (S1_m5) only; pilots and per-consequence fits were made at
+    # production K (+ k_plus)
+    return C.dataset_k(ds, production=cfg_name != "S1_m5")[0] + int(FIT_CONFIGS.get(cfg_name, {}).get("k_plus", 0))
 
 
 def aux_weights(us, cfg):

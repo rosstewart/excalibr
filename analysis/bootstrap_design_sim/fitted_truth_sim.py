@@ -421,7 +421,7 @@ def _part_id(t):
 
 
 def _task_id(t):
-    return _part_id(t) + (f"__b{t['b0']:03d}-{t['b1']:03d}" if t.get("kind") == "mv" else "")
+    return _part_id(t) + (f"__b{t['b0']:03d}-{t['b1']:03d}" if t.get("kind") in ("mv", "sel") else "")
 
 
 def export_truths(out_dir, genes):
@@ -505,13 +505,18 @@ def _run_one(out_dir, t):
         os.environ.setdefault(v, "1")
     out = Path(out_dir)
     tid = _task_id(t)
-    f = out / ("chunks" if t.get("kind") == "mv" else "runs") / (tid + (".npz" if t.get("kind") == "mv" else ".csv"))
+    npz = t.get("kind") in ("mv", "sel")
+    f = out / ("chunks" if npz else "runs") / (tid + (".npz" if npz else ".csv"))
     if f.exists():
         return
     f.parent.mkdir(parents=True, exist_ok=True)
     try:
         tr = get_truth(str(out), t["gene"], *t["truth"])
-        if t.get("kind") == "mv":
+        if t.get("kind") == "sel":  # selection design (opt-in): every restart kept
+            z = run_sel_chunk(tr, t["rep"], t["part"], t["b0"], t["b1"])
+            tmp = f.with_name(f.stem + ".tmp.npz")
+            np.savez_compressed(tmp, **z)
+        elif t.get("kind") == "mv":
             z = run_mv_chunk(tr, t["rep"], t["part"], t["b0"], t["b1"], t.get("restarts", "production"))
             tmp = f.with_name(f.stem + ".tmp.npz")
             np.savez_compressed(tmp, **z)
@@ -1081,6 +1086,350 @@ def truth_features(out_dir, diagnostics=None):
     return df
 
 
+# ── selection design (opt-in, Ross 2026-12-12) ───────────────────────────
+# Which held-out rows should choose the start (k-means / staged / tail), and
+# all-assayed vs none, judged against the truth. Every fit setting below runs
+# on the same simulated labelled data; EVERY restart is kept (not only the
+# best) with its log LR+ on the eval draws, its prior, and its held-out log
+# density summed per sample, so any selection rule (fixed start, best-of-starts,
+# all-assayed or not; by all held-out rows, labelled rows only, or samples
+# weighted equally) can be applied afterwards without refitting.
+# Pools: "model" draws the unlabelled rows from the truth (as `make`: no shift,
+# the pool is a mixture of the truth's components by construction); "real"
+# keeps the real unlabelled rows' real scores (the real data's shift, e.g. the
+# nonsense / indel cluster). Labelled, population, synonymous and eval draws
+# are identical across pools (same generator, pool rows replaced afterwards).
+# Settings mirror hpc/build_v2_bundles LABELSEQ_ARMS (start x fit grid).
+SEL_SETTINGS = {
+    "none_km": dict(),
+    "none_st": dict(init_strategy="staged", staged_estep=True),
+    "aa_km": dict(component_pool="all_assayed", pool_fit="standard"),
+    "aa_st": dict(component_pool="all_assayed", pool_fit="standard", init_strategy="staged", staged_estep=True),
+    "aa_tl": dict(component_pool="all_assayed", pool_fit="standard", init_strategy="staged", staged_estep=True,
+                  staged_source="tail"),
+}
+SEL_POOLS = ("model", "real")
+SEL_GRID_ARM = {"none_km": "kmeans_standard", "none_st": "staged_standard_e", "aa_km": "kmeans_standard_allassayed",
+                "aa_st": "standard_allassayed_e", "aa_tl": "standard_allassayed_tail"}
+SEL_GRID = Path("/data/ross/assay_calibration/labelseq/model_dev/start_grid_121026")  # cost estimates only
+SEL_NAMES = P.NAMES + ["all_assayed"]
+
+
+def sel_part(setting, pool, K):
+    return f"{setting}-{pool}_K{K}" if setting.startswith("aa") else f"{setting}_K{K}"
+
+
+def sel_parse(part):
+    s, K = part.rsplit("_K", 1)
+    setting, pool = (s.split("-") + ["model"])[:2]
+    return setting, pool, int(K)
+
+
+def sel_data(t, rep, pool):
+    """make_data, with the unlabelled rows' real scores when pool == "real"."""
+    data = make_data(t, rep)
+    if pool == "real":
+        u = t["code"] == 4
+        data["X"] = data["X"].copy()
+        data["X"][u] = t["X"][u]
+    return data
+
+
+def _sample_ll(params, W, Xv, Sv):
+    """Held-out log density per sample column (each row under its own
+    sample's weights): sums, medians, row counts, and the median over the
+    P/LP + B/LB rows pooled (columns 0 and 1)."""
+    tot, med, n = np.zeros(Sv.shape[1]), np.full(Sv.shape[1], np.nan), Sv.sum(axis=0).astype(int)
+    lab = []
+    for s in range(Sv.shape[1]):
+        m = Sv[:, s]
+        if m.any():
+            v = P._log_mix(params, W[s], Xv[m])
+            tot[s], med[s] = float(v.sum()), float(np.median(v))
+            if s < 2:
+                lab.append(v)
+    return tot, med, n, (float(np.median(np.concatenate(lab))) if lab else np.nan)
+
+
+def run_sel_chunk(t, rep, part, b0, b1):
+    """Bootstraps b0..b1-1 of one selection-design part: per bootstrap and
+    restart, log LR+ on the eval draws (float32), the production prior, the
+    stored all-rows val_ll, held-out log density summed per sample (columns
+    SEL_NAMES; NaN where the fit has no such sample) with counts, and the
+    mean truth-eval log density of the P/LP and B/LB eval draws under the
+    fit's P/LP and benign mixtures (an oracle diagnostic, not a criterion)."""
+    from src.assay_calibration.fit_utils.fit import Fit
+    from src.assay_calibration.multivariate_analysis.mv_calibration import MVCalibrationAnalysis
+    warnings.filterwarnings("ignore")
+    setting, pool, K = sel_parse(part)
+    data = sel_data(t, rep, pool)
+    Xe = np.vstack(list(data["eval"].values()))
+    ecls = np.concatenate([np.full(len(v), k) for k, v in data["eval"].items()])
+    ms = P.build_ms(data, "staged" if setting.startswith("aa") else "standard")
+    kw = dict(SEL_SETTINGS[setting])
+    sp = P.share_proportions(ms, P.TAU)
+    if sp is not None:
+        kw.update(sample_proportions=sp, anchor_weight_scale=True)
+    kw.setdefault("init_strategy", "kmeans")
+    names = ms.sample_names
+    col = {nm: names.index(nm) for nm in SEL_NAMES if nm in names}
+    Xg = ms.scores[ms.sample_assignments[:, col[P.NAMES[2]]]]
+    nb, R, S = b1 - b0, P.N_FITS, len(SEL_NAMES)
+    L = np.full((nb, R, len(Xe)), np.nan, np.float32)
+    prior, val_all, sec = np.full((nb, R), np.nan), np.full((nb, R), np.nan), np.zeros((nb, R))
+    ll_sum, ll_med, ll_n = np.full((nb, R, S), np.nan), np.full((nb, R, S), np.nan), np.zeros((nb, R, S), int)
+    ll_labmed = np.full((nb, R), np.nan)
+    oracle = np.full((nb, R, 2), np.nan)
+    plp_ben = np.full((nb, R), np.nan)
+    for i, b in enumerate(range(b0, b1)):
+        jobs = Fit(ms).generate_fit_jobs([K], bootstrap_seed=b, master_seed=0, num_fits=R, latent_q=2,
+                                         check_monotonic=False, min_overlap_rows=1, verbose_overlap=False,
+                                         em_accelerator="squarem", **kw)
+        for j, job in enumerate(jobs[:R]):
+            ts = time.time()
+            r = Fit.execute_fit_job(job)
+            sec[i, j] = time.time() - ts
+            if r is None or not np.isfinite(r.get("val_ll", -np.inf) if r.get("val_ll") is not None else -np.inf):
+                continue
+            val_all[i, j] = r["val_ll"]
+            fit = MVCalibrationAnalysis._reconstitute_params(None, r["fit"])
+            W = np.asarray(fit["weights"], float)
+            wP, wB = P.class_weights(W)
+            # held-out rows on the data scale (the job's observations are standardized per fit, so their
+            # log densities differ by a Jacobian that depends on the fit's rows: not comparable between
+            # all-assayed and none); equals the fitter's val_ll minus that Jacobian (checked, SOS1)
+            vi, Sv = job.get("val_variant_indices"), job.get("val_sample_assignments")
+            if vi is not None and Sv is not None and len(vi):
+                tot, med, n, labmed = _sample_ll(fit["component_params"], W, ms.scores[np.asarray(vi, int)],
+                                                 np.asarray(Sv, bool))
+                for nm, c in col.items():
+                    if c < len(tot):
+                        k = SEL_NAMES.index(nm)
+                        ll_sum[i, j, k], ll_med[i, j, k], ll_n[i, j, k] = tot[c], med[c], n[c]
+                ll_labmed[i, j] = labmed
+            L[i, j] = P._log_lr(fit["component_params"], wP, wB, Xe)
+            oracle[i, j] = [P._log_mix(fit["component_params"], wP, Xe[ecls == "P/LP"]).mean(),
+                            P._log_mix(fit["component_params"], wB, Xe[ecls == "B/LB"]).mean()]
+            plp_ben[i, j] = wP[wB > wP].sum()
+            try:
+                prior[i, j] = P.production_prior(fit["component_params"], wP, wB, Xg)
+            except Exception:
+                pass
+    return dict(boots=np.arange(b0, b1), L=L, prior=prior, val_all=val_all, ll_sum=ll_sum, ll_med=ll_med, ll_n=ll_n,
+                ll_labmed=ll_labmed,
+                oracle=oracle, plp_ben=plp_ben, seconds=sec, samples=np.array(SEL_NAMES))
+
+
+@lru_cache(maxsize=None)
+def _sel_grid_minutes():
+    """{(gene, setting): median minutes per bootstrap (all restarts)} from the
+    start x fit grid's restart stats (the real data's fits; the sim has the
+    same rows)."""
+    out = {}
+    for s, arm in SEL_GRID_ARM.items():
+        for f in (SEL_GRID / arm / "labelseq" / "tau_0.1").glob("*_labelseq_mv"):
+            tot = [sum(x["fit_seconds"] or 0 for x in json.load(open(p)))
+                   for p in f.glob("bootstrap_*_restart_stats.json")]
+            if tot:
+                out[(f.name.split("_")[0].upper(), s)] = float(np.median(tot)) / 60
+    return out
+
+
+SEL_K_RANGE = (3, 6)  # LABEL-seq K grid (hpc/build_v2_bundles.LABELSEQ_K)
+
+
+def sel_ks(K, neighbour=False):
+    """The truth's K, plus (neighbour) the next K up, or down at the top of SEL_K_RANGE
+    (Ross 2026-12-12: test K choice by the same held-out criteria)."""
+    if not neighbour:
+        return [K]
+    return [K, K + 1 if K < SEL_K_RANGE[1] else K - 1]
+
+
+def sel_tasks_for(genes, reps, B, settings, pools, truths="tier1", neighbour_k=False):
+    import sys
+    sys.path.insert(0, str(REPO / "hpc"))
+    from build_v2_bundles import LABELSEQ_TIERS_20261202 as T
+    mins = _sel_grid_minutes()
+    out = []
+    for g in genes:
+        tm = truth_models(g)[: (1 if truths == "tier1" else None)]
+        k_grid = int(T[1][g.upper()][1])  # the start x fit grid ran each gene at its tier-1 K
+        for tr in tm:
+            for K in sel_ks(int(tr[2]), neighbour_k):
+                for s in settings:
+                    m = mins[(g.upper(), s)] * COST_SAFETY * K / k_grid  # EM cost ~ linear in K
+                    per = int(max(1, min(B, CHUNK_HOURS * 60 // m)))
+                    for pool in (pools if s.startswith("aa") else ["model"]):
+                        part = sel_part(s, pool, K)
+                        for r in range(reps):
+                            for b0 in range(0, B, per):
+                                b1 = min(B, b0 + per)
+                                out.append(dict(kind="sel", gene=g.upper(), truth=list(tr), rep=r, B=B, part=part,
+                                                b0=b0, b1=b1, est_minutes=round(m * (b1 - b0), 1)))
+    return out
+
+
+def make_sel(out_dir, genes, reps, B, settings=tuple(SEL_SETTINGS), pools=SEL_POOLS, truths="tier1",
+             n_index=50, workers=16, neighbour_k=False):
+    tasks = sel_tasks_for(genes, reps, B, settings, pools, truths, neighbour_k)
+    hours = assign_indices(tasks, n_index, workers)
+    out = Path(out_dir)
+    (out / "chunks").mkdir(parents=True, exist_ok=True)
+    export_truths(out, genes)
+    (out / "tasks.json").write_text(json.dumps(tasks))
+    tot = sum(t["est_minutes"] for t in tasks) / 60
+    print(f"{len(tasks)} selection-design chunks ({len(genes)} genes, truths {truths}, {reps} reps, B {B}, "
+          f"settings {list(settings)}, pools {list(pools)}, neighbour K {neighbour_k}) -> {out / 'tasks.json'}")
+    print(f"estimated {tot:,.0f} CPU-h; {n_index} array indices x {workers} workers; longest slot {hours:.1f} h; "
+          f"longest task {max(t['est_minutes'] for t in tasks) / 60:.1f} h")
+
+
+SEL_CRITERIA = ("all", "lab", "labbal", "bal", "labmed")  # held-out rows that choose a restart / start / fit
+
+
+def sel_criterion(z, crit):
+    """(B, R) held-out score of every restart: "all" every held-out row (the
+    fitter's val_ll, production's restart choice); "lab" P/LP + B/LB rows
+    pooled; "labbal" the mean of the P/LP and B/LB means; "bal" the mean of
+    the four standard samples' means (P/LP, B/LB, population, synonymous);
+    "labmed" the median over the P/LP + B/LB rows."""
+    if crit == "all":
+        return z["val_all"]
+    if crit == "labmed":  # robust to a few degenerate held-out rows (MV main 2026-12-12); not a proper score
+        return z["ll_labmed"]
+    S, n = z["ll_sum"], z["ll_n"]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean = S / n
+        if crit == "lab":
+            return (S[..., 0] + S[..., 1]) / (n[..., 0] + n[..., 1])
+        if crit == "labbal":
+            return np.nanmean(mean[..., :2], axis=-1)
+        return np.nanmean(mean[..., :4], axis=-1)
+
+
+def _sel_load(out, tasks):
+    """{(truth id, rep): {part: combined z}} from complete parts' chunks."""
+    groups = {}
+    for t in tasks:
+        groups.setdefault((truth_id(t["gene"], *t["truth"]), t["rep"]), {}).setdefault(t["part"], []).append(t)
+    res = {}
+    for key, parts in groups.items():
+        zs = {}
+        for part, ts in parts.items():
+            fs = [out / "chunks" / f"{_task_id(t)}.npz" for t in sorted(ts, key=lambda t: t["b0"])]
+            if not all(f.exists() for f in fs):
+                continue
+            cs = [dict(np.load(f)) for f in fs]
+            zs[part] = {k: np.concatenate([c[k] for c in cs]) for k in cs[0] if k != "samples"}
+        if zs:
+            res[key] = (parts[next(iter(parts))][0], zs)
+    return res
+
+
+def sel_rules(zs):
+    """{rule: (B, n_eval) log LR+} of every selection rule on one replicate.
+    A rule picks, per bootstrap, one (part, restart) by a held-out criterion;
+    bootstraps whose chosen fit has no prior in (0, 1) are dropped, as
+    production. Rules:
+      fixed|<part>|<crit>       one setting, restart by crit (crit "all" = production);
+      starts|<family>_K<k>|<crit>  every restart of every start in the family (none, or aa-<pool>) at K k, by crit;
+      starts|<family>_Kauto|<crit> the same over every fitted K too (automatic K choice; with neighbour K);
+      aa?|<pool>_<K>|<crit>        per replicate: all-assayed (best of starts, <pool>) or none (best of
+                                   starts), whichever has the higher mean held-out crit over bootstraps
+                                   (labelled criteria only: "all" is not comparable across the two)."""
+    def pick(parts, crit):
+        B = min(len(zs[p]["boots"]) for p in parts)
+        sc = np.concatenate([sel_criterion(zs[p], crit)[:B] for p in parts], axis=1)
+        L = np.concatenate([zs[p]["L"][:B] for p in parts], axis=1)
+        pr = np.concatenate([zs[p]["prior"][:B] for p in parts], axis=1)
+        sc = np.where(np.isfinite(sc), sc, -np.inf)
+        j = np.argmax(sc, axis=1)
+        ok = np.isfinite(sc[np.arange(B), j]) & (pr[np.arange(B), j] > 0) & (pr[np.arange(B), j] < 1)
+        return L[np.arange(B), j][ok].astype(float), sc[np.arange(B), j]
+    out, fam = {}, {}
+    for p in zs:
+        setting, pool, K = sel_parse(p)
+        f = "none" if setting.startswith("none") else f"aa-{pool}"
+        fam.setdefault((f, f"K{K}"), []).append(p)
+        fam.setdefault((f, "Kauto"), []).append(p)  # best over starts and K (automatic K choice)
+        for c in SEL_CRITERIA:
+            out[f"fixed|{p}|{c}"] = pick([p], c)[0]
+    best = {}
+    for (f, k), ps in fam.items():
+        if k == "Kauto" and len({sel_parse(p)[2] for p in ps}) < 2:
+            continue
+        for c in SEL_CRITERIA:
+            out[f"starts|{f}_{k}|{c}"], best[(f, k, c)] = pick(ps, c)
+    for (f, k) in fam:
+        if f == "none":
+            continue
+        for c in ("lab", "labbal", "bal", "labmed"):
+            if ("none", k, c) in best and (f, k, c) in best:
+                a, n = best[(f, k, c)], best[("none", k, c)]
+                use = np.nanmean(np.where(np.isfinite(a), a, np.nan)) > np.nanmean(np.where(np.isfinite(n), n, np.nan))
+                out[f"aa?|{f[3:]}_{k}|{c}"] = out[f"starts|{f}_{k}|{c}"] if use else out[f"starts|none_{k}|{c}"]
+                out[f"aa?|{f[3:]}_{k}|{c}|chose"] = np.array([float(use)])
+    return out
+
+
+def _sel_score_one(out_dir, key, t, zs):
+    warnings.filterwarnings("ignore")
+    tr = get_truth(str(out_dir), t["gene"], *t["truth"])
+    data, Xe, cls = _eval(tr, t["rep"])
+    lc = _lc(tr)
+    true = truth_log_lr(tr, Xe)
+    ref = P.points(true, true, lc)
+    keep = monotone_ok(tr, Xe, cls)
+    rows = []
+    for rule, L in sel_rules(zs).items():
+        if rule.endswith("|chose"):
+            rows.append(dict(rule=rule[:-6], chose_aa=float(L[0])))
+            continue
+        if not len(L):
+            rows.append(dict(rule=rule, n_boot=0))
+            continue
+        for q in LR_GRID:
+            lo, hi = np.nanpercentile(L, q, 0), np.nanpercentile(L, 100 - q, 0)
+            e, est = P.reported_log_lr(lo, hi), P.points(lo, hi, lc)
+            for k in data["eval"]:
+                for tag, m in ((k, cls == k), (f"{k}|monotone", (cls == k) & keep)):
+                    rows.append(dict(rule=rule, q=q, eval=tag, n_boot=len(L), n_eval=int(m.sum()),
+                                     **P.evidence_metrics(est[m], ref[m]), **P.lr_error_metrics(e[m], true[m], lc)))
+    for r in rows:
+        r.update(cell_id=tr["id"], gene=tr["gene"].upper(), rep=int(t["rep"]), truth_run=tr["run"],
+                 truth_arm=ARM_OF[tr["arm"]], truth_K=tr["K"], D=tr["D"])
+    return rows
+
+
+def sel_score(out_dir, workers=8):
+    """Score every selection rule against the truth -> <out_dir>/sel_results.csv
+    (rule, q, eval class, evidence_metrics + lr_error_metrics, per truth x
+    rep; "chose_aa" rows record the all-assayed decision of the aa? rules),
+    plus sel_restarts.csv: per part x bootstrap x restart, every criterion,
+    the oracle eval log densities, prior and P/LP mass on benign components."""
+    from joblib import Parallel, delayed
+    out = Path(out_dir)
+    tasks = json.loads((out / "tasks.json").read_text())
+    loaded = _sel_load(out, tasks)
+    rows = Parallel(n_jobs=workers, verbose=5)(delayed(_sel_score_one)(str(out), k, t, zs)
+                                               for k, (t, zs) in loaded.items())
+    pd.DataFrame([r for rs in rows for r in rs]).to_csv(out / "sel_results.csv", index=False)
+    rr = []
+    for (cid, rep), (t, zs) in loaded.items():
+        for p, z in zs.items():
+            crit = {c: sel_criterion(z, c) for c in SEL_CRITERIA}
+            for i, b in enumerate(z["boots"]):
+                for j in range(z["val_all"].shape[1]):
+                    rr.append(dict(cell_id=cid, rep=rep, part=p, boot=int(b), restart=j,
+                                   **{f"crit_{c}": float(crit[c][i, j]) for c in SEL_CRITERIA},
+                                   oracle_plp=float(z["oracle"][i, j, 0]), oracle_blb=float(z["oracle"][i, j, 1]),
+                                   prior=float(z["prior"][i, j]), plp_ben=float(z["plp_ben"][i, j]),
+                                   seconds=float(z["seconds"][i, j])))
+    pd.DataFrame(rr).to_csv(out / "sel_restarts.csv.gz", index=False)
+    print(f"{len(loaded)} truth x rep groups -> {out / 'sel_results.csv'}, {out / 'sel_restarts.csv.gz'}")
+
+
 def pilot(out_dir, genes, B=2, R=2, workers=1, restarts="production"):
     """Local code check and timing: one replicate, every part, B bootstraps."""
     make(out_dir, genes, 1, B, R, restarts, n_index=1, workers=workers)
@@ -1117,6 +1466,13 @@ if __name__ == "__main__":
     ls.add_argument("--mv-only", action="store_true")
     ur = sp.add_parser("lr-uv-recompute"); ur.add_argument("out_dir"); ur.add_argument("arrays_dir")
     ur.add_argument("--workers", type=int, default=8); ur.add_argument("--how", default="raw", choices=("raw", "band"))
+    ms_ = sp.add_parser("make-sel"); ms_.add_argument("out_dir"); ms_.add_argument("--genes", nargs="+", required=True)
+    ms_.add_argument("--reps", type=int, default=3); ms_.add_argument("--B", type=int, default=50)
+    ms_.add_argument("--settings", nargs="+", default=list(SEL_SETTINGS)); ms_.add_argument("--pools", nargs="+", default=list(SEL_POOLS))
+    ms_.add_argument("--truths", default="tier1", choices=("tier1", "both"))
+    ms_.add_argument("--n-index", type=int, default=50); ms_.add_argument("--workers", type=int, default=16)
+    ms_.add_argument("--neighbour-k", action="store_true")
+    ss_ = sp.add_parser("score-sel"); ss_.add_argument("out_dir"); ss_.add_argument("--workers", type=int, default=8)
     tm = sp.add_parser("truth-priors"); tm.add_argument("out_dir")
     tf = sp.add_parser("truth-features"); tf.add_argument("out_dir")
     lb = sp.add_parser("lr-uv-band"); lb.add_argument("out_dir"); lb.add_argument("--workers", type=int, default=8)
@@ -1130,6 +1486,10 @@ if __name__ == "__main__":
         pilot(a.out_dir, a.genes, a.B, a.R, a.workers)
     elif a.cmd == "make":
         make(a.out_dir, a.genes, a.reps, a.B, a.R, n_index=a.n_index, workers=a.workers)
+    elif a.cmd == "make-sel":
+        make_sel(a.out_dir, a.genes, a.reps, a.B, a.settings, a.pools, a.truths, a.n_index, a.workers, a.neighbour_k)
+    elif a.cmd == "score-sel":
+        sel_score(a.out_dir, a.workers)
     elif a.cmd == "run":
         run(a.out_dir, a.index, a.workers, a.per_index)
     elif a.cmd == "score":
