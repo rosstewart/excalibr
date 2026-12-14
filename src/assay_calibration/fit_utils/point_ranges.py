@@ -213,6 +213,53 @@ def extend_points_to_xlims(point_ranges, point_values, score_range, scoreset_fli
             print(neg,'extends the whole score range, removing...')
 
 
+def _strength_reversed(point_ranges, levels, toward_high):
+    """True if evidence strength grows toward the wrong end: the strongest non-empty level's span midpoint lies on
+    the other side of the weakest non-empty level's. Needs >= 2 non-empty levels."""
+    lv = [k for k in levels if point_ranges.get(k)]
+    if len(lv) < 2:
+        return False
+    mid = {k: (min(a for a, _ in point_ranges[k]) + max(b for _, b in point_ranges[k])) / 2 for k in lv}
+    strong, weak = max(lv, key=abs), min(lv, key=abs)
+    return (mid[strong] < mid[weak]) if toward_high else (mid[strong] > mid[weak])
+
+
+def order_swap_guard(point_ranges, point_values, scoreset_flipped):
+    """Single-direction postprocessing guard, applied after the first enforce_monotonicity_point_ranges pass and
+    before extend_points_to_xlims (one fragment per level at that point). Modifies point_ranges in place.
+
+    1. Swap: pathogenic and benign evidence on swapped sides (span midpoint of all pathogenic fragments beyond the
+       benign midpoint toward the benign end) means the curve contradicts the score direction, so neither side
+       can be extended safely: drop both.
+    2. Order: a side with >= 2 levels whose strength grows toward the wrong end (benign toward the pathogenic
+       end, or pathogenic toward the benign end) is dropped whole.
+
+    The benign end is high scores unless ``scoreset_flipped``. Added 2026-12-14 (consequence paper; Ross approved):
+    without it, extension stretches such fragments to the score-range limits (e.g. benign evidence over the whole
+    pathogenic range). Returns dict(action=..., dropped=[...]).
+    """
+    pv = list(point_values)
+    dropped = []
+    P = [x for p in pv for x in point_ranges.get(p, [])]
+    B = [x for p in pv for x in point_ranges.get(-p, [])]
+    if P and B:
+        pm = (min(a for a, _ in P) + max(b for _, b in P)) / 2
+        bm = (min(a for a, _ in B) + max(b for _, b in B)) / 2
+        if (pm < bm) if scoreset_flipped else (pm > bm):
+            for p in pv:
+                point_ranges[p], point_ranges[-p] = [], []
+            return dict(action="swap_drop_both", dropped=["pathogenic", "benign"])
+    if _strength_reversed(point_ranges, [-p for p in pv], toward_high=not scoreset_flipped):
+        for p in pv:
+            point_ranges[-p] = []
+        dropped.append("benign")
+    if _strength_reversed(point_ranges, pv, toward_high=scoreset_flipped):
+        for p in pv:
+            point_ranges[p] = []
+        dropped.append("pathogenic")
+    return dict(action="order_drop" if dropped else "none", dropped=dropped)
+
+
 def drop_wrong_side_pathogenic_fragments(point_ranges, point_values, benign_center, scoreset_flipped,
                                          support_scores=None):
     """Single-direction postprocessing: drop raw pathogenic fragments on the wrong side of the benign reference.

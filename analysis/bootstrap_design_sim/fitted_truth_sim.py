@@ -76,7 +76,12 @@ PICKS = REPO / "mv_analysis" / "data" / "labelseq_picks.json"
 MODELS = P.REAL_MODELS  # labelseq_paper models/<gene>.npz: real rows, samples, missingness
 TRUTH_SEED = "0"
 N_EVAL = 2000
-ARM_OF = {"kmeans_standard": "standard", "staged_allassayed": "staged"}
+ARM_OF = {"kmeans_standard": "standard", "staged_allassayed": "staged",
+          # MV all-assayed standard-pool fits (hpc/build_v2_bundles LABELSEQ_ARMS names; MV loader only)
+          "kmeans_standard_allassayed": "aa_km", "standard_allassayed": "aa_st", "standard_allassayed_e": "aa_st_e",
+          "standard_allassayed_tail": "aa_tl",
+          # one-hot fit (no all-assayed sample) from a staged start (MV loader only)
+          "staged_standard": "st", "staged_standard_e": "st_e"}
 TIER_RUN = {1: "tier1", 2: "tier2", 3: "tier3"}
 
 
@@ -84,7 +89,9 @@ TIER_RUN = {1: "tier1", 2: "tier2", 3: "tier3"}
 
 def truth_models(gene):
     """[(run, production arm, K)]: the tier-1 pick, then the first other-arm
-    model of tiers 2-3."""
+    model of tiers 2-3. ExCALIBR-MV data sets ("<name>_mv"): the paper pick."""
+    if is_mv(gene):
+        return mv_truth_models(gene)
     import sys
     sys.path.insert(0, str(REPO / "hpc"))
     from build_v2_bundles import LABELSEQ_TIERS_20261202 as T
@@ -107,6 +114,8 @@ def truth_id(gene, run, arm, K):
 def load_truth(gene, run, arm, K, seed=TRUTH_SEED):
     """The stored fit (reconstituted to data scale), its weight rows by sample
     name, and the real rows (X, sample codes)."""
+    if run == MV_RUN:
+        return load_truth_mv(gene, arm, K, seed)
     from src.assay_calibration.multivariate_analysis.mv_calibration import MVCalibrationAnalysis
     runs = json.loads(PICKS.read_text())["runs"]
     cond = Path(runs[run]) / arm / "labelseq" / "tau_0.1"
@@ -139,11 +148,192 @@ def load_truth(gene, run, arm, K, seed=TRUTH_SEED):
 
 
 P_NAMES = ["Pathogenic/Likely Pathogenic", "Benign/Likely Benign", "population", "Synonymous"]
+MV_NAME_ALIAS = {"P/LP": P_NAMES[0], "B/LB": P_NAMES[1], "gnomAD": "population"}
+
+
+# ── ExCALIBR-MV truths (opt-in; Ross / MV main 2026-12-13) ───────────────
+# A data set named "<dataset key>_mv" (e.g. F9_mv, BRCA2_predictors_mv, JAG1_combined_mv) instead of a
+# LABEL-seq gene: its truth is the MV paper pick (mv_analysis.paper_models, merged root MV_FITS_DIR, seed 0),
+# its rows the paper scoreset (mv_analysis.config.build_ms_for_gene_cluster: amino-acid rows, real
+# missingness, the all_assayed sample for staged picks). One truth per data set (run MV_RUN); the MV part is
+# the pick's own arm at its K. LABEL-seq paths are unchanged. Not supported: Gaussian screen picks
+# (TP53_combined Gauss K8) and categorical readouts (TP53_combined KawOligo).
+# The fit family (arm) is read from the stored seed fit, so all-assayed standard-pool picks
+# (pool_fit "standard", k-means / staged / tail start) work too. MV_SIM_PICKS (opt-in): a JSON file
+# {data set: {"source": <condition dir holding bootstrap_results.json.gz>, "config": "3c_unc"}}
+# that replaces a data set's pick, for fits not (yet) in the merged root.
+MV_RUN = "mvpick"
+MV_FITS_DIR = Path(os.environ.get("MV_SIM_FITS_DIR", "/data/ross/assay_calibration/multivariate/paper_v2_models/final"))
+MV_PICKS_OVERRIDE = os.environ.get("MV_SIM_PICKS") or None
+
+
+def is_mv(gene):
+    return str(gene).lower().endswith("_mv")
+
+
+@lru_cache(maxsize=None)
+def _mv_models():
+    from mv_analysis import paper_models as PM
+    return {k.lower(): v for k, v in PM.load_merged_models(MV_FITS_DIR).items()}
+
+
+@lru_cache(maxsize=None)
+def _mv_overrides():
+    if not MV_PICKS_OVERRIDE:
+        return {}
+    return {k.lower(): v for k, v in json.loads(Path(MV_PICKS_OVERRIDE).read_text()).items()}
+
+
+def _mv_record(ds):
+    m = _mv_models().get(str(ds).lower())
+    if m is None:
+        raise KeyError(f"{ds}: not an MV paper data set in {MV_FITS_DIR}/paper_models.json")
+    m = dict(m, fit_json=str(MV_FITS_DIR / "bootstrap_results.json.gz"), override=False)
+    o = _mv_overrides().get(str(ds).lower())
+    if o:
+        m.update(source=str(o["source"]), config=str(o["config"]), K=int(str(o["config"]).split("c_")[0]),
+                 fit_json=str(Path(o["source"]) / "bootstrap_results.json.gz"), override=True, gauss=False,
+                 screen_arm=None, family="override", pick=f"override {o['config']} ({o['source']})")
+    return m
+
+
+@lru_cache(maxsize=None)
+def _mv_results(path=None):
+    return json.load(gzip.open(path or MV_FITS_DIR / "bootstrap_results.json.gz"))
+
+
+def _mv_seed_fit(ds, seed=TRUTH_SEED):
+    m = _mv_record(ds)
+    return _mv_results(m["fit_json"])[m["dataset_key"]][str(seed)][m["config"]]["fit"]
+
+
+def mv_arm(fit):
+    """The production arm of a stored MV fit, from its own record: component
+    pool, pool fit and start (staged_init: staged start; its estep_weights /
+    source: --staged-estep / --staged-source tail)."""
+    if fit.get("strata") or fit.get("strata_by"):
+        raise NotImplementedError("strata fits are not supported by the MV loader")
+    pool, si = fit.get("component_pool"), fit.get("staged_init")
+    if pool in (None, "standard"):
+        if not si:
+            return "kmeans_standard"
+        if si.get("source", "plp") != "plp":
+            raise NotImplementedError(f"staged_source {si.get('source')!r} with the standard pool is not supported")
+        return "staged_standard_e" if si.get("estep_weights") else "staged_standard"
+    if pool != "all_assayed":
+        raise NotImplementedError(f"component_pool {pool!r} not supported by the MV loader")
+    if fit.get("pool_fit") != "standard":
+        return "staged_allassayed"
+    if not si:
+        return "kmeans_standard_allassayed"
+    if si.get("source", "plp") == "tail":
+        return "standard_allassayed_tail"
+    return "standard_allassayed_e" if si.get("estep_weights") else "standard_allassayed"
+
+
+def mv_truth_models(ds):
+    m = _mv_record(ds)
+    if m.get("gauss") or m.get("screen_arm"):
+        raise NotImplementedError(f"{ds}: screen-arm pick ({m['pick']}) not supported by the MV loader yet")
+    arm = mv_arm(_mv_seed_fit(ds))
+    if not m["override"]:  # the merged root's family label must agree with the stored fit
+        want = {"standard": "kmeans_standard", "staged": "staged_allassayed"}.get(m["family"])
+        if want is not None and want != arm:
+            raise RuntimeError(f"{ds}: pick family {m['family']} but the stored fit is {arm}")
+    return [(MV_RUN, arm, int(m["K"]))]
+
+
+def _mv_config():
+    """mv_analysis.config bound to the merged paper root (it reads MV_PAPER_FITS_DIR at import)."""
+    os.environ.setdefault("MV_PAPER_FITS_DIR", str(MV_FITS_DIR))
+    from mv_analysis import config as C
+    if Path(C.PAPER_FITS_DIR) != MV_FITS_DIR:
+        raise RuntimeError(f"mv_analysis.config is bound to {C.PAPER_FITS_DIR}, not {MV_FITS_DIR}: "
+                           "set MV_PAPER_FITS_DIR before importing it")
+    return C
+
+
+@lru_cache(maxsize=None)
+def _mv_ms(ds):
+    m = _mv_record(ds)
+    C = _mv_config()
+    if not m["override"]:
+        return C.build_ms_for_gene_cluster(m["gene_set"], m["gene"], m["cluster_idx"])
+    # an overriding pick: the all_assayed extra sample iff its fit used the pool, dims from its own results
+    # (build_ms_for_gene_cluster with these two fixed)
+    extra = "all_assayed" if _mv_seed_fit(ds).get("component_pool") == "all_assayed" else None
+    gk = m["gene"].lower() if m["gene_set"] == "labelseq" else m["gene"].upper()
+
+    def _build():
+        mm = C.build_multiscoresets_for_gene_set(m["gene_set"], genes=[m["gene"]], regularization_type=extra)
+        return mm.get(gk) or mm.get(m["gene"]) or next(iter(mm.values()))
+
+    return C.restrict_ms_to_stored_fit(_build(), m["gene"], m["gene_set"], m["cluster_idx"],
+                                       results_json=m["fit_json"], rebuild=_build)
+
+
+@lru_cache(maxsize=None)
+def load_truth_mv(ds, arm, K, seed=TRUTH_SEED):
+    """load_truth for an MV paper data set: the pick's stored fit at seed `seed`
+    and the paper scoreset's rows (sample codes as percentile_sim.real_sample_codes)."""
+    from src.assay_calibration.multivariate_analysis.mv_calibration import MVCalibrationAnalysis
+    m = _mv_record(ds)
+    (run, a, k), = mv_truth_models(ds)
+    if (arm, int(K)) != (a, k):
+        raise ValueError(f"{ds}: truth {arm} K{K} is not the pick ({a} K{k})")
+    raw = _mv_seed_fit(ds, seed)
+    fit = MVCalibrationAnalysis._reconstitute_params(None, raw)
+    W = np.asarray(fit["weights"], float)
+    ms = _mv_ms(ds)
+    # gene-set sample names (TP53, TSC2 data sets) -> the standard names; standard names are unchanged.
+    # Extra labelled samples (TP53's RPV) keep their name: their rows get code 4 (unlabelled) and
+    # their weight row is kept in t["w"] but not used.
+    names = [MV_NAME_ALIAS.get(str(x), str(x)) for x in ms.sample_names]
+    if len(names) != len(W):
+        raise ValueError(f"{ds}: {len(W)} weight rows vs samples {names}")
+    if any(len(c) != 3 for c in fit["component_params"]):
+        raise NotImplementedError(f"{ds}: components are not (mu, Delta, Gamma)")
+    # a categorical readout (TP53's KawOligo): params are categorical.MixtureParams (continuous
+    # components + per-component level probabilities); sample_mixture and the densities handle both
+    cat_spec = getattr(fit["component_params"], "cat_spec", None)
+    X = np.asarray(ms.scores, float)
+    sa = np.asarray(ms.sample_assignments, bool)
+    code = P.real_sample_codes(sa, names)
+    n = {c: int((code == c).sum()) for c in range(5)}
+    w = dict(zip(names, W))
+    wP = w["Pathogenic/Likely Pathogenic"]
+    wB = (w["Benign/Likely Benign"] + w["Synonymous"]) / 2 if "Synonymous" in w else w["Benign/Likely Benign"]
+    marker = (MV_FITS_DIR / "clinvar_release.txt").read_text().strip()
+    t = dict(gene=str(ds).lower(), run=MV_RUN, arm=arm, K=int(K), seed=str(seed), clinvar=marker,
+             params=fit["component_params"], w=w, wP=wP, wB=wB, X=X, code=code,
+             dims=[str(x) for x in ms.dataset_names], D=X.shape[1], id=truth_id(ds, MV_RUN, arm, K),
+             pop_rows=sa[:, names.index("population")], dataset_key=m["dataset_key"], gene_set=m["gene_set"],
+             source=m["source"], config=m["config"], fit_json=m["fit_json"])
+    if cat_spec is not None:
+        t["cat_spec"] = cat_spec.to_dict()
+    t["prior"] = truth_prior(t)
+    if "all_assayed" in w and raw.get("pool_fit") == "standard":
+        # standard-pool fit: the all_assayed weight row is the unlabelled rows' own mixture
+        t["w_unlabelled"], t["unlabelled_source"] = w["all_assayed"] / np.sum(w["all_assayed"]), "pool (own row)"
+    elif "all_assayed" in w:  # the fitted pool, labelled rows' share removed
+        un = np.clip(len(X) * w["all_assayed"] - sum(n[c] * w[nm] for c, nm in enumerate(P_NAMES) if nm in w),
+                     0, None)
+        t["w_unlabelled"], t["unlabelled_source"] = un / un.sum(), "pool"
+    else:
+        t["w_unlabelled"], t["unlabelled_source"] = t["prior"] * wP + (1 - t["prior"]) * wB, "prior mix"
+    return t
 
 
 def sample_mixture(rng, params, w, n):
     """n complete draws from the mixture with weights w over the CFUSN
-    components params[k] = (mu, Delta, Gamma): x = mu + Delta |u| + L z."""
+    components params[k] = (mu, Delta, Gamma): x = mu + Delta |u| + L z.
+    With a categorical block (categorical.MixtureParams) the continuous draw
+    fills the continuous columns and each categorical column gets a level
+    code drawn from the component's level probabilities (conditionally
+    independent of the continuous part given the component, as fitted)."""
+    spec = getattr(params, "cat_spec", None)
+    if spec is not None:
+        return _sample_mixture_cat(rng, params, w, n, spec)
     D = len(params[0][0])
     k = rng.choice(len(w), size=n, p=np.asarray(w) / np.sum(w))
     X = np.empty((n, D))
@@ -155,6 +345,29 @@ def sample_mixture(rng, params, w, n):
         z = rng.standard_normal((len(i), D)) @ np.linalg.cholesky(Ga + 1e-12 * np.eye(D)).T
         X[i] = mu + u @ De.T + z
     return X
+
+
+def _sample_mixture_cat(rng, params, w, n, spec):
+    k = rng.choice(len(w), size=n, p=np.asarray(w) / np.sum(w))
+    X = np.empty((n, len(spec.cont_positions) + len(spec.positions)))
+    D = len(params[0][0])
+    for c in np.unique(k):
+        i = np.flatnonzero(k == c)
+        mu, De, Ga = (np.asarray(a, float) for a in params[c][:3])
+        De = De.reshape(D, -1)
+        u = np.abs(rng.standard_normal((len(i), De.shape[1])))
+        z = rng.standard_normal((len(i), D)) @ np.linalg.cholesky(Ga + 1e-12 * np.eye(D)).T
+        X[np.ix_(i, spec.cont_positions)] = mu + u @ De.T + z
+        for j, pos in enumerate(spec.positions):
+            pr = np.asarray(params.cat_probs[j], float)[c]
+            X[i, pos] = rng.choice(len(pr), size=len(i), p=pr / pr.sum())
+    return X
+
+
+def cont_cols(t):
+    """The truth's continuous columns (all of them without a categorical readout)."""
+    cat = set((t.get("cat_spec") or {}).get("positions", []))
+    return [j for j in range(t["D"]) if j not in cat]
 
 
 def truth_log_lr(t, X):
@@ -186,8 +399,8 @@ def make_data(t, rep):
     eval draws per class with real missingness patterns of that class."""
     rng = rng_for(t["id"], rep)
     code, Xr = t["code"], t["X"]
-    wts = {0: t["w"][P_NAMES[0]], 1: t["w"][P_NAMES[1]], 2: t["w"]["population"], 3: t["w"]["Synonymous"],
-           4: t["w_unlabelled"]}
+    wts = {0: t["w"][P_NAMES[0]], 1: t["w"][P_NAMES[1]], 2: t["w"]["population"], 3: t["w"].get("Synonymous"),
+           4: t["w_unlabelled"]}  # no synonymous sample (MV predictor models): no code-3 rows either
     X = np.empty_like(Xr)
     for c in range(5):
         i = np.flatnonzero(code == c)
@@ -235,8 +448,9 @@ def monotone_ok(t, Xe, cls, q_support=0.1):
     their side (extrapolation in the monotone direction) are kept."""
     lp, lb = P._log_mix(t["params"], t["wP"], Xe), P._log_mix(t["params"], t["wB"], Xe)
     uns = (lp < np.nanpercentile(lp[cls == "P/LP"], q_support)) & (lb < np.nanpercentile(lb[cls == "B/LB"], q_support))
-    mP, mB = np.nanmean(Xe[cls == "P/LP"], 0), np.nanmean(Xe[cls == "B/LB"], 0)
-    side = np.nansum((Xe - (mP + mB) / 2) * (mP - mB) / np.nanstd(Xe[cls == "B/LB"], 0) ** 2, 1)
+    Xc = Xe[:, cont_cols(t)]  # categorical codes are nominal: no side
+    mP, mB = np.nanmean(Xc[cls == "P/LP"], 0), np.nanmean(Xc[cls == "B/LB"], 0)
+    side = np.nansum((Xc - (mP + mB) / 2) * (mP - mB) / np.nanstd(Xc[cls == "B/LB"], 0) ** 2, 1)
     ref = P.points(lp - lb, lp - lb, _lc(t))
     return ~(uns & (((side < 0) & (ref > 0)) | ((side > 0) & (ref < 0))))
 
@@ -303,6 +517,9 @@ def run_mv_chunk(t, rep, part, b0, b1, restarts="production"):
     data, Xe, _ = _eval(t, rep)
     arm, K = part.rsplit("_K", 1)
     ms = P.build_ms(data, arm)
+    if t.get("cat_spec"):  # fitted as production: the categorical readout modelled as nominal
+        sp = t["cat_spec"]
+        ms.categorical_dims = {int(p): list(lv) for p, lv in zip(sp["positions"], sp["level_names"])}
     kw = P.mv_fit_kwargs(ms, arm, restarts)
     Xg = ms.scores[ms.sample_assignments[:, ms.sample_names.index(P.NAMES[2])]]
     kept, L, prior, tv, pb, col, sec = [], [], [], [], [], [], []
@@ -354,8 +571,8 @@ def parts_for(gene):
     univariate part per readout."""
     tm = truth_models(gene)
     ks = {ARM_OF[a]: k for _, a, k in tm}
-    D = load_truth(gene, *tm[0])["D"]
-    return tm, [f"{a}_K{k}" for a, k in sorted(ks.items())] + [f"univariate_r{j}" for j in range(D)]
+    t0 = load_truth(gene, *tm[0])
+    return tm, [f"{a}_K{k}" for a, k in sorted(ks.items())] + [f"univariate_r{j}" for j in cont_cols(t0)]
 
 
 @lru_cache(maxsize=None)
@@ -369,6 +586,15 @@ def boot_minutes(gene, part):
     """Median production minutes per bootstrap (3 restarts) of the stored tier
     fit with this arm and K, from its restart_stats."""
     arm, K = part.rsplit("_K", 1)
+    if is_mv(gene):
+        m = _mv_record(gene)
+        f = Path(m["source"]) / "restart_stats.json.gz"
+        st = json.load(gzip.open(f)).get(m["dataset_key"], {}) if f.exists() else {}
+        tot = [sum(x["fit_seconds"] or 0 for x in v if x["label"] == f"{K}c_unc") for v in st.values()]
+        tot = [x for x in tot if x > 0]
+        if tot:
+            return float(np.median(tot)) / 60
+        raise RuntimeError(f"{gene} {part}: no stored restart_stats to estimate cost ({f})")
     prod = {v: k for k, v in ARM_OF.items()}[arm]
     for run in TIER_RUN.values():
         st = _restart_stats(run, prod).get(f"{gene.lower()}_labelseq_mv", {})
@@ -471,6 +697,24 @@ def truth_median_priors(out_dir):
     res, cache = {}, {}
     for gene, run, arm, K in truths:
         t0 = load_truth(gene, run, arm, K)
+        if run == MV_RUN:  # every stored bootstrap fit of the pick, on the paper scoreset's population rows
+            Xg, pri = t0["X"][t0["pop_rows"]], []
+            for s, e in _mv_results(t0.get("fit_json"))[t0["dataset_key"]].items():
+                e = e.get(t0["config"])
+                if not e or "fit" not in e:
+                    continue
+                fit = MVCalibrationAnalysis._reconstitute_params(None, e["fit"])
+                wP, wB = P.class_weights(np.asarray(fit["weights"], float), list(t0["w"]))
+                try:
+                    pri.append(P.production_prior(fit["component_params"], wP, wB, Xg))
+                except Exception:
+                    pass
+            pri = np.asarray(pri, float)
+            ok = np.isfinite(pri) & (pri > 0.001) & (pri < 0.999)
+            res[t0["id"]] = dict(median_prior=float(np.median(pri[ok])), n_fits=int(ok.sum()),
+                                 n_dropped=int((~ok).sum()), seed0_prior=float(t0["prior"]))
+            print(t0["id"], res[t0["id"]], flush=True)
+            continue
         cond = Path(runs[run]) / arm / "labelseq" / "tau_0.1"
         if cond not in cache:
             cache.clear()
@@ -727,7 +971,8 @@ def lr_score(out_dir, workers=1, univariate=True):
 # Conservatism measures for the q rule (Ross 2026-12-09: compare all three; no tolerance factor).
 # Per side: (pathogenic column, benign column, both sides column) in lr_results.csv.
 LR_MEASURES = {
-    "share_pts": ("over_path", "over_ben", "over"),  # share overstated by >= 1 point
+    "share_pts": ("over_path", "over_ben", "over"),  # share with more whole points than the truth (both floored)
+    "share_pts1": ("lr_share_over1_path", "lr_share_over1_ben", "lr_share_over1"),  # >= 1 continuous point beyond the truth
     "share_lr": ("lr_share_over_path", "lr_share_over_ben", "lr_share_over"),  # share overstated by any amount (coverage)
     "mean_lr": ("lr_over_path", "lr_over_ben", "lr_over"),  # mean overshoot, continuous points (= nats capped at log c)
 }
@@ -1157,7 +1402,10 @@ def run_sel_chunk(t, rep, part, b0, b1):
     stored all-rows val_ll, held-out log density summed per sample (columns
     SEL_NAMES; NaN where the fit has no such sample) with counts, and the
     mean truth-eval log density of the P/LP and B/LB eval draws under the
-    fit's P/LP and benign mixtures (an oracle diagnostic, not a criterion)."""
+    fit's P/LP and benign mixtures (an oracle diagnostic, not a criterion).
+    Also the log LR+ of every simulated control (P/LP and B/LB training rows,
+    in data order; ctrl_cls 0 / 1) per restart and whether it was out of bag,
+    for selection rules on the dataset's own evidence (sel_mes_rules)."""
     from src.assay_calibration.fit_utils.fit import Fit
     from src.assay_calibration.multivariate_analysis.mv_calibration import MVCalibrationAnalysis
     warnings.filterwarnings("ignore")
@@ -1175,6 +1423,15 @@ def run_sel_chunk(t, rep, part, b0, b1):
     col = {nm: names.index(nm) for nm in SEL_NAMES if nm in names}
     Xg = ms.scores[ms.sample_assignments[:, col[P.NAMES[2]]]]
     nb, R, S = b1 - b0, P.N_FITS, len(SEL_NAMES)
+    # the simulated controls (P/LP, B/LB training rows): log LR+ per restart and their out-of-bag mask, for
+    # selection rules on the dataset's own evidence (2:1 MES in-sample / OOB; Ross 2026-12-13)
+    ctrl = np.flatnonzero(data["sample"] < 2)
+    ctrl_ms = ctrl if setting.startswith("aa") else (np.cumsum(data["sample"] < 4) - 1)[ctrl]
+    Xc = data["X"][ctrl]
+    assert np.array_equal(np.isnan(ms.scores[ctrl_ms]), np.isnan(Xc)) and np.allclose(
+        np.nan_to_num(ms.scores[ctrl_ms]), np.nan_to_num(Xc))
+    Lc = np.full((nb, R, len(ctrl)), np.nan, np.float32)
+    ctrl_oob = np.zeros((nb, R, len(ctrl)), bool)
     L = np.full((nb, R, len(Xe)), np.nan, np.float32)
     prior, val_all, sec = np.full((nb, R), np.nan), np.full((nb, R), np.nan), np.zeros((nb, R))
     ll_sum, ll_med, ll_n = np.full((nb, R, S), np.nan), np.full((nb, R, S), np.nan), np.zeros((nb, R, S), int)
@@ -1194,7 +1451,7 @@ def run_sel_chunk(t, rep, part, b0, b1):
             val_all[i, j] = r["val_ll"]
             fit = MVCalibrationAnalysis._reconstitute_params(None, r["fit"])
             W = np.asarray(fit["weights"], float)
-            wP, wB = P.class_weights(W)
+            wP, wB = P.class_weights(W, ms.sample_names)
             # held-out rows on the data scale (the job's observations are standardized per fit, so their
             # log densities differ by a Jacobian that depends on the fit's rows: not comparable between
             # all-assayed and none); equals the fitter's val_ll minus that Jacobian (checked, SOS1)
@@ -1207,7 +1464,9 @@ def run_sel_chunk(t, rep, part, b0, b1):
                         k = SEL_NAMES.index(nm)
                         ll_sum[i, j, k], ll_med[i, j, k], ll_n[i, j, k] = tot[c], med[c], n[c]
                 ll_labmed[i, j] = labmed
+                ctrl_oob[i, j] = np.isin(ctrl_ms, np.asarray(vi, int))
             L[i, j] = P._log_lr(fit["component_params"], wP, wB, Xe)
+            Lc[i, j] = P._log_lr(fit["component_params"], wP, wB, Xc)
             oracle[i, j] = [P._log_mix(fit["component_params"], wP, Xe[ecls == "P/LP"]).mean(),
                             P._log_mix(fit["component_params"], wB, Xe[ecls == "B/LB"]).mean()]
             plp_ben[i, j] = wP[wB > wP].sum()
@@ -1217,7 +1476,8 @@ def run_sel_chunk(t, rep, part, b0, b1):
                 pass
     return dict(boots=np.arange(b0, b1), L=L, prior=prior, val_all=val_all, ll_sum=ll_sum, ll_med=ll_med, ll_n=ll_n,
                 ll_labmed=ll_labmed,
-                oracle=oracle, plp_ben=plp_ben, seconds=sec, samples=np.array(SEL_NAMES))
+                oracle=oracle, plp_ben=plp_ben, seconds=sec, samples=np.array(SEL_NAMES),
+                Lc=Lc, ctrl_oob=ctrl_oob, ctrl_cls=data["sample"][ctrl])
 
 
 @lru_cache(maxsize=None)
@@ -1286,6 +1546,11 @@ def make_sel(out_dir, genes, reps, B, settings=tuple(SEL_SETTINGS), pools=SEL_PO
 
 
 SEL_CRITERIA = ("all", "lab", "labbal", "bal", "labmed")  # held-out rows that choose a restart / start / fit
+SEL_CONST = ("samples", "ctrl_cls")  # per-part constants in the chunks (not concatenated over bootstraps)
+SEL_MES_Q = (5, 10, 15, 20, 25, 30, 35, 40, 45, 50)  # q at which the dataset's own evidence is read (symmetric)
+# univariate targets for the per-class unfloored q* (the fitted-truth sim's flat targets for the same truths;
+# rng_for(truth id, rep) makes the selection sim's reps 0-2 the same datasets)
+SEL_UV_CURVES = Path("/data/ross/assay_calibration/labelseq/model_dev/fitted_truth_sim_120726/analysis/lr_curves_skew3.csv")
 
 
 def sel_criterion(z, crit):
@@ -1321,7 +1586,11 @@ def _sel_load(out, tasks):
             if not all(f.exists() for f in fs):
                 continue
             cs = [dict(np.load(f)) for f in fs]
-            zs[part] = {k: np.concatenate([c[k] for c in cs]) for k in cs[0] if k != "samples"}
+            # keys every chunk has: chunks run before 2026-12-13 lack the control evidence (Lc, ctrl_*), so a
+            # part with any such chunk gets no MES rules rather than failing
+            common = set.intersection(*(set(c) for c in cs))
+            zs[part] = {k: np.concatenate([c[k] for c in cs]) for k in cs[0] if k in common and k not in SEL_CONST}
+            zs[part].update({k: cs[0][k] for k in SEL_CONST if k in common})
         if zs:
             res[key] = (parts[next(iter(parts))][0], zs)
     return res
@@ -1373,16 +1642,181 @@ def sel_rules(zs):
     return out
 
 
-def _sel_score_one(out_dir, key, t, zs):
-    warnings.filterwarnings("ignore")
+def _prod_pick(z):
+    """Per bootstrap the production restart (highest all-rows val_ll); bootstraps whose
+    chosen fit has no prior in (0, 1) are dropped, as in sel_rules: (bootstrap, restart) indices."""
+    sc = np.where(np.isfinite(z["val_all"]), z["val_all"], -np.inf)
+    j = np.argmax(sc, axis=1)
+    b = np.arange(len(j))
+    ok = np.isfinite(sc[b, j]) & (z["prior"][b, j] > 0) & (z["prior"][b, j] < 1)
+    return b[ok], j[ok]
+
+
+def _pct(L, q):
+    with warnings.catch_warnings(), np.errstate(all="ignore"):
+        warnings.simplefilter("ignore")
+        return np.nanpercentile(L, q, axis=0)
+
+
+def _ctrl_metrics(Lc, oob, ccls, qP, qB, lc, use_oob):
+    """The dataset's own evidence on its simulated controls, as Ross reads the review
+    pages: points from the qP-th / (100 - qB)-th percentile over bootstraps (out-of-bag
+    bootstraps only when use_oob; no bound -> 0 points), P/LP MES = mean points (errors
+    negative), B/LB MES = mean benign points, 2:1 MES = (2 P/LP + B/LB) / 3, FN, FP."""
+    X = np.where(oob, Lc, np.nan) if use_oob else Lc
+    pts = P.points(_pct(X, qP), _pct(X, 100 - qB), lc)
+    p, b = pts[ccls == 0], pts[ccls == 1]
+    mP, mB = (float(p.mean()) if len(p) else np.nan), (float((-b).mean()) if len(b) else np.nan)
+    return dict(mesP=mP, mesB=mB, mes21=(2 * mP + mB) / 3, FN=int((p < 0).sum()), FP=int((b > 0).sum()))
+
+
+def sel_mes_rules(zs, lc, part_q=None):
+    """Dataset-level selection by the dataset's own evidence (Ross 2026-12-13): each
+    part (setting x pool x K) with production restarts is one candidate; per scenario
+    (the none settings + the all-assayed parts of one pool) pick
+      max   the highest 2:1 MES on the simulated controls
+      fn    the highest 2:1 MES among the candidates with the fewest FN
+    reading the evidence in-sample (ins) or out of bag (oob) at
+      q<q>    symmetric q (SEL_MES_Q)
+      bestq   each candidate at its own best-2:1-MES q of SEL_MES_Q
+      qstar   each candidate at its per-class unfloored q* per side (part_q, from
+              the truth; see sel_score)
+    Rule "mes|<scenario>|<ins|oob>|<q>|<max|fn>" -> (the chosen part's (B, n_eval)
+    log LR+, the chosen part). Empty without stored control evidence (chunks
+    from before 2026-12-13)."""
+    if not all("Lc" in z for z in zs.values()):
+        return {}, {}
+    cand = {}
+    for p, z in zs.items():
+        b, j = _prod_pick(z)
+        cand[p] = dict(L=z["L"][b, j].astype(float), Lc=z["Lc"][b, j].astype(float), oob=z["ctrl_oob"][b, j])
+    ccls = next(iter(zs.values()))["ctrl_cls"]
+    feats = {}
+    for p, c in cand.items():
+        for samp in ("ins", "oob"):
+            fq = {q: _ctrl_metrics(c["Lc"], c["oob"], ccls, q, q, lc, samp == "oob") for q in SEL_MES_Q}
+            for q, f in fq.items():
+                feats[(p, samp, f"q{q}")] = f
+            feats[(p, samp, "bestq")] = max(fq.values(), key=lambda f: -np.inf if not np.isfinite(f["mes21"]) else f["mes21"])
+            if part_q is not None and p in part_q:
+                feats[(p, samp, "qstar")] = _ctrl_metrics(c["Lc"], c["oob"], ccls, *part_q[p], lc, samp == "oob")
+    scen = {}
+    for p in cand:
+        setting, pool, _ = sel_parse(p)
+        for sc in SEL_POOLS:
+            if setting.startswith("none") or pool == sc:
+                scen.setdefault(sc, []).append(p)
+    qlabs = [f"q{q}" for q in SEL_MES_Q] + ["bestq", "qstar"]
+    rules, chosen = {}, {}
+    for sc, ps in scen.items():
+        if not any(sel_parse(p)[0].startswith("aa") for p in ps):
+            continue  # no all-assayed part of this pool
+        for samp in ("ins", "oob"):
+            for ql in qlabs:
+                rows = [(p, feats[(p, samp, ql)]) for p in ps if (p, samp, ql) in feats]
+                if not rows:
+                    continue
+                for sel in ("max", "fn"):
+                    rs = rows
+                    if sel == "fn":
+                        mn = min(f["FN"] for _, f in rows)
+                        rs = [r for r in rows if r[1]["FN"] == mn]
+                    p = max(rs, key=lambda r: -np.inf if not np.isfinite(r[1]["mes21"]) else r[1]["mes21"])[0]
+                    name = f"mes|{sc}|{samp}|{ql}|{sel}"
+                    rules[name], chosen[name] = cand[p]["L"], p
+    return rules, chosen
+
+
+def _sel_ctx(out_dir, t):
     tr = get_truth(str(out_dir), t["gene"], *t["truth"])
     data, Xe, cls = _eval(tr, t["rep"])
-    lc = _lc(tr)
-    true = truth_log_lr(tr, Xe)
+    half_a = np.concatenate([np.arange(len(v)) % 2 == 0 for v in data["eval"].values()])
+    return tr, data, Xe, cls, _lc(tr), truth_log_lr(tr, Xe), monotone_ok(tr, Xe, cls), half_a
+
+
+def _truth_key(t):
+    return (t["gene"].upper(), t["truth"][0], ARM_OF[t["truth"][1]], int(t["truth"][2]))
+
+
+def _over1_counts(L, true, lc, masks):
+    """(len(LR_GRID), len(masks), 3): draws overstated by >= 1 continuous point on the
+    pathogenic side, on the benign side, and the number of draws, per q and mask
+    (P.lr_error_metrics' lr_share_over1_path / _ben, as counts so replicates pool)."""
+    out = np.zeros((len(LR_GRID), len(masks), 3))
+    r = np.clip(8 * true / lc, -P.LR_CAP, P.LR_CAP)
+    for i, q in enumerate(LR_GRID):
+        e = np.clip(8 * P.reported_log_lr(_pct(L, q), _pct(L, 100 - q)) / lc, -P.LR_CAP, P.LR_CAP)
+        op = np.where(e > 0, np.clip(e - np.maximum(r, 0), 0, None), 0.0)
+        ob = np.where(e < 0, np.clip(np.minimum(r, 0) - e, 0, None), 0.0)
+        for k, m in enumerate(masks):
+            out[i, k] = [(op[m] >= 1).sum(), (ob[m] >= 1).sum(), m.sum()]
+    return out
+
+
+def _qstar(cnt, tgt):
+    """Per-class unfloored q* per side (the q rule, Ross 2026-12-13): for each class
+    (P/LP, B/LB draws) the largest q on the grid, scanning up from 5, whose share
+    overstated by >= 1 point on that side stays <= univariate's on the same class;
+    a class over its target at 5 gives 5; the side takes the smaller. -> (qP, qB)."""
+    out = []
+    for col, side in ((0, "path"), (1, "ben")):
+        cands = []
+        for k, c in enumerate(("P/LP", "B/LB")):
+            sh = cnt[:, k, col] / np.maximum(cnt[:, k, 2], 1)
+            t, q = tgt.get((c, side), np.nan), None
+            for i, qq in enumerate(LR_GRID):
+                if qq < 5:
+                    continue
+                if not sh[i] <= t + 1e-12:
+                    break
+                q = qq
+            cands.append(5.0 if q is None else float(q))
+        out.append(min(cands))
+    return tuple(out)
+
+
+def _uv_targets(path):
+    """{(gene, run, arm, K): {(class, side): univariate share overstated by >= 1 point}}
+    from the fitted-truth sim's curves (class|monotone draws, flat readout weights)."""
+    c = pd.read_csv(path, usecols=["gene", "truth_run", "truth_arm", "truth_K", "eval", "uv_weight",
+                                   "uv_lr_share_over1_path", "uv_lr_share_over1_ben"])
+    c = c[(c.uv_weight == "flat") & c["eval"].isin(["P/LP|monotone", "B/LB|monotone"])]
+    out = {}
+    for (g, run, arm, K, ev), d in c.groupby(["gene", "truth_run", "truth_arm", "truth_K", "eval"]):
+        o = out.setdefault((g, run, arm, int(K)), {})
+        o[(ev.split("|")[0], "path")] = float(d.uv_lr_share_over1_path.iloc[0])
+        o[(ev.split("|")[0], "ben")] = float(d.uv_lr_share_over1_ben.iloc[0])
+    return out
+
+
+def _sel_counts(out_dir, t, zs, part_q=None):
+    """Half-A overstatement counts (class|monotone draws) of every part's production
+    restarts (part_q None) or of every rule (held-out and MES rules), for q*."""
+    warnings.filterwarnings("ignore")
+    tr, data, Xe, cls, lc, true, keep, ha = _sel_ctx(out_dir, t)
+    masks = [(cls == "P/LP") & keep & ha, (cls == "B/LB") & keep & ha]
+    if part_q is None:
+        Ls = {}
+        for p, z in zs.items():
+            b, j = _prod_pick(z)
+            Ls[p] = z["L"][b, j].astype(float)
+    else:
+        Ls = {k: v for k, v in sel_rules(zs).items() if not k.endswith("|chose")}
+        Ls.update(sel_mes_rules(zs, lc, part_q)[0])
+    return {k: _over1_counts(L, true, lc, masks) for k, L in Ls.items() if len(L)}
+
+
+def _sel_score_one(out_dir, key, t, zs, part_q=None, rule_q=None):
+    warnings.filterwarnings("ignore")
+    tr, data, Xe, cls, lc, true, keep, ha = _sel_ctx(out_dir, t)
     ref = P.points(true, true, lc)
-    keep = monotone_ok(tr, Xe, cls)
     rows = []
-    for rule, L in sel_rules(zs).items():
+    rules = sel_rules(zs)
+    mes, chosen = sel_mes_rules(zs, lc, part_q)
+    rules.update(mes)
+    for rule, p in chosen.items():
+        rows.append(dict(rule=rule, chosen_part=p))
+    for rule, L in rules.items():
         if rule.endswith("|chose"):
             rows.append(dict(rule=rule[:-6], chose_aa=float(L[0])))
             continue
@@ -1394,26 +1828,65 @@ def _sel_score_one(out_dir, key, t, zs):
             e, est = P.reported_log_lr(lo, hi), P.points(lo, hi, lc)
             for k in data["eval"]:
                 for tag, m in ((k, cls == k), (f"{k}|monotone", (cls == k) & keep)):
-                    rows.append(dict(rule=rule, q=q, eval=tag, n_boot=len(L), n_eval=int(m.sum()),
+                    rows.append(dict(rule=rule, q_mode="grid", q=q, eval=tag, n_boot=len(L), n_eval=int(m.sum()),
                                      **P.evidence_metrics(est[m], ref[m]), **P.lr_error_metrics(e[m], true[m], lc)))
+        # the rule reported at its own q* (per side; from half A of the draws over all replicates), scored on half B
+        if rule_q is not None and rule in rule_q:
+            qP, qB = rule_q[rule]
+            lo, hi = _pct(L, qP), _pct(L, 100 - qB)
+            e, est = P.reported_log_lr(lo, hi), P.points(lo, hi, lc)
+            for k in data["eval"]:
+                m = (cls == k) & keep & ~ha
+                rows.append(dict(rule=rule, q_mode="qstar", q=np.nan, qP=qP, qB=qB, eval=f"{k}|monotone|halfB",
+                                 n_boot=len(L), n_eval=int(m.sum()),
+                                 **P.evidence_metrics(est[m], ref[m]), **P.lr_error_metrics(e[m], true[m], lc)))
     for r in rows:
         r.update(cell_id=tr["id"], gene=tr["gene"].upper(), rep=int(t["rep"]), truth_run=tr["run"],
                  truth_arm=ARM_OF[tr["arm"]], truth_K=tr["K"], D=tr["D"])
     return rows
 
 
-def sel_score(out_dir, workers=8):
+def sel_score(out_dir, workers=8, uv_curves=SEL_UV_CURVES):
     """Score every selection rule against the truth -> <out_dir>/sel_results.csv
     (rule, q, eval class, evidence_metrics + lr_error_metrics, per truth x
-    rep; "chose_aa" rows record the all-assayed decision of the aa? rules),
-    plus sel_restarts.csv: per part x bootstrap x restart, every criterion,
-    the oracle eval log densities, prior and P/LP mass on benign components."""
+    rep; "chose_aa" rows record the all-assayed decision of the aa? rules,
+    "chosen_part" rows the part each MES rule picked), plus sel_restarts.csv:
+    per part x bootstrap x restart, every criterion, the oracle eval log
+    densities, prior and P/LP mass on benign components.
+    q* (Ross 2026-12-13, per class, unfloored; univariate targets from
+    uv_curves): (1) per truth x part, its production-restart curves pooled over
+    replicates on half A of the eval draws -> the part's q*, which the
+    "mes|...|qstar|..." rules read the controls at; (2) the same per truth x
+    rule -> the rule's q*; (3) every rule is also reported at its own q* and
+    scored on half B (q_mode "qstar", eval "<class>|monotone|halfB"; q_mode
+    "grid" rows are on all draws, as before). Parts and rules' q* ->
+    sel_qstar.csv. Truths without univariate targets get no q* rows."""
     from joblib import Parallel, delayed
+    from analysis.bootstrap_design_sim import fitted_truth_sim as F  # not __main__: workers must import it
     out = Path(out_dir)
     tasks = json.loads((out / "tasks.json").read_text())
     loaded = _sel_load(out, tasks)
-    rows = Parallel(n_jobs=workers, verbose=5)(delayed(_sel_score_one)(str(out), k, t, zs)
-                                               for k, (t, zs) in loaded.items())
+    items = list(loaded.items())
+    tg = _uv_targets(uv_curves) if Path(uv_curves).exists() else {}
+
+    def pooled(res):
+        agg = {}
+        for (k, (t, _)), r in zip(items, res):
+            for name, c in r.items():
+                a = agg.setdefault((_truth_key(t), name), np.zeros_like(c))
+                a += c
+        return {k: _qstar(c, tg[k[0]]) for k, c in agg.items() if k[0] in tg}
+
+    part_q = pooled(Parallel(n_jobs=workers, verbose=2)(delayed(F._sel_counts)(str(out), t, zs) for _, (t, zs) in items))
+    pq = lambda t: {p: q for (tk, p), q in part_q.items() if tk == _truth_key(t)} or None
+    rule_q = pooled(Parallel(n_jobs=workers, verbose=2)(delayed(F._sel_counts)(str(out), t, zs, pq(t))
+                                                        for _, (t, zs) in items))
+    rq = lambda t: {r: q for (tk, r), q in rule_q.items() if tk == _truth_key(t)} or None
+    pd.DataFrame([dict(level=lv, gene=k[0][0], truth_run=k[0][1], truth_arm=k[0][2], truth_K=k[0][3], name=k[1],
+                       qP=v[0], qB=v[1]) for lv, d in (("part", part_q), ("rule", rule_q)) for k, v in d.items()]
+                 ).to_csv(out / "sel_qstar.csv", index=False)
+    rows = Parallel(n_jobs=workers, verbose=5)(delayed(F._sel_score_one)(str(out), k, t, zs, pq(t), rq(t))
+                                               for k, (t, zs) in items)
     pd.DataFrame([r for rs in rows for r in rs]).to_csv(out / "sel_results.csv", index=False)
     rr = []
     for (cid, rep), (t, zs) in loaded.items():
@@ -1427,7 +1900,8 @@ def sel_score(out_dir, workers=8):
                                    prior=float(z["prior"][i, j]), plp_ben=float(z["plp_ben"][i, j]),
                                    seconds=float(z["seconds"][i, j])))
     pd.DataFrame(rr).to_csv(out / "sel_restarts.csv.gz", index=False)
-    print(f"{len(loaded)} truth x rep groups -> {out / 'sel_results.csv'}, {out / 'sel_restarts.csv.gz'}")
+    print(f"{len(loaded)} truth x rep groups -> {out / 'sel_results.csv'}, {out / 'sel_qstar.csv'}, "
+          f"{out / 'sel_restarts.csv.gz'}")
 
 
 def pilot(out_dir, genes, B=2, R=2, workers=1, restarts="production"):
@@ -1473,6 +1947,7 @@ if __name__ == "__main__":
     ms_.add_argument("--n-index", type=int, default=50); ms_.add_argument("--workers", type=int, default=16)
     ms_.add_argument("--neighbour-k", action="store_true")
     ss_ = sp.add_parser("score-sel"); ss_.add_argument("out_dir"); ss_.add_argument("--workers", type=int, default=8)
+    ss_.add_argument("--uv-curves", default=str(SEL_UV_CURVES))
     tm = sp.add_parser("truth-priors"); tm.add_argument("out_dir")
     tf = sp.add_parser("truth-features"); tf.add_argument("out_dir")
     lb = sp.add_parser("lr-uv-band"); lb.add_argument("out_dir"); lb.add_argument("--workers", type=int, default=8)
@@ -1489,7 +1964,7 @@ if __name__ == "__main__":
     elif a.cmd == "make-sel":
         make_sel(a.out_dir, a.genes, a.reps, a.B, a.settings, a.pools, a.truths, a.n_index, a.workers, a.neighbour_k)
     elif a.cmd == "score-sel":
-        sel_score(a.out_dir, a.workers)
+        sel_score(a.out_dir, a.workers, a.uv_curves)
     elif a.cmd == "run":
         run(a.out_dir, a.index, a.workers, a.per_index)
     elif a.cmd == "score":

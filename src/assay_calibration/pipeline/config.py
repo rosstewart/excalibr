@@ -74,6 +74,13 @@ class PipelineConfig:
     # "drop_wrong_side_pathogenic".
     drop_wrong_side_pathogenic: bool = True
 
+    # Plain (single-direction) postprocessing only: after the first
+    # monotonicity pass and before extension, drop both sides when pathogenic
+    # and benign evidence sit on swapped sides, and drop a side whose strength
+    # grows toward the wrong end -- see order_swap_guard in
+    # fit_utils/point_ranges.py (2026-12-14).
+    order_swap_guard: bool = True
+
     # On the auto-bidirectional path only: after the benign-side cleanup, drop
     # any contiguous benign evidence block holding less than this fraction of
     # the population (gnomAD) sample -- see prune_small_benign_blocks in

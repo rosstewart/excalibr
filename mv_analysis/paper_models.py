@@ -3,14 +3,22 @@ The models behind the ExCALIBR-MV paper: Ross's per-dataset picks, resolved
 to the fit conditions that hold them, and merged into one paper fit root that
 the analysis pipeline (mv_analysis/analyze_mv_pipeline_output.py) reads.
 
-Picks (`MV_PAPER_PICKS`, default the model-review decisions of 2026-12-03) map
-a dataset to "standard K5", "staged K3" or "standard Gauss K8":
+Picks (`MV_PAPER_PICKS`, default Ross's model-review re-pick of 2026-12-14,
+picks_ross_121426.json; the 2026-12-03 decisions are picks_ross_120226.json)
+map a dataset to "standard K5", "staged K3", "standard Gauss K8" or
+"grid <arm> K3":
   standard  components fitted to the labeled samples (k-means start);
   staged    components fitted to all assayed variants (the all_assayed extra
             sample) from a staged start, each sample's weights refit with the
             components fixed (hpc/prepare.py --component-pool all_assayed
             --init staged); scored with MV_EXTRA_SAMPLE=all_assayed;
   Gauss     Gaussian components only (screen arm gauss<K>).
+  grid      a start-grid arm (jobs_v2_startgrid_6staged_50b_3f_121026, the 6
+            staged data sets at their 12-03 K, 20 bootstraps; GRID_ARMS):
+            all-assayed arms add the all_assayed sample beside the labelled
+            ones in the ordinary EM (--extra-sample all_assayed --component-pool
+            all_assayed --pool-fit standard), scored with
+            MV_EXTRA_SAMPLE=all_assayed; one-hot arms fit the labelled samples.
 
 Each pick resolves to the first condition directory that holds the dataset at
 the picked config in nearly every bootstrap: the final roots
@@ -41,13 +49,22 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 M = Path("/data/ross/assay_calibration/multivariate")
-PICKS = Path(os.environ.get("MV_PAPER_PICKS", M / "model_review_v2_120226" / "picks_ross_120226.json"))
+PICKS = Path(os.environ.get("MV_PAPER_PICKS", M / "model_review_v2_120226" / "picks_ross_121426.json"))
 FINAL_ROOTS = [Path(p) for p in os.environ.get(
     "MV_PAPER_FINAL_ROOTS", str(M / "jobs_v2_final_picked_100b_3f_120226")).split(":") if p]
 PROVISIONAL_ROOTS = {
     "standard": M / "jobs_v2_production_3to5c_50b_3f_112726",
     "staged": M / "jobs_v2_staged_3to6c_50b_3f_120126" / "staged_allassayed",
     "screen": M / "jobs_v2_kscreen_50b_3f_120126",   # <arm>/ below: k6, gauss8, ...
+    "grid": M / "jobs_v2_startgrid_6staged_50b_3f_121026",  # <arm>/<gene set>/tau_0.1
+}
+# Start-grid arms (review-page names): (description, all-assayed sample)
+GRID_ARMS = {
+    "kmeans_standard": ("k-means start, one-hot", False),
+    "staged_standard_e": ("staged start, one-hot", False),
+    "kmeans_standard_allassayed": ("all-assayed, k-means start", True),
+    "standard_allassayed_e": ("all-assayed, staged start", True),
+    "standard_allassayed_tail": ("all-assayed, tail start", True),
 }
 MODELS_ROOT = Path(os.environ.get("MV_PAPER_MODELS_ROOT", M / "paper_v2_models"))
 # Component grids fitted for every data set (the paper's Methods): standard
@@ -68,6 +85,14 @@ def parse_pick(pick: str) -> Dict:
     """"standard K5" / "staged K3" / "standard Gauss K8" -> family, K, config,
     screen arm (None for the stage-1 grid) and extra sample."""
     fam, rest = pick.split(" ", 1)
+    if fam == "grid":
+        arm, kk = rest.split(" ")
+        if arm not in GRID_ARMS:
+            raise ValueError(f"unknown start-grid arm in pick {pick!r}")
+        k = int(kk.lstrip("K"))
+        aa = GRID_ARMS[arm][1]
+        return dict(family="grid", K=k, gauss=False, config=f"{k}c_unc", screen_arm=None, grid_arm=arm,
+                    extra_sample="all_assayed" if aa else None, label=GRID_ARMS[arm][0])
     k = int(rest.split("K")[1])
     gauss = rest.startswith("Gauss")
     if fam not in ("standard", "staged"):
@@ -104,9 +129,13 @@ def _internal_key(data: Dict, ds: str) -> Optional[str]:
 def candidates(ds: str, pick: Dict) -> List[tuple]:
     """(condition dir, provisional) in priority order."""
     gs = ds_parse(ds)[1]
-    fam_dir = "standard" if pick["family"] == "standard" else "staged_allassayed/standard"
+    fam_dir = {"standard": "standard", "staged": "staged_allassayed/standard"}.get(pick["family"])
+    if pick["family"] == "grid":
+        fam_dir = f"startgrid/{pick['grid_arm']}"
     out = [(root / fam_dir / gs / TAU, False) for root in FINAL_ROOTS]
-    if pick["family"] == "staged":
+    if pick["family"] == "grid":
+        out.append((PROVISIONAL_ROOTS["grid"] / pick["grid_arm"] / gs / TAU, True))
+    elif pick["family"] == "staged":
         out.append((PROVISIONAL_ROOTS["staged"] / "standard" / gs / TAU, True))
     elif pick["screen_arm"]:
         out.append((PROVISIONAL_ROOTS["screen"] / pick["screen_arm"] / "standard" / gs / TAU, True))
@@ -228,7 +257,7 @@ def register(REG, tdir: Path, models: Dict[str, Dict]):
     for ds, m in sorted(models.items(), key=lambda kv: (list(panels).index(panel_of(kv[0]))
                                                        if panel_of(kv[0]) in panels else 9, kv[0])):
         name = display_name(ds).replace("_mv", "").replace("_", " ")
-        pool = "All assayed" if m["family"] == "staged" else "Labeled samples"
+        pool = "All assayed" if m["family"] == "staged" or m.get("extra_sample") else "Labeled samples"
         fam = "Gaussian" if m["gauss"] else "Skew normal"
         boots = f"{m['n_boot']}" + ("$^\\dagger$" if m["provisional"] else "")
         rows.append((panels.get(panel_of(ds), "Other"), name, pool, fam, str(m["K"]), boots))
@@ -249,6 +278,8 @@ def register(REG, tdir: Path, models: Dict[str, Dict]):
     REG.num("NumModelDatasets", len(models), kind="data", source=src)
     REG.num("NumModelStagedDatasets", sum(m["family"] == "staged" for m in models.values()), kind="data", source=src)
     REG.num("NumModelStandardDatasets", sum(m["family"] == "standard" for m in models.values()), kind="data", source=src)
+    REG.num("NumModelAllAssayedDatasets", sum(bool(m.get("extra_sample")) for m in models.values()), kind="data",
+            source=src)
     REG.num("NumModelProvisional", sum(m["provisional"] for m in models.values()), kind="data", source=src)
     REG.num("MethComponentsHighStaged", GRID["staged"][1], kind="method", source="paper_models.GRID")
 

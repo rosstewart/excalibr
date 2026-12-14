@@ -1619,6 +1619,32 @@ class MVCalibrationAnalysis:
     # run() — unchanged logic, uses _sn_logpdf throughout
     # ──────────────────────────────────────────────────────────────
 
+    def _support_zero(self, config, points, valid_keys, n_fits=50):
+        """Control-free zeroing of one config's points (see run's
+        support_zeroing). Controls are the P/LP and B/LB sample rows measured on
+        at least one readout (a row in both counts as neither); the fits are the
+        first n_fits valid bootstraps by bootstrap number, with their stored
+        global weights (pattern-weight re-estimation is not applied to the
+        support, as in LABEL-seq)."""
+        from src.assay_calibration.multivariate_analysis import support_zeroing as SZ
+        X = np.asarray(self.ms.scores, float)
+        sa = np.asarray(self.ms.sample_assignments, bool)
+        label = support_labels(X, sa, self.p_idx, self.b_idx)
+        keys = sorted(valid_keys, key=lambda k: int(k))[:n_fits]
+        fits = [stored_fit(self.raw_boots[k].get(config)) for k in keys]
+        rows = support_kwargs(self, fits[0][1].shape[0])
+        sup = SZ.support(X, label, fits, n_fits=n_fits, beyond_cols=continuous_cols(fits[0][0], X.shape[1]), **rows)
+        new = SZ.zero_unsupported(points, sup["eff_plp"], sup["eff_blb"], sup["beyond"]).astype(int)
+        changed = new != points
+        info = dict(rule="eff1ben_pside", benign_reference=[[int(r), int(n)] for r, n in rows["ben"]],
+                    n_fits=sup["n_fits"], zeroed=int(changed.sum()),
+                    zeroed_benign=int((changed & (points < 0)).sum()),
+                    zeroed_pathogenic=int((changed & (points > 0)).sum()),
+                    zeroed_controls=int((changed & (label >= 0)).sum()))
+        return new, {'points_unzeroed': points, 'support_eff_plp': sup["eff_plp"],
+                     'support_eff_blb': sup["eff_blb"], 'support_beyond': sup["beyond"],
+                     'support_label': label, 'support_zeroing': info}
+
     def run(self, min_valid_boots=50,
             cap_by_density=False, density_fraction_threshold=0.05,
             enforce_monotonicity=False, liberal_monotonicity=False,
@@ -1635,8 +1661,19 @@ class MVCalibrationAnalysis:
             inconsistency_margin=0.5,
             inconsistency_min_consensus=0.5,
             inconsistency_rule="margin",
-            inconsistency_rho_max=0.1):
+            inconsistency_rho_max=0.1,
+            support_zeroing=None):
         """Run analysis for all configs.
+
+        support_zeroing : bool or None, default None (opt-in)
+            Control-free zeroing (support_zeroing.py; adopted for LABEL-seq by
+            Ross 2026-12-14, offered to ExCALIBR-MV): after the points are
+            assigned, benign evidence where the fit expects < 1 B/LB control,
+            and pathogenic evidence where it expects < 1 P/LP control and the
+            variant is not beyond the B/LB range on an abnormal side, are set to
+            0. No LR, prior or threshold changes. None reads $MV_SUPPORT_ZEROING
+            ("1" = on). Adds 'points_unzeroed' and the support arrays to the
+            config's results; 'points' are the zeroed points.
 
         drop_inconsistent_boots : bool, default False (EXPERIMENTAL, opt-in)
             Drop bootstrap fits whose evidence disagrees with their siblings'
@@ -1762,7 +1799,8 @@ class MVCalibrationAnalysis:
             aux_vsp_lr_matrices = {fixed: [] for fixed, _ in self.aux_p_entries}
             aux_prior_collections = {fixed: [] for fixed, _ in self.aux_p_entries}
             n_valid = 0
-            for result, err in parallel_results:
+            valid_keys = []  # bootstrap keys of the lr_matrix rows (support_zeroing's out-of-bag fits)
+            for (bk_, _), (result, err) in zip(boot_items, parallel_results):
                 if result is None:
                     if err:
                         warnings.warn(err)
@@ -1770,6 +1808,7 @@ class MVCalibrationAnalysis:
                 prior, lr, aux_lrs = result
                 priors.append(prior)
                 lr_matrix.append(lr)
+                valid_keys.append(bk_)
                 n_valid += 1
                 for eff_idx, aux_data in aux_lrs.items():
                     fixed_idx = eff_to_fixed.get(eff_idx)
@@ -1812,6 +1851,7 @@ class MVCalibrationAnalysis:
                       + (f" (rho: {np.round(rho[~keep], 3).tolist()})" if n_drop else ""))
                 if n_drop:
                     priors, lr_matrix = priors[keep], lr_matrix[keep]
+                    valid_keys = [k_ for k_, kp_ in zip(valid_keys, keep) if kp_]
                     for d_ in (aux_lr_matrices, aux_vsp_lr_matrices, aux_prior_collections):
                         for fx in d_:
                             if len(d_[fx]) == len(keep):
@@ -1907,6 +1947,11 @@ class MVCalibrationAnalysis:
             for pv in self.point_values:
                 points[lr_95th <= tau_b_log[pv - 1]] = -pv
 
+            sz_out = {}
+            if _support_zeroing_on(support_zeroing):
+                points, sz_out = self._support_zero(config, points, valid_keys)
+                print(f"  Control-free zeroing: {sz_out['support_zeroing']['zeroed']} variants set to 0")
+
             path_mask = (sa[:, self.p_idx] if self.p_idx is not None
                          else np.zeros(N, bool))
             ben_mask = (sa[:, self.b_idx] if self.b_idx is not None
@@ -1992,6 +2037,8 @@ class MVCalibrationAnalysis:
                 'lr_95th': lr_95th,
                 'points': points,
                 'n_valid': n_valid,
+                'boot_keys': list(valid_keys),
+                **sz_out,
                 'path_correct': path_correct,
                 'path_wrong': path_wrong,
                 'neg_correct': neg_correct,
@@ -3087,3 +3134,87 @@ def _enforce_monotonicity_ranges(path_ranges, ben_ranges, point_values,
                     if len(ben_ranges[-pv]) > 1:
                         ben_ranges[-pv] = [(ben_ranges[-pv][0][0],
                                             ben_ranges[-pv][-1][1])]
+
+
+# ── Control-free zeroing helpers (support_zeroing.py; MVCalibrationAnalysis.run) ──
+def _support_zeroing_on(flag):
+    """run()'s support_zeroing: an explicit bool wins, else $MV_SUPPORT_ZEROING == "1"."""
+    return bool(flag) if flag is not None else os.environ.get("MV_SUPPORT_ZEROING", "0") == "1"
+
+
+def support_labels(X, sa, p_idx, b_idx):
+    """1 P/LP, 0 B/LB, -1 otherwise, for rows measured on >= 1 readout (a row in
+    both control samples is neither)."""
+    n = len(X)
+    plp = sa[:, p_idx].astype(bool) if p_idx is not None else np.zeros(n, bool)
+    blb = sa[:, b_idx].astype(bool) if b_idx is not None else np.zeros(n, bool)
+    meas = ~np.isnan(np.asarray(X, float)).all(axis=1)
+    lab = np.full(n, -1)
+    lab[plp & ~blb & meas] = 1
+    lab[blb & ~plp & meas] = 0
+    return lab
+
+
+def support_kwargs(an, n_rows):
+    """support_zeroing weight-row kwargs for an analysis whose fits have n_rows
+    weight rows (an index past them is absent, as in _bootstrap_job): P/LP row,
+    the posterior mean over the labelled samples (P/LP, B/LB, population,
+    synonymous) the fit has, and the benign reference `ben` by the analysis's
+    benign_method, as _bootstrap_job's _benign_w picks it: 'synonymous' ->
+    synonymous, 'avg' -> B/LB and synonymous (their expected controls summed),
+    else B/LB, falling back to whichever of the two the fit has. Each sample's
+    control count = its rows measured on >= 1 readout (B/LB: support_labels').
+    ben_mask: those samples' rows, the benign range of the beyond test."""
+    p, b, g, s = an.p_idx, an.b_idx, an.g_idx, an.s_idx
+    ok = lambda i: i is not None and i < n_rows
+    if not ok(p):
+        raise ValueError("control-free zeroing needs a P/LP sample in the fit")
+    X = np.asarray(an.ms.scores, float)
+    sa = np.asarray(an.ms.sample_assignments, bool)
+    meas = ~np.isnan(X).all(axis=1)
+    lab = support_labels(X, sa, p, b)
+    n_b = int((lab == 0).sum())
+    n_s = int((sa[:, s] & meas).sum()) if ok(s) and s < sa.shape[1] else 0
+    b_ok, s_ok = ok(b) and n_b > 0, ok(s) and n_s > 0
+    method = getattr(an, "benign_method", "benign")
+    if s_ok and method == "synonymous":
+        ben = [(s, n_s)]
+    elif s_ok and b_ok and method == "avg":
+        ben = [(b, n_b), (s, n_s)]
+    elif b_ok:
+        ben = [(b, n_b)]
+    elif s_ok:
+        ben = [(s, n_s)]
+    else:
+        raise ValueError("control-free zeroing needs a B/LB or synonymous sample in the fit")
+    # the beyond test's benign range: the same reference samples' rows
+    ben_mask = np.zeros(len(X), bool)
+    for r, _ in ben:
+        ben_mask |= (lab == 0) if r == b else (sa[:, s] & meas & (lab != 1))
+    return dict(p_row=p, b_row=b if ok(b) else ben[0][0], ben=ben, ben_mask=ben_mask,
+                mean_rows=[i for i in (p, b, g, s) if ok(i)])
+
+
+def continuous_cols(params, n_cols):
+    """Columns of the full-width scores that are continuous readouts (the
+    categorical ones, if the fit has any, are left out of the beyond test)."""
+    spec = _cat.get_cat_spec(params)
+    if spec is None:
+        return None
+    keep = np.ones(n_cols, bool)
+    keep[list(spec.positions)] = False
+    return np.flatnonzero(keep)
+
+
+def stored_fit(entry):
+    """(component_params, weights) from a raw bootstrap entry, in the form
+    support_zeroing expects (as labelseq_report._stored_boots)."""
+    fit = entry.get("fit", entry) if isinstance(entry, dict) else None
+    if not fit or not fit.get("component_params"):
+        raise ValueError("bootstrap entry has no component_params")
+    params = []
+    for p in fit["component_params"]:
+        De = np.asarray(p[1], float)
+        params.append((np.asarray(p[0], float), De.ravel() if De.ndim == 2 and De.shape[1] == 1 else De,
+                       np.asarray(p[2], float)))
+    return _cat.wrap_params(params, fit), np.asarray(fit["weights"], float)

@@ -215,6 +215,17 @@ PAPER_MODELS = _load_merged_models(PAPER_FITS_DIR)
 # into the MV_MARGINAL_WEIGHT_* knobs before any worker pool starts, since the
 # bootstrap workers read them from the environment.
 PAPER_PATTERN_WEIGHT_MODE = "support0.1_loo_train"
+
+# Control-free zeroing (support_zeroing.py, rule eff1ben_pside; adopted for
+# LABEL-seq by Ross 2026-12-14, to be shared by ExCALIBR-MV): benign evidence
+# where a fit expects < 1 B/LB control, and pathogenic evidence where it expects
+# < 1 P/LP control and the variant is not beyond the B/LB range on an abnormal
+# side, set to 0 after the points are assigned. The paper pipeline sets
+# MV_SUPPORT_ZEROING from PAPER_SUPPORT_ZEROING for every stage (read by
+# MVCalibrationAnalysis.run and production_oob). Off until Ross OKs the MV
+# impact check (/data/ross/assay_calibration/multivariate/support_zero_check_121426).
+PAPER_SUPPORT_ZEROING = False
+SUPPORT_ZEROING = _env("MV_SUPPORT_ZEROING", "0") == "1"
 PATTERN_WEIGHT_MODE = _env("MV_PATTERN_WEIGHT_MODE", "global")
 if PATTERN_WEIGHT_MODE != "global":
     from mv_analysis.pattern_weights import MODES as _PW_MODES  # noqa: E402

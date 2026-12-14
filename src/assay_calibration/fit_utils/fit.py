@@ -306,6 +306,25 @@ def _gauss_marginal_logpdf(X, mu, cov):
     return out
 
 
+def _gauss_marginal_logtail(X, mu, cov):
+    """log P(chi2_k > Mahalanobis^2) of each row under a Gaussian over its k
+    observed dims: the row's benign tail probability. Unit-free and comparable
+    across missingness patterns (log for resolution far in the tail)."""
+    from scipy.stats import chi2
+    out = np.full(len(X), np.nan)
+    obs = ~np.isnan(X)
+    pats, inv = np.unique(obs, axis=0, return_inverse=True)
+    for p_i, pat in enumerate(pats):
+        rows = np.flatnonzero(inv.ravel() == p_i)
+        if not pat.any():
+            continue
+        S = cov[np.ix_(pat, pat)] + 1e-9 * np.eye(pat.sum())
+        diff = X[np.ix_(rows, pat)] - mu[pat]
+        maha = np.einsum("ij,ij->i", diff @ np.linalg.inv(S), diff)
+        out[rows] = chi2.logsf(maha, int(pat.sum()))
+    return out
+
+
 def _kmeans_init_observed(Xs, Xref, **kw):
     """kmeans_init_mv on the rows Xs, robust to readouts with no observed value
     in Xs (MV main 2026-12-11: PTEN bootstraps whose B/LB + synonymous rows
@@ -341,7 +360,8 @@ def _kmeans_init_observed(Xs, Xref, **kw):
 
 
 def staged_initial_params(X, membership, n_components, latent_q, rng, pathogenic_idx, benign_idx,
-                          candidate_mask=None, outlier_quantile=10.0, lambda_index=0, source="plp"):
+                          candidate_mask=None, outlier_quantile=10.0, lambda_index=0, source="plp",
+                          tail_alpha=0.01):
     """Staged starting point: 1 k-means component on the benign rows (B/LB +
     synonymous), K-1 on the P/LP rows. When there are fewer P/LP rows than
     max(10, d+2) per pathogenic component, the shortfall is filled from the
@@ -357,6 +377,13 @@ def staged_initial_params(X, membership, n_components, latent_q, rng, pathogenic
     components come from k-means on the P/LP rows plus EVERY candidate row in
     the bottom ``outlier_quantile`` % of benign log-density (the abnormal tail
     of the assayed variants), not only the shortfall nearest the P/LP.
+    Unit-free tail rules (opt-in, Ross 2026-12-14; the log-density ranking
+    of "tail" depends on units across missingness patterns): candidates are
+    ranked by their benign tail probability (chi-square on the Mahalanobis
+    distance to the benign start, df = observed readouts).
+    ``source="tail_pq"``: the ``outlier_quantile`` % of candidates with the
+    smallest tail probability. ``source="tail_pa"``: every candidate with tail
+    probability < ``tail_alpha``.
     Returns (params, info)."""
     membership = np.asarray(membership, dtype=bool)
     d = X.shape[1]
@@ -372,14 +399,25 @@ def staged_initial_params(X, membership, n_components, latent_q, rng, pathogenic
     P = X[pth]
     need = max(10, d + 2) * (n_components - 1)
     n_aug = 0
-    if source not in ("plp", "tail"):
-        raise ValueError(f"staged source {source!r}: expected 'plp' or 'tail'")
+    if source not in ("plp", "tail", "tail_pq", "tail_pa"):
+        raise ValueError(f"staged source {source!r}: expected 'plp', 'tail', 'tail_pq' or 'tail_pa'")
     if source == "tail" and n_components > 1 and candidate_mask is not None:
         cand = np.flatnonzero(np.asarray(candidate_mask, bool) & ~ben & ~pth)
         ll = _gauss_marginal_logpdf(X[cand], mu_b, cov_b) if len(cand) else np.array([])
         ok = np.isfinite(ll)
         if ok.any():
             low = cand[ok][ll[ok] <= np.percentile(ll[ok], outlier_quantile)]
+            P = np.vstack([P, X[low]])
+            n_aug = int(len(low))
+    elif source in ("tail_pq", "tail_pa") and n_components > 1 and candidate_mask is not None:
+        cand = np.flatnonzero(np.asarray(candidate_mask, bool) & ~ben & ~pth)
+        lt = _gauss_marginal_logtail(X[cand], mu_b, cov_b) if len(cand) else np.array([])
+        ok = ~np.isnan(lt)  # -inf (tail probability underflow) ranks as the most extreme
+        if ok.any():
+            if source == "tail_pq":
+                low = cand[ok][lt[ok] <= np.percentile(lt[ok], outlier_quantile)]
+            else:
+                low = cand[ok][lt[ok] < np.log(tail_alpha)]
             P = np.vstack([P, X[low]])
             n_aug = int(len(low))
     elif n_components > 1 and pth.sum() < need and candidate_mask is not None:

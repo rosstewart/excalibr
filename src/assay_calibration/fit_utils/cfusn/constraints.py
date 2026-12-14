@@ -123,6 +123,65 @@ def build_constraint_grids(param_sets, xlims, mode="line", n=1000):
 
 
 # ──────────────────────────────────────────────────────────────────
+# Univariate low-density floor (EXPERIMENTAL, opt-in, 2026-12-14)
+# ──────────────────────────────────────────────────────────────────
+# Production masks grid points where a component's log pdf <= -7 in RAW
+# score units. A density's value scales as 1/units, so the same -7 is a
+# different distance into each component's tail depending on the assay's
+# score scale (normal component: 4.0 SD at sd 0.1, 3.5 at sd 1, 2.7 at
+# sd 10, 1.7 at sd 100). Unit-invariant alternatives, read from the
+# environment so they reach joblib/loky fit workers:
+#   EXCALIBR_UV_MASS_FLOOR_MODE = "raw" (default; production, unchanged)
+#                               | "scale": floor = -7 - log(EXCALIBR_UV_MASS_FLOOR_SCALE),
+#                                 i.e. -7 on scores standardized by that SD
+#                                 (the MV fitter standardizes each readout)
+#                               | "hdr": per component, the log density bounding
+#                                 its (1 - EXCALIBR_UV_MASS_FLOOR_HDR_Q) highest-
+#                                 density region on the check grid (default q
+#                                 0.001; unit- and shape-invariant)
+# Univariate checks only; the multivariate paths are untouched.
+import os as _os
+
+
+def _univariate_floors(log_pdfs, x_grid):
+    """Per-component floors for the univariate checks, or None for the
+    production raw -7 (the caller then runs the original code path)."""
+    mode = _os.environ.get("EXCALIBR_UV_MASS_FLOOR_MODE", "raw")
+    if mode == "raw":
+        return None
+    if mode == "scale":
+        sd = float(_os.environ["EXCALIBR_UV_MASS_FLOOR_SCALE"])
+        return [-7.0 - np.log(sd)] * len(log_pdfs)
+    if mode == "hdr":
+        q = float(_os.environ.get("EXCALIBR_UV_MASS_FLOOR_HDR_Q", "1e-3"))
+        dx = float(x_grid[1] - x_grid[0])
+        floors = []
+        for lp in log_pdfs:
+            f = np.exp(np.asarray(lp, float))
+            tot = f.sum() * dx
+            if not np.isfinite(tot) or tot <= 0:
+                floors.append(-np.inf)
+                continue
+            srt = np.sort(f / tot)
+            c = np.cumsum(srt) * dx
+            t = srt[min(int(np.searchsorted(c, q)), len(srt) - 1)]
+            floors.append(np.log(t) if t > 0 else -np.inf)
+        return floors
+    raise ValueError(f"EXCALIBR_UV_MASS_FLOOR_MODE={mode!r}: use raw, scale or hdr")
+
+
+def _adjacent_pair_violated_floors(log_pdfs, floors, tolerance=0.0):
+    """_adjacent_pair_violated with a floor per component (univariate opt-in)."""
+    for i in range(len(log_pdfs) - 1):
+        ix = (log_pdfs[i] > floors[i]) & (log_pdfs[i + 1] > floors[i + 1])
+        if int(ix.sum()) < 2:
+            continue
+        if (np.diff(log_pdfs[i][ix] - log_pdfs[i + 1][ix]) > tolerance).any():
+            return True
+    return False
+
+
+# ──────────────────────────────────────────────────────────────────
 # Pairwise monotonicity check on precomputed log-pdfs
 # ──────────────────────────────────────────────────────────────────
 
@@ -179,6 +238,9 @@ def density_constraint_violated(params_1, params_2, xlims: Tuple[float, float],
         x_grid = np.linspace(*xlims, 1000)
         log_pdf_1 = sps.skewnorm.logpdf(x_grid, *params_1)
         log_pdf_2 = sps.skewnorm.logpdf(x_grid, *params_2)
+        floors = _univariate_floors([log_pdf_1, log_pdf_2], x_grid)
+        if floors is not None:
+            return _adjacent_pair_violated_floors([log_pdf_1, log_pdf_2], floors)
         ix = (log_pdf_1 > -7.0) & (log_pdf_2 > -7.0)
         if int(ix.sum()) < 2:
             return False
@@ -227,11 +289,16 @@ def multicomponent_density_constraint_violated(
             for d in D:
                 x_d = np.linspace(*xlims[d], 1000)
                 log_pdfs = [sps.skewnorm.logpdf(x_d, *p) for p in param_sets]
-                if _adjacent_pair_violated(log_pdfs, tolerance=tolerance):
+                floors = _univariate_floors(log_pdfs, x_d)
+                if (_adjacent_pair_violated(log_pdfs, tolerance=tolerance) if floors is None
+                        else _adjacent_pair_violated_floors(log_pdfs, floors, tolerance)):
                     return True
             return False
         x_grid = np.linspace(*xlims, 1000)
         log_pdfs = [sps.skewnorm.logpdf(x_grid, *p) for p in param_sets]
+        floors = _univariate_floors(log_pdfs, x_grid)
+        if floors is not None:
+            return _adjacent_pair_violated_floors(log_pdfs, floors, tolerance)
         return _adjacent_pair_violated(log_pdfs, tolerance=tolerance)
 
     # Multivariate path

@@ -25,6 +25,7 @@ from ..fit_utils.point_ranges import (
     check_thresholds_reached,
     extend_points_to_xlims,
     drop_wrong_side_pathogenic_fragments,
+    order_swap_guard,
     compute_single_fit_log_densities,
     compute_pathomechanism_lr_curves,
     resolve_pathomechanism_anchor,
@@ -1120,6 +1121,7 @@ def process_component_fits(
         if _support_idx is not None else np.array([])
     )
     pathogenic_side_rule = None
+    order_swap_rule = None
     # Population-sample scores for prune_small_benign_blocks (bidirectional
     # path only), shared with the OOB path below via the result dict.
     benign_island_min_frac = getattr(config, "benign_island_min_frac", BENIGN_ISLAND_MIN_FRAC)
@@ -1187,6 +1189,13 @@ def process_component_fits(
                 logger.info("  [DEBUG] Point ranges AFTER first enforce_monotonicity:")
                 for k in sorted(point_ranges.keys(), key=lambda x: -x):
                     logger.info(f"    {k:+d}: {point_ranges[k]}")
+
+            # Order + swap guard before extension (see order_swap_guard)
+            if getattr(config, "order_swap_guard", True):
+                order_swap_rule = order_swap_guard(point_ranges, config.point_values, scoreset_flipped)
+                if order_swap_rule["action"] != "none":
+                    logger.info(f"  Order + swap guard: {order_swap_rule['action']} "
+                                f"(dropped={order_swap_rule['dropped']})")
 
             # Extend to limits
             extend_points_to_xlims(
@@ -1352,6 +1361,9 @@ def process_component_fits(
         # In-memory only: reused by the OOB path for its per-variant rule.
         'pathogenic_side_support_scores': pathogenic_side_support_scores,
         'drop_wrong_side_pathogenic': bool(getattr(config, "drop_wrong_side_pathogenic", True)),
+        # Plain path only (None otherwise): see order_swap_guard; flag reused by the OOB path.
+        'order_swap_rule': order_swap_rule,
+        'order_swap_guard': bool(getattr(config, "order_swap_guard", True)),
         'benign_island_reference_scores': benign_island_reference_scores,
         'benign_island_min_frac': benign_island_min_frac,
         # Saved to *_calibration.json: benign blocks removed by

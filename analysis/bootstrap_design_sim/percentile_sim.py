@@ -106,6 +106,16 @@ REP = {
     "rare_scarce": dict(kind="rare", s_r=0.02, m_r=0.5),
 }
 ARMS = {"standard": dict(), "staged": dict(init_strategy="staged", component_pool="all_assayed")}
+# All-assayed standard-pool fits (fitted_truth_sim MV loader; hpc/build_v2_bundles LABELSEQ_ARMS
+# kmeans_standard_allassayed, standard_allassayed, standard_allassayed_e, standard_allassayed_tail):
+# the all_assayed sample beside the labelled samples in the usual EM, share proportions as standard.
+_AAS = dict(component_pool="all_assayed", pool_fit="standard")
+ARMS.update({"aa_km": dict(_AAS), "aa_st": dict(_AAS, init_strategy="staged"),
+             "aa_st_e": dict(_AAS, init_strategy="staged", staged_estep=True),
+             "aa_tl": dict(_AAS, init_strategy="staged", staged_estep=True, staged_source="tail"),
+             # one-hot standard fits from a staged start (hpc/build_v2_bundles staged_standard(_e))
+             "st": dict(init_strategy="staged"), "st_e": dict(init_strategy="staged", staged_estep=True)})
+STANDARD_LAYOUT = ("standard", "st", "st_e")  # arms fitted on the four labelled samples only
 KS = (2, 4)            # truth-appropriate K, and a larger one
 # Restart set per bootstrap. "gaussian": 3 Gaussian restarts (Fit gaussian_only), matched to the
 # Gaussian truth and ~50x cheaper. "production": the production Gaussian / q1 / q2 mix (the q2
@@ -397,7 +407,10 @@ def lr_error_metrics(est_llr, true_llr, lc, cap=LR_CAP):
                 lr_abs=float(np.abs(e - r).mean()), lr_mean_abs=float(np.abs(e).mean()),
                 lr_truth_mean_abs=float(np.abs(r).mean()),
                 lr_share_over=float(((op + ob) > 0).mean()), lr_share_over_path=float((op > 0).mean()),
-                lr_share_over_ben=float((ob > 0).mean()), **_nats_metrics(est_llr, true_llr))
+                lr_share_over_ben=float((ob > 0).mean()),
+                # share overstated by >= 1 continuous point, no flooring to whole points (Ross 2026-12-13)
+                lr_share_over1=float(((op + ob) >= 1).mean()), lr_share_over1_path=float((op >= 1).mean()),
+                lr_share_over1_ben=float((ob >= 1).mean()), **_nats_metrics(est_llr, true_llr))
 
 
 def _nats_metrics(est_llr, true_llr):
@@ -449,16 +462,23 @@ class _SimMS:
 
 
 def build_ms(data, arm):
+    """The fit's MultiScoreset. Labelled samples with no rows are left out (ExCALIBR-MV predictor models
+    have no synonymous sample, as their production fits); with all four present this is unchanged."""
     s = data["sample"]
-    if arm == "standard":
+    present = [k for k in range(4) if (s == k).any()]
+    if arm in STANDARD_LAYOUT:
         keep = s < 4
         M = np.zeros((keep.sum(), 4), bool)
         M[np.arange(keep.sum()), s[keep]] = True
+        if len(present) < 4:
+            return _SimMS(data["X"][keep], M[:, present], [NAMES[k] for k in present])
         return _SimMS(data["X"][keep], M, NAMES)
     M = np.zeros((len(s), 5), bool)
     lab = s < 4
     M[np.flatnonzero(lab), s[lab]] = True
     M[:, 4] = True
+    if len(present) < 4:
+        return _SimMS(data["X"], M[:, present + [4]], [NAMES[k] for k in present] + ["all_assayed"])
     return _SimMS(data["X"], M, NAMES + ["all_assayed"])
 
 
@@ -490,10 +510,15 @@ def _log_lr(params, wP, wB, X):
     return _log_mix(params, wP, X) - _log_mix(params, wB, X)
 
 
-def class_weights(W):
+def class_weights(W, names=None):
     """Production class weights (benign_method "avg"): pathogenic = P/LP
     row, benign = mean of the B/LB and synonymous rows (sample order NAMES;
-    every sample is non-empty here, so rows are not compacted)."""
+    every sample is non-empty here, so rows are not compacted). With names
+    (the fit's sample names) and no synonymous sample, benign = the B/LB row
+    (ExCALIBR-MV predictor models)."""
+    if names is not None and "Synonymous" not in list(names):
+        names = list(names)
+        return W[names.index(NAMES[0])], W[names.index(NAMES[1])]
     return W[0], (W[1] + W[3]) / 2
 
 
@@ -512,7 +537,7 @@ def production_prior(params, wP, wB, Xg):
 def mv_fit_kwargs(ms, arm, restarts="gaussian"):
     """Fit.generate_fit_jobs keyword arguments of an arm (and restart set)."""
     kw = dict(ARMS[arm])
-    if arm == "standard":
+    if arm in STANDARD_LAYOUT or arm.startswith("aa_"):
         sp = share_proportions(ms, TAU)
         if sp is not None:
             kw.update(sample_proportions=sp, anchor_weight_scale=True)
@@ -536,7 +561,7 @@ def mv_boot_one(ms, K, b, Xe, kw, Xg):
     if not res:
         return None
     fit = MVCalibrationAnalysis._reconstitute_params(None, max(res, key=lambda r: r["val_ll"])["fit"])
-    wP, wB = class_weights(np.asarray(fit["weights"], float))
+    wP, wB = class_weights(np.asarray(fit["weights"], float), ms.sample_names)
     prior = production_prior(fit["component_params"], wP, wB, Xg)
     if not np.isfinite(prior) or prior <= 0 or prior >= 1:
         return None

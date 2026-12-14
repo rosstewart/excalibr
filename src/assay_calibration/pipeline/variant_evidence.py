@@ -19,6 +19,7 @@ from ..fit_utils.point_ranges import (
     _PATHOMECHANISM_MATCH_FRAC_FLOOR,
     enforce_monotonicity_point_ranges,
     drop_wrong_side_pathogenic_fragments,
+    order_swap_guard,
     extend_points_to_xlims,
     clean_benign_fragments_no_extend,
     clean_bidirectional_pathogenic_evidence,
@@ -890,6 +891,7 @@ def _process_variant_oob(
     prior_degenerate: Optional[np.ndarray] = None,
     keep_extreme_prior: bool = False,
     drop_wrong_side_pathogenic: bool = False,
+    order_swap: bool = False,
     pathogenic_side_support_scores: Optional[np.ndarray] = None,
     priors_pathogenic: Optional[np.ndarray] = None,
     log_lr_pathogenic: Optional[np.ndarray] = None,
@@ -1031,6 +1033,10 @@ def _process_variant_oob(
             # Step 6: enforce monotonicity (first pass)
             enforce_monotonicity_point_ranges(pr, point_values, vsr, flipped, liberal)
 
+            # Step 6b: order + swap guard before extension (as in-bag)
+            if order_swap:
+                order_swap_guard(pr, point_values, flipped)
+
             # Step 7: extend to xlims
             extend_points_to_xlims(pr, point_values, vsr, flipped, inf=True)
 
@@ -1102,6 +1108,8 @@ def _compute_oob_evidence(
     # Plain-path pathogenic side rule: on only if the in-bag fit applied it
     # (in-memory key; absent for calibrations reconstructed from disk JSON).
     drop_wrong_side = bool(calibration.get("drop_wrong_side_pathogenic", False))
+    # Order + swap guard: on only if the in-bag fit applied it (absent -> off, as for the side rule).
+    order_swap = bool(calibration.get("order_swap_guard", False))
     side_support = calibration.get("pathogenic_side_support_scores", None)
     if side_support is not None:
         side_support = np.asarray(side_support, dtype=float)
@@ -1137,6 +1145,7 @@ def _compute_oob_evidence(
             prior_degenerate=prior_degenerate,
             keep_extreme_prior=getattr(config, "keep_extreme_prior_fits", False),
             drop_wrong_side_pathogenic=drop_wrong_side,
+            order_swap=order_swap,
             pathogenic_side_support_scores=side_support,
             priors_pathogenic=priors_pathogenic,
             log_lr_pathogenic=log_lr_pathogenic,
