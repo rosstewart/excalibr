@@ -69,6 +69,16 @@ def _compact(cal, res, extra=None):
     return out
 
 
+def _dir(st, ds, arm):
+    """Decided own-direction rule (Ross 2026-12-07): PTV calibrations in csq_priors.PTV_FLIPPED datasets use the PTV
+    direction, not the dataset's (fixed 2026-12-14: before, TP53 Giacomelli p53WT Nutlin3 PTV arms used the dataset's
+    direction and their points were artefacts)."""
+    from csq_analysis.csq_priors import PTV_FLIPPED
+    if ds in PTV_FLIPPED and (arm.startswith("ptv") or arm == "ptvB"):
+        return dict(st, flipped=PTV_FLIPPED[ds])
+    return st
+
+
 def calib_one(bundle, ds, inner=4):
     from csq_analysis.calibrate import calibrate_arm, calibrate_hybrid, production_settings
     out = Path(bundle) / "calib_1j"
@@ -106,7 +116,8 @@ def calib_one(bundle, ds, inner=4):
             from csq_analysis import strata_uni as U
             mp = U.arm_options(arm).get("manual_prior")
             try:
-                cal, res = calibrate_arm(us, rec, arm, m, dict(st, K=K), manual_prior=mp, n_jobs=inner, return_res=True)
+                cal, res = calibrate_arm(us, rec, arm, m, dict(_dir(st, ds, arm), K=K), manual_prior=mp, n_jobs=inner,
+                                         return_res=True)
                 cal = _compact(cal, res, dict(source=src, n_seeds=len(rec)))
             except Exception as e:
                 cal = dict(status=f"error: {repr(e)[:300]}")
@@ -119,13 +130,15 @@ def calib_one(bundle, ds, inner=4):
             use = {k: srcs[k] for k in sorted({v[0] for v in ra.values()})}
             try:
                 try:
-                    cal, res = calibrate_hybrid(use, ra, m, st, bm_arm, manual_prior=mp, n_jobs=inner, name=name)
+                    cal, res = calibrate_hybrid(use, ra, m, _dir(st, ds, name), bm_arm, manual_prior=mp, n_jobs=inner,
+                                                name=name)
                 except ValueError as e:
                     if name != "ptvB" or "population" not in str(e):
                         raise
-                    ra = dict(ra, **{2: ("S1_m5", "pool")})
+                    ra = {**ra, 2: ("S1_m5", "pool")}
                     use = {k: srcs[k] for k in sorted({v[0] for v in ra.values()})}
-                    cal, res = calibrate_hybrid(use, ra, m, st, bm_arm, manual_prior=mp, n_jobs=inner, name=name)
+                    cal, res = calibrate_hybrid(use, ra, m, _dir(st, ds, name), bm_arm, manual_prior=mp, n_jobs=inner,
+                                                name=name)
                     cal["population_from"] = "strata pool"
                 cal = _compact(cal, res, dict(role_arms={str(k): v for k, v in ra.items()}))
             except Exception as e:

@@ -34,6 +34,13 @@ Experiments (design(); frozen with the git hash in bundle.json):
         components), label noise, assay type, control mix and size
     SL  (opt-in) selection noise in the B/LB missense labels (blb_sel_shift: only the labelled sample shifted) vs a
         real population shift (blb_mis_shift), x B/LB missense n x assay; see _design_sl
+    ST  (opt-in) a hypomorphic TAIL of truly benign missense (blb_mis_tail: a share of benign missense score in the
+        intermediate class, population and truth included) instead of a shift of the whole class, x B/LB missense n x
+        assay; see _design_st
+    SK  (opt-in) clean ablation of consequence-specific components: the pooled strata fit at the true pooled K and at
+        K - 1 (underspecified) vs per-consequence fits (missense, PTV) at their own true K and own K + 1, for PTV
+        location shifts small to large and a missense-only hypomorphic class; missense AND PTV scored against the
+        exact LR; held-out log-likelihood recorded for choosing the per-consequence K; see _design_sk / run_cell_sk
 
     python -m csq_analysis.sim make <out_dir> [--reps 20] [--B 50] [--R 8] [--experiments SA,SB,...]
                                     [--arms pool,mis_Ball] [--mappings tavtigian] [--no-std] [--variants]
@@ -342,6 +349,34 @@ def _design_sl():
     return out
 
 
+ST_TAIL = (0.1, 0.2, 0.4)
+ST_LOC = (0.3, 0.5)
+ST_NBLB = (3, 5, 8, 10, 20, 40)
+ST_FITK = (2, 3)
+
+
+def _design_st():
+    """ST (opt-in, Ross 2026-12-13): benign missense with a hypomorphic TAIL (a subpopulation of tolerated variants
+    scoring intermediate) rather than a shift of the whole class, the shape Ross sees in real tilted datasets and the
+    one shared components can represent. blb_mis_tail = share of truly benign missense in the intermediate class at
+    -int_loc * kappa (population, B/LB, gnomAD-like sample, evaluation draws and truth). Grid: tail 0.1 / 0.2 / 0.4 x
+    int_loc 0.3 / 0.5 x B/LB missense n 3 / 5 / 8 / 10 / 20 / 40 (55 B/LB synonymous) x assay (fitness, abundance),
+    plus tail 0 per n x assay; each fitted with K = 2 (the class count without the tail, as production K often is)
+    and K = 3 (one component free for the intermediate class); SL's settings otherwise (kappa 3.5, missense prior
+    0.09, missense detected 0.8)."""
+    out = []
+    for tail, loc, nb, assay, fk in itertools.product((0.0,) + ST_TAIL, ST_LOC, ST_NBLB, ("fitness", "abundance"),
+                                                      ST_FITK):
+        if tail == 0 and loc != ST_LOC[0]:
+            continue
+        over = dict(kappa=3.5, pi_prot=dict(missense=0.09), mis_mech=_mis_mech(0.8), assay=assay, fit_K=fk, **_blb(nb))
+        if tail:
+            over.update(blb_mis_tail=tail, int_loc=loc)
+        out.append(dict(_cell("ST", "mid", **over), sx_block="st_core", st_tail=tail, st_loc=loc if tail else 0.0,
+                        st_nblb=nb, st_fitk=fk))
+    return out
+
+
 SV_NPLP = (20, 80, 300)
 SV_NBLB = (5, 10, 30, 100)
 
@@ -427,6 +462,195 @@ def _design_sq():
         out.append(dict(c, std=False, sq_fits=",".join(SQ_FITS), sx_block="sq_pool", sq_truth=tn, sq_nassayed=na,
                         sy_nplp=npm, sq_nblb=nb))
     return out
+
+
+# SK (Ross 2026-12-13): SQ gave the per-consequence fit the POOLED K (one empty component when PTVs score elsewhere),
+# always fitted the strata model at the true K, and scored missense only. SK separates those: truths where the pooled
+# data have one more score class than either consequence alone (PTV LoF at its own location, small to large shifts;
+# or a missense-only hypomorphic class), the strata model at the true pooled K and at K - 1, the per-consequence fits
+# at their own true K and own K + 1, missense and PTV both scored against the exact LR. PTV calibrations use the TRUE
+# PTV prior (manual prior), so PTV points differ by the LR only.
+SK_TRUTHS = {"similar": dict(), "ptv0.75": dict(ptv_loc=0.75), "ptv0.9": dict(ptv_loc=0.9), "ptv1.1": dict(ptv_loc=1.1),
+             "ptv1.25": dict(ptv_loc=1.25), "ptv1.5": dict(ptv_loc=1.5),
+             "mis_hypo": dict(hypomorph=True, nu=0.4, int_loc=0.5, tau_ptv=1.0)}   # PTVs all LoF: hypomorph missense-only
+SK_NPLP_MIS = (10, 40)
+SK_NPLP_PTV = (10, 30)
+SK_NBLB = (5, 30)
+SK_NASSAYED = 2000
+
+
+def _design_sk():
+    """SK cells: truth x missense P/LP n x PTV P/LP n x B/LB missense n (+ 55 synonymous), 2,000 unlabelled assayed,
+    abundance assay (in fitness assays splice-disrupted PTVs add an abnormal class, so a PTV-only fit would have as many
+    classes as the pooled data)."""
+    out = []
+    base = dict(kappa=3.5, pi_prot=dict(missense=0.09), mis_mech=_mis_mech(0.8),
+                pop_share=dict(synonymous=0.22, missense=0.73, PTV=0.05))
+    for (tn, tr), npm, npt, nb in itertools.product(SK_TRUTHS.items(), SK_NPLP_MIS, SK_NPLP_PTV, SK_NBLB):
+        over = dict(base, n_plp=npm + npt, plp_mix=dict(synonymous=0.0, missense=npm / (npm + npt),
+                                                        PTV=npt / (npm + npt)),
+                    n_assayed=SK_NASSAYED, **_blb(nb), **tr)
+        c = _cell("SK", "mid", assay="abundance", **over)      # no splicing: PTV-only and missense-only fits each
+        c["cell_id"] = f"SK__{tn}_pm{npm}_pt{npt}_b{nb}"         # have one class fewer than the pooled data
+        out.append(dict(c, std=False, sk_block=True, sx_block="sk", sk_truth=tn, sk_nplp_mis=npm, sk_nplp_ptv=npt,
+                        sk_nblb=nb))
+    return out
+
+
+def sk_classes(c, csq, tol=1e-3):
+    """True score classes of one consequence (share > tol among its pathogenic or benign kept states)."""
+    from analysis.consequence_cells_sim import generate as G
+    t = G.truth(c, csq)
+    return {k for k in G.CLASSES if t["P"].get(k, 0.0) > tol or t["B"].get(k, 0.0) > tol}
+
+
+def sk_heldout(us, recs, K, csq):
+    """Per bootstrap: mean log density of the consequence's unlabelled out-of-bag rows under the fit's 'assayed|<csq>'
+    stratum mixture (as csq_analysis.csq_components.heldout_ll)."""
+    import scipy.stats as sps
+    names = list(us.names)
+    if f"assayed|{csq}" not in names:
+        return {}
+    j = names.index(f"assayed|{csq}")
+    x_fit = us.rows.score.to_numpy(float)[np.flatnonzero(us.fitted)]
+    in_st = np.asarray(us.onehot)[:, j].astype(bool)
+    out = {}
+    for s, rec in recs.items():
+        r = (rec or {}).get(f"{K}c") or {}
+        if "fit" not in r:
+            continue
+        val = np.asarray(r.get("val_variant_indices") or [], int)
+        val = val[in_st[val]] if len(val) else val
+        if not len(val):
+            continue
+        w = np.asarray(r["fit"]["weights"], float)[j]
+        dens = np.zeros(len(val))
+        for k, p in enumerate(r["fit"]["component_params"]):
+            a, loc, scale = (p if len(p) == 3 else (0.0, p[0], p[1]))
+            dens += w[k] * sps.skewnorm.pdf(x_fit[val], a, loc, scale)
+        out[int(s)] = float(np.mean(np.log(np.clip(dens, 1e-300, None))))
+    return out
+
+
+def sk_models_blob(plan, fits):
+    """Every SK fit (all K) as pickled bytes in a uint8 array, for the variants npz: {label: {K, cfg, strata, recs}}
+    with recs = {seed: {"<K>c": record}} minus the out-of-bag row lists (regenerable from the seed). Read with
+    pickle.loads(np.load(f)["sk_models_pkl"].tobytes())."""
+    import pickle
+    out = {}
+    for lab, cfg, _ in plan:
+        us, recs, Kc = fits[lab]
+        out[lab] = dict(K=Kc, cfg=cfg, strata=list(us.names),
+                        recs={s: ({k: {kk: vv for kk, vv in r.items() if kk != "val_variant_indices"}
+                                   for k, r in rr.items()} if "error" not in rr else rr) for s, rr in recs.items()})
+    return np.frombuffer(pickle.dumps(out, protocol=4), np.uint8)
+
+
+def run_cell_sk(c, rep, B, R, mappings, variants=None):
+    """One SK replicate. Fits on the same data and bootstrap seeds: S (strata, true pooled K), Sm1 (strata, K - 1;
+    skipped when K - 1 < 2), Mmis / Mmis_p1 (missense-only at its own true K / + 1), Mptv / Mptv_p1 (PTV-only, same).
+    Missense calibrations: <arm>_<S|Sm1> for mis / mis_Ball / pool; mis_<Mmis*>; two-model fallbacks hybB / hybP of each
+    Mmis fit with each strata fit (<hyb>_<M>_<S>). PTV calibrations at the true PTV prior: ptv_<S> (PTV P/LP, default
+    reference), poolptv_<S> (pooled P/LP), ptvB_<Mptv*>_<S> (PTV P/LP from the PTV-only fit, default reference from
+    the strata fit). Held-out log-likelihood per per-consequence fit (hll_<fit>, median over bootstraps) and the share
+    of bootstraps where own K + 1 beats own K (hllwin_<csq>)."""
+    from analysis.consequence_cells_sim import generate as G
+    from csq_analysis.calibrate import calibrate_arm, calibrate_hybrid
+    from csq_analysis.fits import FIT_CONFIGS, fit_records, layout_rows
+    t0 = time.time()
+    row = {k: (v if not isinstance(v, dict) else json.dumps(v, sort_keys=True)) for k, v in c.items()}
+    row.update(rep=int(rep), B=B, R=R, **truth_row(c))
+    cls = {q: sk_classes(c, q) for q in G.CONSEQUENCES}
+    Kpool = len(set().union(*cls.values()))
+    Kmis, Kptv = len(cls["missense"]), len(cls["PTV"])
+    row.update(true_K=Kpool, fit_K=Kpool, true_K_mis=Kmis, true_K_ptv=Kptv,
+               true_classes=json.dumps({q: sorted(v) for q, v in cls.items()}))
+    plan = [("S", "S1_m5", Kpool)] + ([("Sm1", "S1_m5", Kpool - 1)] if Kpool - 1 >= 2 else []) + \
+           [("Mmis", "Mmis", Kmis), ("Mmis_p1", "Mmis", Kmis + 1), ("Mptv", "Mptv", Kptv), ("Mptv_p1", "Mptv", Kptv + 1)]
+    try:
+        d = make_data(c, rep)
+        ev = d["eval"]
+        rows = to_rows(d, c)
+        mis, ptv = rows.csq.eq("missense"), rows.csq.eq("PTV")
+        row.update(n_plp_mis=int((rows.plp & mis).sum()), n_plp_ptv=int((rows.plp & ptv).sum()),
+                   n_blb_mis=int((rows.blb & mis).sum()), n_pop_mis=int((rows["pop"] & mis).sum()),
+                   n_pop_ptv=int((rows["pop"] & ptv).sum()), n_mis_all=int(mis.sum()), n_ptv_all=int(ptv.sum()))
+        fits = {}
+        for lab, cfg, Kc in plan:
+            tf = time.time()
+            us, kw = layout_rows("sim", rows, FIT_CONFIGS[cfg])
+            if c.get("shape") != "skew":
+                kw = dict(kw, force_gaussian=True)
+            recs = fit_records(us, kw, Kc, list(range(B)), R, "sim", cfg)
+            row[f"fit_{lab}_K"] = Kc
+            row[f"fit_{lab}_n_fits"] = sum(1 for r in recs.values() if f"{Kc}c" in r)
+            row[f"fit_{lab}_seconds"] = round(time.time() - tf, 1)
+            fits[lab] = (us, recs, Kc)
+        if variants is not None:        # every K's fitted models kept (Ross 2026-12-14); nothing selects K here
+            variants["sk_models_pkl"] = sk_models_blob(plan, fits)
+        for q, a, b in (("missense", "Mmis", "Mmis_p1"), ("PTV", "Mptv", "Mptv_p1")):
+            ha, hb = (sk_heldout(*fits[x], q) for x in (a, b))
+            row[f"hll_{a}"] = float(np.median(list(ha.values()))) if ha else np.nan
+            row[f"hll_{b}"] = float(np.median(list(hb.values()))) if hb else np.nan
+            com = sorted(set(ha) & set(hb))
+            row[f"hllwin_{q}"] = float(np.mean([hb[s] > ha[s] for s in com])) if com else np.nan
+        pi_ptv = float(G.truth(c, "PTV")["pi"])
+        stb = dict(benign_method=c.get("benign_method", "avg"), liberal_monotonicity=True, clinvar_release="2025")
+        S_labs = [x for x in ("S", "Sm1") if x in fits]
+
+        def record(name, mapping, csq, cal, res):
+            row[f"{name}__{mapping}_ok"] = res is not None
+            if res is None:
+                row[f"{name}__{mapping}_status"] = str(cal.get("status"))[:200]
+                return
+            evaluate(row, f"{name}__{mapping}__{csq}", csq, res, ev, c, mapping)
+            if variants is not None and mapping == mappings[0]:    # LR-level records are mapping-free; points for
+                save_variants(variants, name, mapping, csq, res, ev, c)   # every mapping are in the results row
+
+        def single(lab, arm, mapping, manual_prior=None):
+            us, recs, Kc = fits[lab]
+            try:
+                return calibrate_arm(us, recs, arm, mapping, dict(stb, K=Kc), manual_prior=manual_prior, n_jobs=1,
+                                     return_res=True)
+            except Exception as e:
+                return dict(status=f"error: {repr(e)[:200]}"), None
+
+        def hybrid(ra, mapping, bm_arm, name, manual_prior=None):
+            try:
+                return calibrate_hybrid({k: fits[k] for k in sorted({v[0] for v in ra.values()})}, ra, mapping, stb,
+                                        bm_arm, manual_prior=manual_prior, name=name)
+            except Exception as e:
+                return dict(status=f"error: {repr(e)[:200]}"), None
+
+        for mapping in mappings:
+            for S in S_labs:                                       # strata model
+                for arm in ("mis", "mis_Ball", "pool"):
+                    record(f"{arm}_{S}", mapping, "missense", *single(S, arm, mapping))
+                record(f"ptv_{S}", mapping, "PTV", *single(S, "ptv_gall", mapping, pi_ptv))
+                record(f"poolptv_{S}", mapping, "PTV", *single(S, "pool", mapping, pi_ptv))
+            for M in ("Mmis", "Mmis_p1"):                           # missense-only fits
+                record(f"mis_{M}", mapping, "missense", *single(M, "mis", mapping))
+                for S in S_labs:
+                    hb = {0: (M, "mis_Ball"), 2: (M, "mis_Ball"), 1: (S, "mis_Ball"), 3: (S, "mis_Ball")}
+                    record(f"hybB_{M}_{S}", mapping, "missense", *hybrid(hb, mapping, "mis_Ball", f"hybB_{M}_{S}"))
+                    hp = {0: (S, "pool"), 1: (M, "mis"), 2: (M, "mis")}
+                    record(f"hybP_{M}_{S}", mapping, "missense", *hybrid(hp, mapping, "mis", f"hybP_{M}_{S}"))
+            for M in ("Mptv", "Mptv_p1"):                           # PTV-only fits (no benign rows: two-model only)
+                for S in S_labs:
+                    name = f"ptvB_{M}_{S}"
+                    ra = {0: (M, "ptv_gall"), 2: (M, "ptv_gall"), 1: (S, "pool"), 3: (S, "pool")}
+                    cal, res = hybrid(ra, mapping, "pool", name, pi_ptv)
+                    if res is None and "population" in str(cal.get("status")):     # too few gnomAD PTVs in the fit
+                        ra = {**ra, 2: (S, "pool")}
+                        cal, res = hybrid(ra, mapping, "pool", name, pi_ptv)
+                        row[f"{name}__{mapping}_pop_from_strata"] = True
+                    record(name, mapping, "PTV", cal, res)
+        row["status"] = "ok"
+    except Exception as e:  # recorded, not raised
+        import traceback
+        row["status"] = f"error: {type(e).__name__}: {e} | {traceback.format_exc()[-400:]}"[:700]
+    row["seconds"] = round(time.time() - t0, 1)
+    return row
 
 
 def run_cell_sq(c, rep, B, R, mappings):
@@ -623,10 +847,14 @@ def design(experiments=EXPERIMENTS):
         cells += _design_sv()
     if "SL" in experiments:
         cells += _design_sl()
+    if "ST" in experiments:
+        cells += _design_st()
     if "SY" in experiments:
         cells += _design_sy()
     if "SQ" in experiments:
         cells += _design_sq()
+    if "SK" in experiments:
+        cells += _design_sk()
     seen, out = set(), []
     for c in cells:
         if c["cell_id"] not in seen:
@@ -665,6 +893,7 @@ def make_data(c, rep):
         d = G.make_data(G.rng_for(c, rep), c)
     finally:
         G._split, G._draw = orig, orig_draw
+    ev_cls = dict(zip(G.CONSEQUENCES, calls[-len(G.CONSEQUENCES):])) if len(calls) >= len(G.CONSEQUENCES) else {}
     n0 = len(d["score"])
     cls = np.concatenate(calls)[:n0] if calls else np.zeros(n0, "<U3")
     assert len(cls) == n0
@@ -700,6 +929,22 @@ def make_data(c, rep):
         # SL selection noise: only the labelled B/LB missense rows move; population, evaluation and truth unchanged
         sel = d["mask"][:, 1] & (d["csq"] == "missense") & ~d["path"]
         d["score"] = np.where(sel, d["score"] - sl, d["score"])
+    tail = float(c.get("blb_mis_tail", 0.0))
+    if tail:
+        # ST (2026-12-13): a share `tail` of truly benign missense (every sample and the evaluation draws) score in the
+        # intermediate class (-int_loc * kappa) instead of their own class; truth: B_missense = (1 - tail) B + tail int
+        from analysis.consequence_cells_sim import generate as G
+        locs = G.class_locs(c)
+        rng = np.random.default_rng([zlib.crc32(c["cell_id"].encode()), int(rep), 13])
+        sel = (d["csq"] == "missense") & ~d["path"] & (rng.random(len(d["score"])) < tail)
+        own = np.array([locs.get(k, 0.0) for k in d["cls"]])
+        d["score"] = np.where(sel, d["score"] - own + locs["int"], d["score"])
+        e = d["eval"]["missense"]
+        ecls = ev_cls.get("missense")
+        assert ecls is not None and len(ecls) == len(e["x"])
+        esel = ~e["is_path"] & (rng.random(len(e["x"])) < tail)
+        eown = np.array([locs.get(k, 0.0) for k in ecls])
+        e["x"] = np.where(esel, e["x"] - eown + locs["int"], e["x"])
     return d
 
 
@@ -828,12 +1073,17 @@ def tilt_summary(us, recs, K, eps=1e-6):
 # ── truth ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def true_log_lr(x, c, csq):
-    """generate.true_log_lr, with benign missense at -blb_mis_shift."""
+    """generate.true_log_lr, with benign missense at -blb_mis_shift and a share blb_mis_tail of them intermediate."""
     from analysis.consequence_cells_sim import generate as G
     dl = float(c.get("blb_mis_shift", 0.0))
-    if not dl or csq != "missense":
+    tail = float(c.get("blb_mis_tail", 0.0))
+    if (not dl and not tail) or csq != "missense":
         return G.true_log_lr(x, c, csq)
     t = G.truth(c, csq)
+    if tail:
+        t = dict(t, B={k: (1 - tail) * v + (tail if k == "int" else 0.0) for k, v in t["B"].items()})
+        if "int" not in t["B"]:
+            t["B"]["int"] = tail
 
     def mix(shares, nor_loc):
         lc = G._comp_logpdf(x, c)
@@ -852,6 +1102,10 @@ def truth_row(c):
     r = {f"true_pi__{x}": G.truth(c, x)["pi"] for x in G.CONSEQUENCES} | sim_truth(c, grid)
     dl = float(c.get("blb_mis_shift", 0.0))
     r["true_tv_B"] = float(2 * norm.cdf(abs(dl) / 2) - 1)   # TV of N(-dl, 1) vs N(0, 1), either direction
+    tail = float(c.get("blb_mis_tail", 0.0))
+    if tail:                                              # TV of (1 - t) N(0, 1) + t N(-L, 1) vs N(0, 1)
+        L = k * c.get("int_loc", 0.5)
+        r["true_tv_B"] = float(tail * (2 * norm.cdf(L / 2) - 1))
     return r
 
 
@@ -1081,6 +1335,8 @@ def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT, arms=STRATA_ARMS, mappings=MAPPIN
     from csq_analysis.fits import FIT_CONFIGS, fit_records, layout_rows
     if c.get("sq_fits"):                                   # SQ cells: several fits per replicate (run_cell_sq)
         return run_cell_sq(c, rep, B, R, mappings)
+    if c.get("sk_block"):                                  # SK cells: pooled and per-consequence fits at several K
+        return run_cell_sk(c, rep, B, R, mappings, variants)
     t0 = time.time()
     if c.get("sy_arms"):                                   # SY cells carry their own arm list
         arms = tuple(c["sy_arms"].split(","))

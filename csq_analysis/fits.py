@@ -81,6 +81,11 @@ for _c, _tag in (("missense", "mis"), ("PTV", "ptv")):
     for _kp in (0, 1):
         FIT_CONFIGS[f"M{_tag}" + (f"_Kp{_kp}" if _kp else "")] = dict(min_stratum=5, unlabeled=True, csq_keep=_c,
                                                                       csq_only=True, k_plus=_kp)
+# K - 1 per-consequence fits (Ross 2026-12-13, SK real-data counterpart): a single consequence may need fewer components
+# than the pooled data (e.g. PTVs: normal + LoF); with the K and K + 1 fits, held-out likelihood picks K per consequence.
+# Only for datasets whose production K is >= 3 (K - 1 >= 2).
+for _c, _tag in (("missense", "mis"), ("PTV", "ptv")):
+    FIT_CONFIGS[f"M{_tag}_Km1"] = dict(min_stratum=5, unlabeled=True, csq_keep=_c, csq_only=True, k_plus=-1)
 ROWS_FILE = "rows.pkl"
 
 
