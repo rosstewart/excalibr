@@ -198,6 +198,9 @@ def make(out_dir, configs, B, R, datasets=None, per_task=10, rows_src=None, subs
         for ds in dss:
             K = fit_k(ds, cfg)
             for sub in (subs or [None]):
+                if not np.count_nonzero(layout(out, ds, FIT_CONFIGS[cfg], sub)[0].fitted):
+                    print(f"  skip {label(cfg, R, sub)} / {ds}: empty layout (no fitted rows)")
+                    continue
                 for s0 in range(0, B, per_task):
                     t = dict(config=cfg, label=label(cfg, R, sub), dataset=ds, K=K,
                              seeds=list(range(s0, min(B, s0 + per_task))), R=R)
@@ -226,6 +229,9 @@ def _run_one(out_dir, t):
     if not meta.exists():
         meta.parent.mkdir(parents=True, exist_ok=True)
         meta.write_text(json.dumps(_strata_meta(us, FIT_CONFIGS[cfgname])))
+    if not np.count_nonzero(us.fitted):    # e.g. a PTV-only config on a dataset with no PTV rows: nothing to fit
+        print(f"empty layout: {lab} / {ds} has no fitted rows; skipped", flush=True)
+        return "empty"
     rec = fit_records(us, kw, K, seeds, int(t["R"]), ds, cfgname)
     f.parent.mkdir(parents=True, exist_ok=True)
     tmp = f.with_name(f.name + ".tmp")
@@ -378,7 +384,40 @@ def run(out_dir, index, per_index, workers):
     from joblib import Parallel, delayed
     tasks = json.loads((Path(out_dir) / "tasks.json").read_text())
     mine = tasks[index * per_index:(index + 1) * per_index]
-    Parallel(n_jobs=workers or 1, verbose=5)(delayed(_run_any)(out_dir, t) for t in mine)
+    res = Parallel(n_jobs=workers or 1, verbose=5)(delayed(run_safely)(_run_any, out_dir, t) for t in mine)
+    report_run(res, mine)
+
+
+def task_name(t):
+    if "cell" in t:
+        return f"{t['cell'].get('cell_id', '?')}__rep{t.get('rep')}"
+    return f"{t.get('label', t.get('config'))}/{t.get('dataset')}__{t['seeds'][0]}-{t['seeds'][-1]}"
+
+
+def run_safely(fn, out_dir, t):
+    """fn(out_dir, t), with any exception logged (task + traceback) and returned as "error: ..." instead of raised:
+    joblib otherwise cancels every other task of the array index on the first failure."""
+    import sys
+    import traceback
+    try:
+        return fn(out_dir, t)
+    except Exception as e:  # noqa: BLE001
+        print(f"TASK FAILED {task_name(t)}: {type(e).__name__}: {e}\n{traceback.format_exc()}", file=sys.stderr,
+              flush=True)
+        return f"error: {type(e).__name__}: {e}"
+
+
+def report_run(res, mine):
+    """Summary of one array index; exits 1 if any task failed (so sacct shows FAILED) after all others finished."""
+    import collections
+    import sys
+    bad = [(task_name(t), r) for t, r in zip(mine, res) if isinstance(r, str) and r.startswith("error")]
+    kinds = collections.Counter("error" if isinstance(r, str) and r.startswith("error") else str(r) for r in res)
+    print(f"index done: {dict(kinds)}", flush=True)
+    for n, r in bad:
+        print(f"  failed {n}: {r}", file=sys.stderr, flush=True)
+    if bad:
+        sys.exit(1)
 
 
 def _run_any(out_dir, t):

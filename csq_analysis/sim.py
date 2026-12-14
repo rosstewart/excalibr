@@ -1259,7 +1259,9 @@ def run(out_dir, index, per_index, workers):
     from joblib import Parallel, delayed
     tasks = json.loads((Path(out_dir) / "tasks.json").read_text())
     mine = tasks[index * per_index:(index + 1) * per_index]
-    Parallel(n_jobs=workers or 1, verbose=5)(delayed(_run_one)(out_dir, t) for t in mine)
+    from csq_analysis.fits import run_safely, report_run   # one failing task must not cancel the rest of the index
+    res = Parallel(n_jobs=workers or 1, verbose=5)(delayed(run_safely)(_run_one, out_dir, t) for t in mine)
+    report_run(res, mine)
 
 
 def collect(out_dir):
