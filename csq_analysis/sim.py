@@ -464,6 +464,39 @@ def _design_sq():
     return out
 
 
+# SU (Ross 2026-12-16, O2): can unlabelled assayed variants help the strata fit where the evidence so far couldn't
+# test it, i.e. few P/LP and a population sample that is scarce or depleted of pathogenic variants? Every earlier
+# all-assayed test (real pilot, SQ, SK) had >= 10 missense P/LP and a normal-sized, unselected population sample.
+# Per task the same replicate is fitted three ways (run_cell_sq): S1_m5 (labelled + gnomAD-like rows), S1_m5_U (+ every
+# unlabelled assayed variant, full weight) and S1_m5_Ucg50 (unlabelled capped at half the clinical + gnomAD pull);
+# arms mis / mis_Ball / pool on each, missense scored against the exact LR (LR error does not depend on the prior).
+SU_FITS = ("S1_m5", "S1_m5_U", "S1_m5_Ucg50")
+SU_TRUTHS = {"similar": dict(), "ptv_far": dict(ptv_loc=1.5)}
+SU_NPLP_MIS = (3, 5, 10, 20)
+SU_NPLP_PTV = (3, 15)
+SU_NPOP = (20, 250)
+SU_KEEP = (1.0, 0.2)
+SU_NASSAYED = (500, 3000)
+
+
+def _design_su():
+    """SU cells: truth x missense P/LP n x PTV P/LP n x population n x pathogenic retention in the population sample
+    (purifying selection / gnomAD depletion) x unlabelled assayed n; 5 B/LB missense + 55 synonymous; fitness assay."""
+    out = []
+    base = dict(kappa=3.5, pi_prot=dict(missense=0.09), mis_mech=_mis_mech(0.8),
+                pop_share=dict(synonymous=0.22, missense=0.73, PTV=0.05))
+    for (tn, tr), npm, npt, npop, keep, na in itertools.product(SU_TRUTHS.items(), SU_NPLP_MIS, SU_NPLP_PTV, SU_NPOP,
+                                                                SU_KEEP, SU_NASSAYED):
+        over = dict(base, n_plp=npm + npt, plp_mix=dict(synonymous=0.0, missense=npm / (npm + npt),
+                                                        PTV=npt / (npm + npt)),
+                    n_pop=npop, pop_keep_path=keep, n_assayed=na, **_blb(5), **tr)
+        c = _cell("SU", "mid", **over)
+        c["cell_id"] = f"SU__{tn}_pm{npm}_pt{npt}_pop{npop}_k{int(keep * 100)}_na{na}"
+        out.append(dict(c, std=False, sq_fits=",".join(SU_FITS), sx_block="su", su_truth=tn, su_nplp_mis=npm,
+                        su_nplp_ptv=npt, su_npop=npop, su_keep=keep, su_nassayed=na))
+    return out
+
+
 # SK (Ross 2026-12-13): SQ gave the per-consequence fit the POOLED K (one empty component when PTVs score elsewhere),
 # always fitted the strata model at the true K, and scored missense only. SK separates those: truths where the pooled
 # data have one more score class than either consequence alone (PTV LoF at its own location, small to large shifts;
@@ -855,6 +888,8 @@ def design(experiments=EXPERIMENTS):
         cells += _design_sq()
     if "SK" in experiments:
         cells += _design_sk()
+    if "SU" in experiments:
+        cells += _design_su()
     seen, out = set(), []
     for c in cells:
         if c["cell_id"] not in seen:
@@ -1398,6 +1433,9 @@ def run_cell(c, rep, B=B_DEFAULT, R=R_DEFAULT, arms=STRATA_ARMS, mappings=MAPPIN
                 if arm == "ptv_poolprior":
                     src = "pool"
                 mp = priors.get(src) if src else None
+                if not src:                             # arms with a fixed prior in strata_uni.ARMS (e.g. ptv_fix10)
+                    from csq_analysis.strata_uni import arm_options
+                    mp = arm_options(base).get("manual_prior")   # (fix 2026-12-14: was ignored, prior estimated)
                 if src and mp is None:
                     row[f"{arm}__{mapping}_ok"] = False
                     continue
