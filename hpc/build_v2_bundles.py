@@ -2,6 +2,7 @@
 
     nice -n 19 python hpc/build_v2_bundles.py {bootscheme|standard|standard_n5|standard_sample|kdiag|kdiag_standard} <root>
     nice -n 19 python hpc/build_v2_bundles.py {production|production_standard} <root> {<components.json>|none} "<scheme args>"
+    nice -n 19 python hpc/build_v2_bundles.py refit <root> [n_bootstraps=100]   # then: refit_check <root>
 
   bootscheme  Phase 2a: bootstrap-scheme comparison on real data.
               Conditions <root>/<scheme>/<subrun>/tau_0.1; schemes S0 (composite
@@ -483,9 +484,180 @@ def labelseq_tier(root, models, n_boot=200):
     merge(root, labels, n_boot)
 
 
+# 100-bootstrap refits of the provisional paper picks (Ross 2026-12-16; picks in
+# mv_analysis.paper_models.PICKS). CARD11 is held back from the MV paper.
+REFIT_SKIP = ("CARD11_mv",)
+
+
+def _refit_groups(models):
+    """{condition label in the final root: (pipelines, prepare args, {dataset: [K]})}.
+    Labels match paper_models.candidates for a final root, so the assembled root
+    is read directly: standard/<gene set> (stage-1 grid and screen K, both the
+    standard 4-sample model with k-means starts), staged_allassayed/standard/<gene
+    set>, startgrid/<arm>/<gene set>."""
+    groups = {}
+    for ds, r in sorted(models.items()):
+        gs = r["gene_set"]
+        if r["family"] == "grid":
+            lab, extra = f"startgrid/{r['grid_arm']}/{gs}", list(LABELSEQ_ARMS[r["grid_arm"]])
+        elif r["family"] == "staged":
+            lab, extra = f"staged_allassayed/standard/{gs}", list(LABELSEQ_ARMS["staged_allassayed"])
+        else:
+            lab, extra = f"standard/{gs}", (["--gaussian-only"] if r["gauss"] else [])
+        g = groups.setdefault(lab, (ALL_SUBRUNS[gs], [*extra, "--em-accelerator", "squarem"], {}))
+        if g[1] != [*extra, "--em-accelerator", "squarem"]:
+            raise SystemExit(f"{lab}: picks need different prepare args")
+        g[2][r["dataset_key"]] = [r["K"]]
+    return groups
+
+
+def _fitted_seeds(cond, key, config):
+    import gzip
+    import json
+    with gzip.open(Path(cond) / "bootstrap_results.json.gz", "rt") as f:
+        boots = json.load(f).get(key, {})
+    return {int(s) for s, cfgs in boots.items() if cfgs.get(config) is not None}
+
+
+def refit(root, n_boot=100, skip=REFIT_SKIP):
+    """Jobs for the seeds a provisional pick has not fitted yet (seeds
+    0..n_boot-1, the picked K only), prepared with the source run's arguments.
+    refit_check then proves the settings match: regenerated jobs for seeds the
+    source already fitted must equal the source's job pickles."""
+    import json
+    from mv_analysis import paper_models as PM
+    models = {ds: r for ds, r in PM.resolve().items() if r["provisional"] and ds not in skip}
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "refit_models.json").write_text(json.dumps(models, indent=1, default=str))
+    groups = _refit_groups(models)
+    new = {}  # (label, dataset key) -> seeds still to fit
+    labels = []
+    for lab, (pipes, extra, comp) in groups.items():
+        cf = root / f"components_{lab.replace('/', '__')}.json"
+        cf.write_text(json.dumps(comp))
+        genes = sorted({models[d]["gene"] for d in models if models[d]["dataset_key"] in comp})
+        if pipes == ALL_SUBRUNS["fgfr"]:
+            genes = None  # one data set; the FGFR builder rejects a gene filter (stage 1 passed none)
+        ks = sorted({k for v in comp.values() for k in v})
+        prep(root / lab, pipes, genes, ks, n_boot, [*extra, "--components-file", str(cf)], strata=False)
+        labels.append(lab)
+        for ds, r in models.items():
+            if r["dataset_key"] in comp:
+                have = _fitted_seeds(r["source"], r["dataset_key"], r["config"])
+                new[(lab, r["dataset_key"])] = sorted(set(range(n_boot)) - have)
+
+    # regenerated jobs on 3 seeds the source already fitted, for refit_check
+    import pickle
+    check = []
+    for (lab, key), seeds in new.items():
+        have = sorted(set(range(n_boot)) - set(seeds))
+        want = {have[0], have[len(have) // 2], have[-1]} if have else set()
+        for a in sorted((root / lab / "jobs").glob("array_*.pkl")):
+            with open(a, "rb") as f:
+                check += [j for j in pickle.load(f) if j["dataset_name"] == key and j["bootstrap_seed"] in want]
+    with open(root / "refit_check_jobs.pkl", "wb") as f:
+        pickle.dump(check, f)
+
+    def _keep(j):
+        lab = j["condition"].rsplit("/", 1)[0]
+        seeds = new.get((lab, j["dataset_name"]))
+        if seeds is None or j["bootstrap_seed"] not in seeds:
+            return False
+        want = f"jobs_{groups[lab][2][j['dataset_name']][0]}c_unc"
+        for k in [k for k in j if k.startswith("jobs_")]:
+            if k != want:
+                j[k] = []
+        j["num_fits_total"] = len(j.get(want) or [])
+        return bool(j.get(want))
+    merge(root, labels, n_boot, keep=_keep)
+
+
+def _same(a, b):
+    import numpy as np
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+    if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+        a, b = np.asarray(a), np.asarray(b)
+        if a.shape != b.shape:
+            return False
+        if a.dtype.kind in "fc" or b.dtype.kind in "fc":
+            return bool(np.allclose(a.astype(float), b.astype(float), rtol=0, atol=1e-9, equal_nan=True))
+        return bool(np.array_equal(a, b))
+    return a == b
+
+
+_JOB_IGNORE = {"save_dir", "condition", "num_fits_total"}
+
+
+def _job_view(j, config):
+    """A job without its paths, tags and log-only flags (log_prefix; verbose_overlap,
+    which prepare sets on seed 0 at a job's first K), keeping only the picked K's fits."""
+    out = {k: v for k, v in j.items() if k not in _JOB_IGNORE and not k.startswith("jobs_")}
+    out["fits"] = [{**f, "kwargs": {k: v for k, v in f["kwargs"].items()
+                                    if k not in ("log_prefix", "verbose_overlap")}}
+                   for f in j.get(f"jobs_{config}", [])]
+    fo = dict(out.get("fit_options") or {})
+    fo.pop("components_by_dataset", None)
+    out["fit_options"] = fo
+    return out
+
+
+def refit_check(root):
+    """Regenerated-vs-source equality for each refit pick on the 3 seeds the
+    source already fitted that refit saved (first, middle, last): same data
+    split, fit options, starts and fit seeds, so the new seeds extend the
+    source run exactly."""
+    import json
+    import pickle
+    models = json.loads((root / "refit_models.json").read_text())
+    with open(root / "refit_check_jobs.pkl", "rb") as f:
+        regen = pickle.load(f)
+    bad = 0
+    for ds, r in sorted(models.items()):
+        cond_dir = Path(r["source"])
+        # the merged root: the nearest parent whose jobs/ still holds the array pickles
+        # (per-condition jobs/ dirs keep only their index once merge collects them)
+        sroot = cond_dir.parent
+        while not any((sroot / "jobs").glob("array_*.pkl")):
+            sroot = sroot.parent
+        src_cond = str(cond_dir.relative_to(sroot))
+        new = {j["bootstrap_seed"]: j for j in regen if j["dataset_name"] == r["dataset_key"]}
+        src = {}
+        for a in sorted((sroot / "jobs").glob("array_*.pkl")):
+            with open(a, "rb") as f:
+                for j in pickle.load(f):
+                    if (j["dataset_name"] == r["dataset_key"] and j["condition"] == src_cond
+                            and j["bootstrap_seed"] in new):
+                        src[j["bootstrap_seed"]] = j
+        if not new:
+            print(f"{ds}: no regenerated check jobs")
+            bad += 1
+        for s in sorted(new):
+            if s not in src:
+                print(f"{ds} seed {s}: not in the source job pickles ({sroot}, {src_cond})")
+                bad += 1
+                continue
+            a, b = _job_view(src[s], r["config"]), _job_view(new[s], r["config"])
+            if not _same(a, b):
+                diff = sorted(k for k in set(a) | set(b) if not _same(a.get(k), b.get(k)))
+                print(f"{ds} seed {s}: DIFFERS in {diff}")
+                bad += 1
+        print(f"{ds}: checked seeds {sorted(new)} against {src_cond}")
+    print(f"refit_check: {bad} problems")
+    return bad
+
+
 if __name__ == "__main__":
     which = sys.argv[1]
     root = Path(sys.argv[2])
+    if which == "refit":
+        # refit <root> [n_bootstraps=100]: 100b refits of the provisional paper picks
+        refit(root, n_boot=int(sys.argv[3]) if len(sys.argv) > 3 else 100)
+        sys.exit(0)
+    if which == "refit_check":
+        sys.exit(1 if refit_check(root) else 0)
     if which == "sim":
         # sim <root> <sim_dir> <strata components|none> <standard components|none> <reps> [settings ...]
         sim(root, sys.argv[3], {"strata": sys.argv[4], "standard": sys.argv[5]}, int(sys.argv[6]),

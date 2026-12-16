@@ -217,14 +217,18 @@ PAPER_MODELS = _load_merged_models(PAPER_FITS_DIR)
 PAPER_PATTERN_WEIGHT_MODE = "support0.1_loo_train"
 
 # Control-free zeroing (support_zeroing.py, rule eff1ben_pside; adopted for
-# LABEL-seq by Ross 2026-12-14, to be shared by ExCALIBR-MV): benign evidence
-# where a fit expects < 1 B/LB control, and pathogenic evidence where it expects
-# < 1 P/LP control and the variant is not beyond the B/LB range on an abnormal
-# side, set to 0 after the points are assigned. The paper pipeline sets
-# MV_SUPPORT_ZEROING from PAPER_SUPPORT_ZEROING for every stage (read by
-# MVCalibrationAnalysis.run and production_oob). Off until Ross OKs the MV
-# impact check (/data/ross/assay_calibration/multivariate/support_zero_check_121426).
-PAPER_SUPPORT_ZEROING = False
+# LABEL-seq by Ross 2026-12-14, shared by ExCALIBR-MV): benign evidence where a
+# fit expects < 1 control from the benign reference, and pathogenic evidence
+# where it expects < 1 P/LP control and the variant is not beyond the benign
+# reference's range on an abnormal side, set to 0 after the points are assigned.
+# The benign reference (B/LB, synonymous or both, by benign_method) is used for
+# both support and beyond (Ross 2026-12-14, 2026-12-16). In-sample points use
+# in-sample support; out-of-bag points use each row's out-of-bag support (Ross
+# 2026-12-16). The paper pipeline sets MV_SUPPORT_ZEROING from
+# PAPER_SUPPORT_ZEROING for every stage (read by MVCalibrationAnalysis.run and
+# production_oob). On by default since Ross's OK on 2026-12-16 (impact check:
+# /data/ross/assay_calibration/multivariate/support_zero_check_121426).
+PAPER_SUPPORT_ZEROING = True
 SUPPORT_ZEROING = _env("MV_SUPPORT_ZEROING", "0") == "1"
 PATTERN_WEIGHT_MODE = _env("MV_PATTERN_WEIGHT_MODE", "global")
 if PATTERN_WEIGHT_MODE != "global":
