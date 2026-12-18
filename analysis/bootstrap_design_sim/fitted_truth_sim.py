@@ -46,6 +46,9 @@ percentile_sim.analyze reads the results unchanged.
     python -m analysis.bootstrap_design_sim.fitted_truth_sim truths [--genes SOS1 RET KRAS]
     python -m analysis.bootstrap_design_sim.fitted_truth_sim pilot <out_dir> --genes SOS1 RET KRAS --B 2
     python -m analysis.bootstrap_design_sim.fitted_truth_sim make <out_dir> --genes ... --reps 5 --B 50
+    python -m analysis.bootstrap_design_sim.fitted_truth_sim make <out_dir> --genes ... --truth-seeds all --B 50
+        # one replicate per stored bootstrap fit of the truth model (Ross 2026-12-18): rep = truth seed,
+        # so q* integrates the uncertainty of the truth instead of conditioning on seed 0
     MODULE=fitted_truth_sim bash hpc/submit_percentile_sim.sh <out_dir>      # cluster (or: run <out_dir> --index i --workers 16)
     python -m analysis.bootstrap_design_sim.fitted_truth_sim collect <out_dir>   # scores MV chunks, writes results.csv
     python -m analysis.bootstrap_design_sim.percentile_sim analyze <out_dir>     # q*, arm contrast (as the synthetic grid)
@@ -589,6 +592,17 @@ def boot_minutes(gene, part):
     if is_mv(gene):
         m = _mv_record(gene)
         f = Path(m["source"]) / "restart_stats.json.gz"
+        if not f.exists():
+            # an assembled root (hpc/build_v2_bundles.assemble) keeps no restart_stats: use the
+            # pick's original source run, recorded in <assembled root>/assembled_models.json
+            for anc in Path(m["source"]).parents:
+                am = anc / "assembled_models.json"
+                if am.exists():
+                    rec = next((v for v in json.loads(am.read_text()).values()
+                                if v.get("dataset_key") == m["dataset_key"]), None)
+                    if rec:
+                        f = Path(rec["source"]) / "restart_stats.json.gz"
+                    break
         st = json.load(gzip.open(f)).get(m["dataset_key"], {}) if f.exists() else {}
         tot = [sum(x["fit_seconds"] or 0 for x in v if x["label"] == f"{K}c_unc") for v in st.values()]
         tot = [x for x in tot if x > 0]
@@ -605,27 +619,36 @@ def boot_minutes(gene, part):
     raise RuntimeError(f"{gene} {part}: no stored restart_stats to estimate cost")
 
 
-def tasks_for(genes, reps, B, R, restarts="production"):
+def tasks_for(genes, reps, B, R, restarts="production", truth_seeds=None, truth_seeds_by_gene=None):
+    """truth_seeds (spec for truth_seeds_for): one replicate per stored seed of
+    each truth model, rep = seed, task key truth_seed; else reps 0..reps-1 at
+    TRUTH_SEED. truth_seeds_by_gene: {gene: spec} overriding truth_seeds per
+    gene (e.g. fewer seeds for the costliest data sets)."""
     out = []
+    by = {str(k).upper(): v for k, v in (truth_seeds_by_gene or {}).items()}
     for g in genes:
         tm, parts = parts_for(g)
+        spec = by.get(g.upper(), truth_seeds)
+        rs = {tuple(tr): (truth_seeds_for(g, tuple(tr), spec) if spec else list(range(reps)))
+              for tr in tm}
+        ts = (lambda r: {"truth_seed": int(r)}) if truth_seeds else (lambda r: {})
         for p in parts:
             if p.startswith("univariate"):
                 continue
             m = boot_minutes(g, p) * COST_SAFETY
             per = int(max(1, min(B, CHUNK_HOURS * 60 // m)))
             for tr in tm:
-                for r in range(reps):
+                for r in rs[tuple(tr)]:
                     for b0 in range(0, B, per):
                         b1 = min(B, b0 + per)
                         out.append(dict(kind="mv", gene=g.upper(), truth=list(tr), rep=r, B=B, part=p, b0=b0, b1=b1,
-                                        restarts=restarts, est_minutes=round(m * (b1 - b0), 1)))
+                                        restarts=restarts, est_minutes=round(m * (b1 - b0), 1), **ts(r)))
         for tr in tm:
-            for r in range(reps):
+            for r in rs[tuple(tr)]:
                 for p in parts:
                     if p.startswith("univariate"):
                         out.append(dict(kind="uv", gene=g.upper(), truth=list(tr), rep=r, B=B, R=R, part=p,
-                                        est_minutes=UV_MINUTES))
+                                        est_minutes=UV_MINUTES, **ts(r)))
     return out
 
 
@@ -650,19 +673,60 @@ def _task_id(t):
     return _part_id(t) + (f"__b{t['b0']:03d}-{t['b1']:03d}" if t.get("kind") in ("mv", "sel") else "")
 
 
-def export_truths(out_dir, genes):
+def export_truths(out_dir, genes, tasks=None):
+    """truths/<id>.pkl per truth model at TRUTH_SEED, plus truths/<id>__s<seed>.pkl
+    for every other truth seed the tasks use."""
     import pickle
     d = Path(out_dir) / "truths"
     d.mkdir(parents=True, exist_ok=True)
+    seeds = {}
+    for t in tasks or []:
+        if "truth_seed" in t:
+            seeds.setdefault((t["gene"], tuple(t["truth"])), set()).add(str(t["truth_seed"]))
     for g in genes:
         for tr in truth_models(g):
-            t = load_truth(g, *tr)
-            with open(d / f"{t['id']}.pkl", "wb") as fh:
-                pickle.dump(t, fh)
+            for sd in sorted({TRUTH_SEED} | seeds.get((g.upper(), tuple(tr)), set()), key=int):
+                t = load_truth(g, *tr, seed=sd)
+                with open(truth_file(out_dir, t["id"], sd), "wb") as fh:
+                    pickle.dump(t, fh)
+
+
+def truth_file(out_dir, tid, seed=TRUTH_SEED):
+    """truths/<id>.pkl for seed TRUTH_SEED (the original layout), truths/<id>__s<seed>.pkl otherwise."""
+    return Path(out_dir) / "truths" / (f"{tid}.pkl" if str(seed) == TRUTH_SEED else f"{tid}__s{seed}.pkl")
+
+
+def task_truth(out_dir, t):
+    """The truth of task t: its truth model at t["truth_seed"] (default TRUTH_SEED)."""
+    return get_truth(str(out_dir), t["gene"], *t["truth"], seed=str(t.get("truth_seed", TRUTH_SEED)))
+
+
+def truth_seeds_for(gene, tr, spec):
+    """Stored bootstrap seeds of truth model tr = (run, arm, K) with a fit at its
+    config, sorted; spec "all", an int N (the first N) or "a-b" (inclusive)."""
+    run, arm, K = tr
+    if run == MV_RUN:
+        m = _mv_record(gene)
+        boots = _mv_results(m["fit_json"])[m["dataset_key"]]
+        cfg = m["config"]
+    else:
+        runs = json.loads(PICKS.read_text())["runs"]
+        cond = Path(runs[run]) / arm / "labelseq" / "tau_0.1"
+        boots = json.load(gzip.open(cond / "bootstrap_results.json.gz"))[f"{gene.lower()}_labelseq_mv"]
+        cfg = f"{K}c_unc"
+    seeds = sorted(int(b) for b, c in boots.items() if (c or {}).get(cfg) is not None
+                   and (c[cfg].get("fit") or c[cfg]).get("weights") is not None)
+    spec = str(spec)
+    if spec == "all":
+        return seeds
+    if "-" in spec:
+        a, b = map(int, spec.split("-"))
+        return [x for x in seeds if a <= x <= b]
+    return seeds[:int(spec)]
 
 
 @lru_cache(maxsize=None)
-def get_truth(out_dir, gene, run, arm, K):
+def get_truth(out_dir, gene, run, arm, K, seed=TRUTH_SEED):
     """The truth from the bundle (truths/<id>.pkl), else from the fit run.
     With <out_dir>/truth_prior_median.json (truth_median_priors), attaches
     prior_eval = the truth model's production median prior, used for the
@@ -670,12 +734,12 @@ def get_truth(out_dir, gene, run, arm, K):
     is always the median, and the percentile rule is about the LR); the data
     generation (w_unlabelled) keeps the truth's own prior, as on the cluster."""
     import pickle
-    f = Path(out_dir) / "truths" / f"{truth_id(gene, run, arm, K)}.pkl"
+    f = truth_file(out_dir, truth_id(gene, run, arm, K), seed)
     if f.exists():
         with open(f, "rb") as fh:
             t = pickle.load(fh)
     else:
-        t = load_truth(gene, run, arm, K)
+        t = load_truth(gene, run, arm, K, seed=str(seed))
     pm = Path(out_dir) / "truth_prior_median.json"
     if pm.exists():
         med = json.loads(pm.read_text()).get(t["id"])
@@ -755,7 +819,7 @@ def _run_one(out_dir, t):
         return
     f.parent.mkdir(parents=True, exist_ok=True)
     try:
-        tr = get_truth(str(out), t["gene"], *t["truth"])
+        tr = task_truth(out, t)
         if t.get("kind") == "sel":  # selection design (opt-in): every restart kept
             z = run_sel_chunk(tr, t["rep"], t["part"], t["b0"], t["b1"])
             tmp = f.with_name(f.stem + ".tmp.npz")
@@ -774,12 +838,17 @@ def _run_one(out_dir, t):
         (out / "errors" / f"{tid}.txt").write_text(traceback.format_exc())
 
 
-def make(out_dir, genes, reps, B, R, restarts="production", n_index=50, workers=16):
-    tasks = tasks_for(genes, reps, B, R, restarts)
+def make(out_dir, genes, reps, B, R, restarts="production", n_index=50, workers=16, truth_seeds=None,
+         truth_seeds_by_gene=None):
+    if truth_seeds_by_gene and not truth_seeds:
+        raise SystemExit("--truth-seeds-gene needs --truth-seeds (the spec for the other genes)")
+    tasks = tasks_for(genes, reps, B, R, restarts, truth_seeds, truth_seeds_by_gene)
     hours = assign_indices(tasks, n_index, workers)
     out = Path(out_dir)
     (out / "runs").mkdir(parents=True, exist_ok=True)
-    export_truths(out, genes)
+    export_truths(out, genes, tasks)
+    if truth_seeds:
+        reps = f"truth seeds {truth_seeds} ({len({(t['gene'], t['rep']) for t in tasks})} truth x seed)"
     (out / "tasks.json").write_text(json.dumps(tasks))
     tot = sum(t["est_minutes"] for t in tasks) / 60
     n_mv = sum(t["kind"] == "mv" for t in tasks)
@@ -802,8 +871,20 @@ def run(out_dir, index, workers, per_index=None):
     Parallel(n_jobs=workers or 1, verbose=5)(delayed(F._run_one)(str(out_dir), t) for t in mine)
 
 
+def _require_median_prior(out_dir):
+    """Truth-seed runs: each seed's own prior varies, so scoring must use the
+    truth model's median prior (truth_prior_median.json, from truth-priors);
+    refuse to score without it rather than silently use each seed's prior."""
+    out = Path(out_dir)
+    if (out / "truth_prior_median.json").exists() or not (out / "tasks.json").exists():
+        return
+    if any("truth_seed" in t for t in json.loads((out / "tasks.json").read_text())):
+        raise SystemExit(f"{out}: truth-seed run without truth_prior_median.json; run truth-priors first")
+
+
 def score(out_dir):
     """Combine each MV part's chunks (all present) into runs/<part id>.csv."""
+    _require_median_prior(out_dir)
     out = Path(out_dir)
     tasks = json.loads((out / "tasks.json").read_text())
     parts = {}
@@ -823,7 +904,7 @@ def score(out_dir):
         zs = [dict(np.load(x)) for x in files]
         z = {k: np.concatenate([q[k] for q in zs]) for k in zs[0]}
         t = ts[0]
-        tr = get_truth(str(out), t["gene"], *t["truth"])
+        tr = task_truth(out, t)
         rows = _score_mv(tr, t["rep"], t["B"], t["part"], z["L"], mv_info(z), t.get("restarts", "production"),
                          round(float(z["seconds"].sum()), 1), time.time())
         pd.DataFrame(rows).to_csv(f, index=False)
@@ -833,6 +914,7 @@ def score(out_dir):
 
 def collect(out_dir):
     """Score finished MV parts, then concatenate runs/*.csv -> results.csv."""
+    _require_median_prior(out_dir)
     out = Path(out_dir)
     score(out)
     fs = sorted((out / "runs").glob("*.csv"))
@@ -889,7 +971,7 @@ def _lr_mv_rows(t, tr, z):
 
 def _lr_uv_rows(out_dir, t, store=None):
     warnings.filterwarnings("ignore")
-    tr = get_truth(str(out_dir), t["gene"], *t["truth"])
+    tr = task_truth(out_dir, t)
     data, _, _ = _eval(tr, t["rep"])
     j = int(t["part"].rsplit("_r", 1)[1])
 
@@ -918,7 +1000,7 @@ def _lr_one(out_dir, t, files=None):
         return
     for v in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         os.environ.setdefault(v, "1")
-    tr = get_truth(str(out), t["gene"], *t["truth"])
+    tr = task_truth(out, t)
     if files:
         zs = [dict(np.load(x)) for x in files]
         rows = _lr_mv_rows(t, tr, {k: np.concatenate([q[k] for q in zs]) for k in zs[0]})
@@ -943,6 +1025,7 @@ def lr_score(out_dir, workers=1, univariate=True):
     univariate part, which refits each readout -> lr_results.csv (lr_runs/
     caches each part). With stored univariate arrays use univariate=False
     and lr_uv_recompute instead (no refit)."""
+    _require_median_prior(out_dir)
     from joblib import Parallel, delayed
     out = Path(out_dir)
     (out / "lr_runs").mkdir(exist_ok=True)
@@ -1024,7 +1107,7 @@ def _band_one(out_dir, tid):
     """lr_uv_band's rows for one univariate task (module level, for joblib)."""
     out = Path(out_dir)
     t = {_task_id(x): x for x in json.loads((out / "tasks.json").read_text()) if x.get("kind") != "mv"}[tid]
-    tr = get_truth(str(out), t["gene"], *t["truth"])
+    tr = task_truth(out, t)
     lc = _lc(tr)
     z = np.load(out / "lr_arrays" / f"{tid}.npz")
     rows = []
@@ -1045,6 +1128,7 @@ def lr_uv_band(out_dir, workers=8):
     (_band) -> lr_uv_band.csv (same columns as the univariate rows of
     lr_results.csv; the points metrics are unchanged, the lr_* ones use the
     band). No refit."""
+    _require_median_prior(out_dir)
     from joblib import Parallel, delayed
     out = Path(out_dir)
     old = pd.read_csv(out / "lr_results.csv")
@@ -1066,7 +1150,7 @@ def _recompute_one(out_dir, arrays_dir, tid, no_cal, how="raw"):
     """lr_uv_recompute's rows for one univariate task (module level, for joblib)."""
     out = Path(out_dir)
     t = {_task_id(x): x for x in json.loads((out / "tasks.json").read_text()) if x.get("kind") != "mv"}[tid]
-    tr = get_truth(str(out), t["gene"], *t["truth"])
+    tr = task_truth(out, t)
     lc = _lc(tr)
     lc0 = _lc({k: v for k, v in tr.items() if k != "prior_eval"})  # the prior the stored points were made at
     j = int(t["part"].rsplit("_r", 1)[1])
@@ -1122,6 +1206,7 @@ def lr_uv_recompute(out_dir, arrays_dir, workers=8, how="raw", name=None):
     Readouts production left uncalibrated (no_calibration in
     <arrays_dir>/../lr_results.csv) stay at 0. Writes
     <out_dir>/lr_uv_recomputed[_band].csv with the columns lr_analyze reads."""
+    _require_median_prior(out_dir)
     from joblib import Parallel, delayed
     out, ad = Path(out_dir), Path(arrays_dir)
     old = pd.read_csv(ad.parent / "lr_results.csv")
@@ -1186,6 +1271,7 @@ def _truth_info(out_dir):
     out = Path(out_dir)
     info = {}
     for t in json.loads((out / "tasks.json").read_text()):
+        # rows, P/LP missingness and the evaluation prior are the same for every truth seed
         tr = get_truth(str(out), t["gene"], *t["truth"])
         k = (tr["gene"].upper(), tr["run"], ARM_OF[tr["arm"]], tr["K"])
         if k not in info:
@@ -1295,7 +1381,7 @@ def truth_features(out_dir, diagnostics=None):
         if key in seen:
             continue
         seen.add(key)
-        tr = get_truth(str(out), t["gene"], *t["truth"])
+        tr = task_truth(out, t)
         X, code = tr["X"], tr["code"]
         obs = ~np.isnan(X)
         plp, ben = code == 0, (code == 1) | (code == 3)
@@ -1576,7 +1662,7 @@ def _sel_tau_exact(out, t):
     """The fit's pathogenic-share factor from the simulated dataset's own sample
     counts (the labelled samples do not depend on the pool), or None."""
     try:
-        d = make_data(get_truth(str(out), t["gene"], *t["truth"]), t["rep"])
+        d = make_data(task_truth(out, t), t["rep"])
         ms = P.build_ms(d, "standard")
         sp = P.share_proportions(ms, P.TAU)
         n0 = np.asarray(ms.sample_assignments, bool)[~np.isnan(ms.scores).all(axis=1), 0].sum()
@@ -1775,7 +1861,7 @@ def sel_mes_rules(zs, lc, part_q=None):
 
 
 def _sel_ctx(out_dir, t):
-    tr = get_truth(str(out_dir), t["gene"], *t["truth"])
+    tr = task_truth(out_dir, t)
     data, Xe, cls = _eval(tr, t["rep"])
     half_a = np.concatenate([np.arange(len(v)) % 2 == 0 for v in data["eval"].values()])
     return tr, data, Xe, cls, _lc(tr), truth_log_lr(tr, Xe), monotone_ok(tr, Xe, cls), half_a
@@ -1980,6 +2066,8 @@ if __name__ == "__main__":
     m.add_argument("--reps", type=int, default=5); m.add_argument("--B", type=int, default=50)
     m.add_argument("--R", type=int, default=4); m.add_argument("--n-index", type=int, default=50)
     m.add_argument("--workers", type=int, default=16)
+    m.add_argument("--truth-seeds", default=None, help="all | N | a-b: one replicate per stored truth seed")
+    m.add_argument("--truth-seeds-gene", nargs="*", default=[], help="GENE=SPEC overrides of --truth-seeds")
     r = sp.add_parser("run"); r.add_argument("out_dir"); r.add_argument("--index", type=int, required=True)
     r.add_argument("--per-index", type=int, default=None); r.add_argument("--workers", type=int, default=1)
     sc = sp.add_parser("score"); sc.add_argument("out_dir")
@@ -2008,7 +2096,8 @@ if __name__ == "__main__":
     elif a.cmd == "pilot":
         pilot(a.out_dir, a.genes, a.B, a.R, a.workers)
     elif a.cmd == "make":
-        make(a.out_dir, a.genes, a.reps, a.B, a.R, n_index=a.n_index, workers=a.workers)
+        make(a.out_dir, a.genes, a.reps, a.B, a.R, n_index=a.n_index, workers=a.workers, truth_seeds=a.truth_seeds,
+             truth_seeds_by_gene=dict(x.split("=", 1) for x in a.truth_seeds_gene))
     elif a.cmd == "make-sel":
         make_sel(a.out_dir, a.genes, a.reps, a.B, a.settings, a.pools, a.truths, a.n_index, a.workers, a.neighbour_k)
     elif a.cmd == "score-sel":
