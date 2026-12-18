@@ -482,13 +482,15 @@ def build_ms(data, arm):
     return _SimMS(data["X"], M, NAMES + ["all_assayed"])
 
 
-def share_proportions(ms, tau):
-    """prepare.pathogenic_share_proportions for the four standard samples."""
+def share_proportions(ms, tau, include_pool=False):
+    """prepare.pathogenic_share_proportions for the four standard samples.
+    include_pool (opt-in, default off; Ross 2026-12-17 test): the all_assayed
+    sample's count joins the reference (B/LB + population + synonymous)."""
     obs = ~np.isnan(ms.scores).all(axis=1)
     n = ms.sample_assignments[obs].sum(axis=0).astype(float)
     names = ms.sample_names
     path = [i for i, x in enumerate(names) if x == NAMES[0]]
-    ref = [i for i, x in enumerate(names) if x in NAMES[1:]]
+    ref = [i for i, x in enumerate(names) if x in NAMES[1:] or (include_pool and x.startswith("all_"))]
     if not path or not ref or n[path].sum() == 0:
         return None
     f = max(1.0, tau * n[ref].sum() / n[path].sum())
@@ -615,7 +617,8 @@ def _uv_fit(ss, B, R, model):
             models, best, _ = fitter.run([spec["K"]], bootstrap=True, bootstrap_seed=b, num_fits=R, master_seed=0,
                                          check_monotonic=True, force_gaussian=spec["force_gaussian"], core_limit=1,
                                          verbose=False)
-            if best is None:
+            # a bootstrap whose restarts all failed can return a fit without weights: drop it like no fit
+            if best is None or models[best].get("weights") is None:
                 continue
             fits.append({"fit": models[best]})
             seeds.append(b)

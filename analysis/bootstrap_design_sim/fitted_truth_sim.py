@@ -1354,6 +1354,10 @@ SEL_SETTINGS = {
                   staged_source="tail"),
 }
 SEL_POOLS = ("model", "real")
+# opt-in pool label (not in SEL_POOLS, so default builds are unchanged): "realinc" = the "real" pool
+# with the all_assayed count in the pathogenic-share reference (Ross 2026-12-17 τ-reference test);
+# its rules form their own family (aa-realinc) beside aa-real.
+SEL_TAU_POOL_INCLUDE = ("realinc",)
 SEL_GRID_ARM = {"none_km": "kmeans_standard", "none_st": "staged_standard_e", "aa_km": "kmeans_standard_allassayed",
                 "aa_st": "standard_allassayed_e", "aa_tl": "standard_allassayed_tail"}
 SEL_GRID = Path("/data/ross/assay_calibration/labelseq/model_dev/start_grid_121026")  # cost estimates only
@@ -1373,7 +1377,7 @@ def sel_parse(part):
 def sel_data(t, rep, pool):
     """make_data, with the unlabelled rows' real scores when pool == "real"."""
     data = make_data(t, rep)
-    if pool == "real":
+    if pool in ("real",) + SEL_TAU_POOL_INCLUDE:
         u = t["code"] == 4
         data["X"] = data["X"].copy()
         data["X"][u] = t["X"][u]
@@ -1415,7 +1419,7 @@ def run_sel_chunk(t, rep, part, b0, b1):
     ecls = np.concatenate([np.full(len(v), k) for k, v in data["eval"].items()])
     ms = P.build_ms(data, "staged" if setting.startswith("aa") else "standard")
     kw = dict(SEL_SETTINGS[setting])
-    sp = P.share_proportions(ms, P.TAU)
+    sp = P.share_proportions(ms, P.TAU, include_pool=pool in SEL_TAU_POOL_INCLUDE)
     if sp is not None:
         kw.update(sample_proportions=sp, anchor_weight_scale=True)
     kw.setdefault("init_strategy", "kmeans")
@@ -1545,7 +1549,9 @@ def make_sel(out_dir, genes, reps, B, settings=tuple(SEL_SETTINGS), pools=SEL_PO
           f"longest task {max(t['est_minutes'] for t in tasks) / 60:.1f} h")
 
 
-SEL_CRITERIA = ("all", "lab", "labbal", "bal", "labmed")  # held-out rows that choose a restart / start / fit
+# held-out rows that choose a restart / start / fit; SEL_CRITERIA (comma list) restricts a run to some of them
+SEL_CRITERIA = tuple(os.environ.get("SEL_CRITERIA", "all,lab,labbal,bal,labmed,labtau,tau").split(","))
+SEL_LAB_CRITERIA = tuple(c for c in SEL_CRITERIA if c != "all")  # comparable across all-assayed and none
 SEL_CONST = ("samples", "ctrl_cls")  # per-part constants in the chunks (not concatenated over bootstraps)
 SEL_MES_Q = (5, 10, 15, 20, 25, 30, 35, 40, 45, 50)  # q at which the dataset's own evidence is read (symmetric)
 # univariate targets for the per-class unfloored q* (the fitted-truth sim's flat targets for the same truths;
@@ -1553,12 +1559,42 @@ SEL_MES_Q = (5, 10, 15, 20, 25, 30, 35, 40, 45, 50)  # q at which the dataset's 
 SEL_UV_CURVES = Path("/data/ross/assay_calibration/labelseq/model_dev/fitted_truth_sim_120726/analysis/lr_curves_skew3.csv")
 
 
-def sel_criterion(z, crit):
+def sel_tau_factor(zs):
+    """The fit's pathogenic-share factor f = max(1, TAU * reference / P/LP)
+    (percentile_sim.share_proportions: reference = B/LB + population +
+    synonymous) for one replicate, from its held-out row counts pooled over
+    every part, bootstrap and restart (held-out rows are a random share of
+    each sample, so the ratio matches the full-data one closely)."""
+    for z in zs.values():  # exact, from the dataset's counts (_sel_load)
+        if "tau_f" in z:
+            return float(z["tau_f"])
+    n = sum(np.asarray(z["ll_n"], float).reshape(-1, np.shape(z["ll_n"])[-1]).sum(0)[:4] for z in zs.values())
+    return float(max(1.0, P.TAU * n[1:4].sum() / n[0])) if n[0] > 0 else 1.0
+
+
+def _sel_tau_exact(out, t):
+    """The fit's pathogenic-share factor from the simulated dataset's own sample
+    counts (the labelled samples do not depend on the pool), or None."""
+    try:
+        d = make_data(get_truth(str(out), t["gene"], *t["truth"]), t["rep"])
+        ms = P.build_ms(d, "standard")
+        sp = P.share_proportions(ms, P.TAU)
+        n0 = np.asarray(ms.sample_assignments, bool)[~np.isnan(ms.scores).all(axis=1), 0].sum()
+        return 1.0 if sp is None else float(sp[0] / n0)
+    except Exception:
+        return None
+
+
+def sel_criterion(z, crit, f=1.0):
     """(B, R) held-out score of every restart: "all" every held-out row (the
     fitter's val_ll, production's restart choice); "lab" P/LP + B/LB rows
     pooled; "labbal" the mean of the P/LP and B/LB means; "bal" the mean of
     the four standard samples' means (P/LP, B/LB, population, synonymous);
-    "labmed" the median over the P/LP + B/LB rows."""
+    "labmed" the median over the P/LP + B/LB rows; "labtau" P/LP + B/LB rows
+    with each P/LP row weighted by the fit's pathogenic-share factor f (as in
+    the fit's M-step; Ross 2026-12-17); "tau" the same over the four standard
+    samples (the fit's own objective on the data scale, so comparable across
+    all-assayed and none, unlike "all")."""
     if crit == "all":
         return z["val_all"]
     if crit == "labmed":  # robust to a few degenerate held-out rows (MV main 2026-12-12); not a proper score
@@ -1568,6 +1604,10 @@ def sel_criterion(z, crit):
         mean = S / n
         if crit == "lab":
             return (S[..., 0] + S[..., 1]) / (n[..., 0] + n[..., 1])
+        if crit == "labtau":
+            return (f * S[..., 0] + S[..., 1]) / (f * n[..., 0] + n[..., 1])
+        if crit == "tau":
+            return (f * S[..., 0] + S[..., 1:4].sum(-1)) / (f * n[..., 0] + n[..., 1:4].sum(-1))
         if crit == "labbal":
             return np.nanmean(mean[..., :2], axis=-1)
         return np.nanmean(mean[..., :4], axis=-1)
@@ -1592,7 +1632,12 @@ def _sel_load(out, tasks):
             zs[part] = {k: np.concatenate([c[k] for c in cs]) for k in cs[0] if k in common and k not in SEL_CONST}
             zs[part].update({k: cs[0][k] for k in SEL_CONST if k in common})
         if zs:
-            res[key] = (parts[next(iter(parts))][0], zs)
+            t0 = parts[next(iter(parts))][0]
+            ft = _sel_tau_exact(out, t0)
+            if ft is not None:
+                for z in zs.values():
+                    z["tau_f"] = ft
+            res[key] = (t0, zs)
     return res
 
 
@@ -1607,9 +1652,11 @@ def sel_rules(zs):
       aa?|<pool>_<K>|<crit>        per replicate: all-assayed (best of starts, <pool>) or none (best of
                                    starts), whichever has the higher mean held-out crit over bootstraps
                                    (labelled criteria only: "all" is not comparable across the two)."""
+    ftau = sel_tau_factor(zs)
+
     def pick(parts, crit):
         B = min(len(zs[p]["boots"]) for p in parts)
-        sc = np.concatenate([sel_criterion(zs[p], crit)[:B] for p in parts], axis=1)
+        sc = np.concatenate([sel_criterion(zs[p], crit, ftau)[:B] for p in parts], axis=1)
         L = np.concatenate([zs[p]["L"][:B] for p in parts], axis=1)
         pr = np.concatenate([zs[p]["prior"][:B] for p in parts], axis=1)
         sc = np.where(np.isfinite(sc), sc, -np.inf)
@@ -1630,15 +1677,15 @@ def sel_rules(zs):
             continue
         for c in SEL_CRITERIA:
             out[f"starts|{f}_{k}|{c}"], best[(f, k, c)] = pick(ps, c)
-    for (f, k) in fam:
-        if f == "none":
+    for (fm, k) in fam:
+        if fm == "none":
             continue
-        for c in ("lab", "labbal", "bal", "labmed"):
-            if ("none", k, c) in best and (f, k, c) in best:
-                a, n = best[(f, k, c)], best[("none", k, c)]
+        for c in SEL_LAB_CRITERIA:
+            if ("none", k, c) in best and (fm, k, c) in best:
+                a, n = best[(fm, k, c)], best[("none", k, c)]
                 use = np.nanmean(np.where(np.isfinite(a), a, np.nan)) > np.nanmean(np.where(np.isfinite(n), n, np.nan))
-                out[f"aa?|{f[3:]}_{k}|{c}"] = out[f"starts|{f}_{k}|{c}"] if use else out[f"starts|none_{k}|{c}"]
-                out[f"aa?|{f[3:]}_{k}|{c}|chose"] = np.array([float(use)])
+                out[f"aa?|{fm[3:]}_{k}|{c}"] = out[f"starts|{fm}_{k}|{c}"] if use else out[f"starts|none_{k}|{c}"]
+                out[f"aa?|{fm[3:]}_{k}|{c}|chose"] = np.array([float(use)])
     return out
 
 
@@ -1890,8 +1937,9 @@ def sel_score(out_dir, workers=8, uv_curves=SEL_UV_CURVES):
     pd.DataFrame([r for rs in rows for r in rs]).to_csv(out / "sel_results.csv", index=False)
     rr = []
     for (cid, rep), (t, zs) in loaded.items():
+        ftau = sel_tau_factor(zs)
         for p, z in zs.items():
-            crit = {c: sel_criterion(z, c) for c in SEL_CRITERIA}
+            crit = {c: sel_criterion(z, c, ftau) for c in SEL_CRITERIA}
             for i, b in enumerate(z["boots"]):
                 for j in range(z["val_all"].shape[1]):
                     rr.append(dict(cell_id=cid, rep=rep, part=p, boot=int(b), restart=j,
