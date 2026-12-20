@@ -74,7 +74,8 @@ def fit_arm(ss, B, R):
         try:
             models, best, _ = fitter.run([2], bootstrap=True, bootstrap_seed=b, num_fits=R, master_seed=0,
                                          check_monotonic=True, force_gaussian=True, core_limit=1, verbose=False)
-            if best is None:
+            # all restarts failed -> Fit.run still returns index 0, a fit without weights: drop it like no fit
+            if best is None or models[best].get("weights") is None:
                 continue
             fits.append({"fit": models[best]})
             seeds.append(b)

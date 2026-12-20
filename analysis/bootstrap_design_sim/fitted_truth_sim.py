@@ -567,6 +567,7 @@ def mv_info(z):
 CHUNK_HOURS = 6.0
 COST_SAFETY = 1.3  # stored production minutes per bootstrap x this (pilot: 0.8-1.25 x stored)
 UV_MINUTES = 1.0   # a univariate part (pilot: seconds)
+UVLR_MINUTES = 45.0  # a "uvlr" task (LR_UV_MODELS refits of one readout, B 50: 25-46 min in the 2026-12-19 pilot)
 
 
 def parts_for(gene):
@@ -673,9 +674,14 @@ def _task_id(t):
     return _part_id(t) + (f"__b{t['b0']:03d}-{t['b1']:03d}" if t.get("kind") in ("mv", "sel") else "")
 
 
-def export_truths(out_dir, genes, tasks=None):
+def export_truths(out_dir, genes, tasks=None, pool_prior=None):
     """truths/<id>.pkl per truth model at TRUTH_SEED, plus truths/<id>__s<seed>.pkl
-    for every other truth seed the tasks use."""
+    for every other truth seed the tasks use. pool_prior="real" (opt-in, LABEL-seq
+    truths): a truth without a fitted pool ("prior mix") draws its unlabelled rows at
+    the seed's production prior on the real population rows (_real_row_priors)
+    instead of its model-implied truth_prior, which can be ~0 where production's is
+    not (MET tier-1 standard seeds 5 / 16: 1e-179 / 1e-81 vs 0.0016), leaving the
+    all-assayed refits a pool with no P/LP."""
     import pickle
     d = Path(out_dir) / "truths"
     d.mkdir(parents=True, exist_ok=True)
@@ -687,6 +693,12 @@ def export_truths(out_dir, genes, tasks=None):
         for tr in truth_models(g):
             for sd in sorted({TRUTH_SEED} | seeds.get((g.upper(), tuple(tr)), set()), key=int):
                 t = load_truth(g, *tr, seed=sd)
+                if pool_prior == "real" and t["unlabelled_source"] == "prior mix" and not is_mv(g):
+                    pr = _real_row_priors(g, tuple(tr)).get(int(sd), np.nan)
+                    if np.isfinite(pr):
+                        t["pool_prior"] = float(np.clip(pr, 0.0, 1.0))
+                        t["w_unlabelled"] = t["pool_prior"] * t["wP"] + (1 - t["pool_prior"]) * t["wB"]
+                        t["unlabelled_source"] = "prior mix (real-row prior)"
                 with open(truth_file(out_dir, t["id"], sd), "wb") as fh:
                     pickle.dump(t, fh)
 
@@ -762,7 +774,7 @@ def truth_median_priors(out_dir):
     for gene, run, arm, K in truths:
         t0 = load_truth(gene, run, arm, K)
         if run == MV_RUN:  # every stored bootstrap fit of the pick, on the paper scoreset's population rows
-            Xg, pri = t0["X"][t0["pop_rows"]], []
+            Xg, pri, sds = t0["X"][t0["pop_rows"]], [], []
             for s, e in _mv_results(t0.get("fit_json"))[t0["dataset_key"]].items():
                 e = e.get(t0["config"])
                 if not e or "fit" not in e:
@@ -770,13 +782,18 @@ def truth_median_priors(out_dir):
                 fit = MVCalibrationAnalysis._reconstitute_params(None, e["fit"])
                 wP, wB = P.class_weights(np.asarray(fit["weights"], float), list(t0["w"]))
                 try:
-                    pri.append(P.production_prior(fit["component_params"], wP, wB, Xg))
+                    p_ = P.production_prior(fit["component_params"], wP, wB, Xg)
                 except Exception:
-                    pass
+                    p_ = np.nan
+                pri.append(p_)
+                sds.append(int(s))
             pri = np.asarray(pri, float)
             ok = np.isfinite(pri) & (pri > 0.001) & (pri < 0.999)
+            # dropped_seeds: stored fits production drops (prior outside (0.001, 0.999) or not estimable);
+            # lr_analyze leaves those truth seeds out of truth-seed runs (2026-12-19)
             res[t0["id"]] = dict(median_prior=float(np.median(pri[ok])), n_fits=int(ok.sum()),
-                                 n_dropped=int((~ok).sum()), seed0_prior=float(t0["prior"]))
+                                 n_dropped=int((~ok).sum()), seed0_prior=float(t0["prior"]),
+                                 dropped_seeds=sorted(int(x) for x, k in zip(sds, ok) if not k))
             print(t0["id"], res[t0["id"]], flush=True)
             continue
         cond = Path(runs[run]) / arm / "labelseq" / "tau_0.1"
@@ -787,7 +804,7 @@ def truth_median_priors(out_dir):
         # assign gnomAD rows that are also P/LP or B/LB to the labelled class, e.g. 217 of RET's 731)
         m = np.load(MODELS / f"{gene.lower()}.npz", allow_pickle=True)
         Xg = np.asarray(m["X"], float)[m["sa"][:, [str(x) for x in m["sample_names"]].index("population")].astype(bool)]
-        pri = []
+        pri, sds = [], []
         for s, e in cache[cond][f"{gene.lower()}_labelseq_mv"].items():
             e = e.get(f"{K}c_unc")
             if not e or "fit" not in e:
@@ -795,14 +812,17 @@ def truth_median_priors(out_dir):
             fit = MVCalibrationAnalysis._reconstitute_params(None, e["fit"])
             w = dict(zip(list(t0["w"]), np.asarray(fit["weights"], float)))
             try:
-                pri.append(P.production_prior(fit["component_params"], w["Pathogenic/Likely Pathogenic"],
-                                              (w["Benign/Likely Benign"] + w["Synonymous"]) / 2, Xg))
+                p_ = P.production_prior(fit["component_params"], w["Pathogenic/Likely Pathogenic"],
+                                        (w["Benign/Likely Benign"] + w["Synonymous"]) / 2, Xg)
             except Exception:
-                pass
+                p_ = np.nan
+            pri.append(p_)
+            sds.append(int(s))
         pri = np.asarray(pri, float)
         ok = np.isfinite(pri) & (pri > 0.001) & (pri < 0.999)
         res[t0["id"]] = dict(median_prior=float(np.median(pri[ok])), n_fits=int(ok.sum()), n_dropped=int((~ok).sum()),
-                             seed0_prior=float(t0["prior"]))
+                             seed0_prior=float(t0["prior"]),
+                             dropped_seeds=sorted(int(x) for x, k in zip(sds, ok) if not k))
         print(t0["id"], res[t0["id"]], flush=True)
     (out / "truth_prior_median.json").write_text(json.dumps(res, indent=1))
     return res
@@ -819,6 +839,10 @@ def _run_one(out_dir, t):
         return
     f.parent.mkdir(parents=True, exist_ok=True)
     try:
+        if t.get("kind") == "uvlr":  # univariate LR reference (opt-in, make-sel --univariate): lr_runs + lr_arrays
+            (out / "lr_runs").mkdir(exist_ok=True)
+            _lr_one(out, t)
+            return
         tr = task_truth(out, t)
         if t.get("kind") == "sel":  # selection design (opt-in): every restart kept
             z = run_sel_chunk(tr, t["rep"], t["part"], t["b0"], t["b1"])
@@ -1281,7 +1305,7 @@ def _truth_info(out_dir):
 
 
 def lr_analyze(out_dir, tol=0.0, eval_cls=("population|monotone", "population"), uv_model="skew3", n_boot=1000, seed=0,
-               uv_file="lr_uv_recomputed.csv", min_plp=4, uv_weights=("flat", "plp")):
+               uv_file="lr_uv_recomputed.csv", min_plp=4, uv_weights=("flat", "plp"), drop_prod_seeds=True):
     """q per truth x MV model, eval class, conservatism measure (LR_MEASURES)
     and side (path, ben, both): the most lenient q on LR_GRID whose MV
     measure is at most the univariate one ((1 + tol) x, tol 0 by default)
@@ -1300,7 +1324,10 @@ def lr_analyze(out_dir, tol=0.0, eval_cls=("population|monotone", "population"),
     <out_dir>/analysis/; prints eval_cls. uv_file: univariate rows from
     <out_dir>/<uv_file> (lr_uv_recompute's raw bounds at the median prior
     by default; lr_uv_recomputed_band.csv with production's cleaning), replacing any univariate
-    rows of lr_results.csv; None keeps lr_results.csv's."""
+    rows of lr_results.csv; None keeps lr_results.csv's. drop_prod_seeds: in
+    truth-seed runs, leave out the truth seeds whose fit production drops
+    (prior outside (0.001, 0.999); truth_prior_median.json dropped_seeds)."""
+    _require_median_prior(out_dir)  # _truth_info's 'usable' reads prior_eval (the median prior)
     out = Path(out_dir)
     df = pd.read_csv(out / "lr_results.csv")
     if uv_file:
@@ -1309,6 +1336,16 @@ def lr_analyze(out_dir, tol=0.0, eval_cls=("population|monotone", "population"),
     info = _truth_info(out)
     tkey = list(zip(df.gene, df.truth_run, df.truth_arm, df.truth_K))
     df = df[[info.get(k, {}).get("usable", False) for k in tkey]].copy()
+    if drop_prod_seeds and any("truth_seed" in t for t in json.loads((out / "tasks.json").read_text())):
+        # truth-seed run: leave out the truth seeds production drops (truth_prior_median.json dropped_seeds)
+        pm = json.loads((out / "truth_prior_median.json").read_text())
+        if any("dropped_seeds" not in v for v in pm.values()):
+            raise SystemExit(f"{out}: truth_prior_median.json predates dropped_seeds; rerun truth-priors")
+        tid = [f"{g.lower()}__{r}_{a}_K{k}" for g, r, a, k in zip(df.gene, df.truth_run, df.truth_arm, df.truth_K)]
+        drop = np.array([int(sd) in set(pm.get(i, {}).get("dropped_seeds", [])) for i, sd in zip(tid, df.rep)])
+        print(f"truth seeds production drops: {int(drop.sum())} rows of "
+              f"{len({(i, sd) for i, sd, d in zip(tid, df.rep, drop) if d})} truth x seed left out")
+        df = df[~drop].copy()
     met = sorted({c for v in LR_MEASURES.values() for c in v} | set(UNDER.values()) | {"lr_mean_abs", "lr_truth_mean_abs"})
     met = [c for c in met if c in df.columns]
     u = df[(df.method == "univariate") & (df.uv_model == uv_model)].copy()
@@ -1596,7 +1633,59 @@ def sel_ks(K, neighbour=False):
     return [K, K + 1 if K < SEL_K_RANGE[1] else K - 1]
 
 
-def sel_tasks_for(genes, reps, B, settings, pools, truths="tier1", neighbour_k=False):
+@lru_cache(maxsize=None)
+def _real_row_priors(gene, tr):
+    """{seed: production prior of the stored fit on the real population rows} for a
+    LABEL-seq truth model tr = (run, arm, K), as truth_median_priors (NaN if not estimable)."""
+    from src.assay_calibration.multivariate_analysis.mv_calibration import MVCalibrationAnalysis
+    run, arm, K = tr
+    cond = Path(json.loads(PICKS.read_text())["runs"][run]) / arm / "labelseq" / "tau_0.1"
+    res = json.load(gzip.open(cond / "bootstrap_results.json.gz"))[f"{gene.lower()}_labelseq_mv"]
+    m = np.load(MODELS / f"{gene.lower()}.npz", allow_pickle=True)
+    Xg = np.asarray(m["X"], float)[m["sa"][:, [str(x) for x in m["sample_names"]].index("population")].astype(bool)]
+    names = list(load_truth(gene, run, arm, K)["w"])
+    out = {}
+    for sd in truth_seeds_for(gene, tr, "all"):
+        fit = MVCalibrationAnalysis._reconstitute_params(None, res[str(sd)][f"{K}c_unc"]["fit"])
+        w = dict(zip(names, np.asarray(fit["weights"], float)))
+        try:
+            out[sd] = float(P.production_prior(fit["component_params"], w["Pathogenic/Likely Pathogenic"],
+                                               (w["Benign/Likely Benign"] + w["Synonymous"]) / 2, Xg))
+        except Exception:
+            out[sd] = np.nan
+    return out
+
+
+@lru_cache(maxsize=None)
+def _kept_truth_seeds(gene, tr, spec):
+    """truth_seeds_for, without the seeds production drops (its prior on the real
+    population rows outside (0.001, 0.999), as truth_median_priors): an int spec N
+    gives the first N kept seeds, so every truth is a fit production uses (e.g. MET
+    tier-1 standard K4 seeds 0 and 21). LABEL-seq truths only."""
+    seeds = truth_seeds_for(gene, tr, "all")
+    pri = _real_row_priors(gene, tr)
+    n = int(spec) if str(spec).isdigit() else None
+    keep = []
+    for sd in seeds:
+        pr = pri.get(sd, np.nan)
+        if np.isfinite(pr) and 0.001 < pr < 0.999:
+            keep.append(sd)
+        if n is not None and len(keep) == n:
+            break
+    if n is None:
+        allowed = set(truth_seeds_for(gene, tr, spec))
+        keep = [x for x in keep if x in allowed]
+    return keep
+
+
+def sel_tasks_for(genes, reps, B, settings, pools, truths="tier1", neighbour_k=False, truth_seeds=None,
+                  univariate=False, R_uv=4):
+    """Selection-design chunks per truth x rep x part. truth_seeds (opt-in, spec as
+    truth_seeds_for): one replicate per stored truth seed, rep = seed, task key
+    truth_seed (as tasks_for), skipping seeds production drops (_kept_truth_seeds). univariate (opt-in): plus one "uvlr" task per truth x
+    rep x readout, the LR-error univariate reference refit on the same simulated
+    data (lr_runs/ + lr_arrays/, LR_UV_MODELS, R_uv restarts), so q* targets come
+    from the same truths and seeds."""
     import sys
     sys.path.insert(0, str(REPO / "hpc"))
     from build_v2_bundles import LABELSEQ_TIERS_20261202 as T
@@ -1606,30 +1695,43 @@ def sel_tasks_for(genes, reps, B, settings, pools, truths="tier1", neighbour_k=F
         tm = truth_models(g)[: (1 if truths == "tier1" else None)]
         k_grid = int(T[1][g.upper()][1])  # the start x fit grid ran each gene at its tier-1 K
         for tr in tm:
+            rs = _kept_truth_seeds(g, tuple(tr), truth_seeds) if truth_seeds else list(range(reps))
+            ts = (lambda r: {"truth_seed": int(r)}) if truth_seeds else (lambda r: {})
             for K in sel_ks(int(tr[2]), neighbour_k):
                 for s in settings:
                     m = mins[(g.upper(), s)] * COST_SAFETY * K / k_grid  # EM cost ~ linear in K
                     per = int(max(1, min(B, CHUNK_HOURS * 60 // m)))
                     for pool in (pools if s.startswith("aa") else ["model"]):
                         part = sel_part(s, pool, K)
-                        for r in range(reps):
+                        for r in rs:
                             for b0 in range(0, B, per):
                                 b1 = min(B, b0 + per)
                                 out.append(dict(kind="sel", gene=g.upper(), truth=list(tr), rep=r, B=B, part=part,
-                                                b0=b0, b1=b1, est_minutes=round(m * (b1 - b0), 1)))
+                                                b0=b0, b1=b1, est_minutes=round(m * (b1 - b0), 1), **ts(r)))
+            if univariate:
+                for j in cont_cols(load_truth(g, *tr)):
+                    for r in rs:
+                        out.append(dict(kind="uvlr", gene=g.upper(), truth=list(tr), rep=r, B=B, R=R_uv,
+                                        part=f"univariate_r{j}", est_minutes=UVLR_MINUTES, **ts(r)))
     return out
 
 
 def make_sel(out_dir, genes, reps, B, settings=tuple(SEL_SETTINGS), pools=SEL_POOLS, truths="tier1",
-             n_index=50, workers=16, neighbour_k=False):
-    tasks = sel_tasks_for(genes, reps, B, settings, pools, truths, neighbour_k)
+             n_index=50, workers=16, neighbour_k=False, truth_seeds=None, univariate=False, R_uv=4, pool_prior=None):
+    tasks = sel_tasks_for(genes, reps, B, settings, pools, truths, neighbour_k, truth_seeds, univariate, R_uv)
     hours = assign_indices(tasks, n_index, workers)
     out = Path(out_dir)
     (out / "chunks").mkdir(parents=True, exist_ok=True)
-    export_truths(out, genes)
+    export_truths(out, genes, tasks, pool_prior)
+    if truth_seeds:
+        reps = f"truth seeds {truth_seeds} ({len({(t['gene'], tuple(t['truth']), t['rep']) for t in tasks})} truth x seed)"
     (out / "tasks.json").write_text(json.dumps(tasks))
     tot = sum(t["est_minutes"] for t in tasks) / 60
-    print(f"{len(tasks)} selection-design chunks ({len(genes)} genes, truths {truths}, {reps} reps, B {B}, "
+    if univariate and not (out / "truth_prior_median.json").exists():
+        # the uvlr tasks score at the evaluation prior on the cluster: the bundle must carry it (reads tasks.json)
+        truth_median_priors(out)
+    n_uv = sum(t["kind"] == "uvlr" for t in tasks)
+    print(f"{len(tasks) - n_uv} selection-design chunks + {n_uv} univariate tasks ({len(genes)} genes, truths {truths}, {reps} reps, B {B}, "
           f"settings {list(settings)}, pools {list(pools)}, neighbour K {neighbour_k}) -> {out / 'tasks.json'}")
     print(f"estimated {tot:,.0f} CPU-h; {n_index} array indices x {workers} workers; longest slot {hours:.1f} h; "
           f"longest task {max(t['est_minutes'] for t in tasks) / 60:.1f} h")
@@ -1997,7 +2099,7 @@ def sel_score(out_dir, workers=8, uv_curves=SEL_UV_CURVES):
     from joblib import Parallel, delayed
     from analysis.bootstrap_design_sim import fitted_truth_sim as F  # not __main__: workers must import it
     out = Path(out_dir)
-    tasks = json.loads((out / "tasks.json").read_text())
+    tasks = [t for t in json.loads((out / "tasks.json").read_text()) if t.get("kind", "sel") == "sel"]
     loaded = _sel_load(out, tasks)
     items = list(loaded.items())
     tg = _uv_targets(uv_curves) if Path(uv_curves).exists() else {}
@@ -2082,6 +2184,11 @@ if __name__ == "__main__":
     ms_.add_argument("--truths", default="tier1", choices=("tier1", "both"))
     ms_.add_argument("--n-index", type=int, default=50); ms_.add_argument("--workers", type=int, default=16)
     ms_.add_argument("--neighbour-k", action="store_true")
+    ms_.add_argument("--truth-seeds", default=None, help="all | N | a-b: one replicate per stored truth seed")
+    ms_.add_argument("--univariate", action="store_true", help="add the LR-error univariate reference tasks (uvlr)")
+    ms_.add_argument("--uv-R", type=int, default=4)
+    ms_.add_argument("--pool-prior", default=None, choices=("real",),
+                     help="prior-mix truths: unlabelled rows at the seed's real-row production prior")
     ss_ = sp.add_parser("score-sel"); ss_.add_argument("out_dir"); ss_.add_argument("--workers", type=int, default=8)
     ss_.add_argument("--uv-curves", default=str(SEL_UV_CURVES))
     tm = sp.add_parser("truth-priors"); tm.add_argument("out_dir")
@@ -2099,7 +2206,8 @@ if __name__ == "__main__":
         make(a.out_dir, a.genes, a.reps, a.B, a.R, n_index=a.n_index, workers=a.workers, truth_seeds=a.truth_seeds,
              truth_seeds_by_gene=dict(x.split("=", 1) for x in a.truth_seeds_gene))
     elif a.cmd == "make-sel":
-        make_sel(a.out_dir, a.genes, a.reps, a.B, a.settings, a.pools, a.truths, a.n_index, a.workers, a.neighbour_k)
+        make_sel(a.out_dir, a.genes, a.reps, a.B, a.settings, a.pools, a.truths, a.n_index, a.workers, a.neighbour_k,
+                 a.truth_seeds, a.univariate, a.uv_R, a.pool_prior)
     elif a.cmd == "score-sel":
         sel_score(a.out_dir, a.workers, a.uv_curves)
     elif a.cmd == "run":
