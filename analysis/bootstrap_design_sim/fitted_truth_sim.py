@@ -94,7 +94,8 @@ def truth_models(gene):
     """[(run, production arm, K)]: the tier-1 pick, then the first other-arm
     model of tiers 2-3. ExCALIBR-MV data sets ("<name>_mv"): the paper pick."""
     if is_mv(gene):
-        return mv_truth_models(gene)
+        tm = mv_truth_models(gene)
+        return [(f"{r}+{x}", a, k) for r, a, k in tm for x in MV_SIM_STRESS] if MV_SIM_STRESS else tm
     import sys
     sys.path.insert(0, str(REPO / "hpc"))
     from build_v2_bundles import LABELSEQ_TIERS_20261202 as T
@@ -117,8 +118,12 @@ def truth_id(gene, run, arm, K):
 def load_truth(gene, run, arm, K, seed=TRUTH_SEED):
     """The stored fit (reconstituted to data scale), its weight rows by sample
     name, and the real rows (X, sample codes)."""
-    if run == MV_RUN:
-        return load_truth_mv(gene, arm, K, seed)
+    base, st = split_run(run)
+    if base == MV_RUN:
+        t = load_truth_mv(gene, arm, K, seed)
+        return with_stress(t, st) if st else t
+    if st:
+        raise NotImplementedError("stressed truths are MV only")
     from src.assay_calibration.multivariate_analysis.mv_calibration import MVCalibrationAnalysis
     runs = json.loads(PICKS.read_text())["runs"]
     cond = Path(runs[run]) / arm / "labelseq" / "tau_0.1"
@@ -168,6 +173,58 @@ MV_NAME_ALIAS = {"P/LP": P_NAMES[0], "B/LB": P_NAMES[1], "gnomAD": "population"}
 MV_RUN = "mvpick"
 MV_FITS_DIR = Path(os.environ.get("MV_SIM_FITS_DIR", "/data/ross/assay_calibration/multivariate/paper_v2_models/final"))
 MV_PICKS_OVERRIDE = os.environ.get("MV_SIM_PICKS") or None
+
+# Stressed truths (opt-in; Ross 2026-12-19, sensitivity design): the pick's truth plus one generator the
+# fitted model family cannot represent, run as its own truth "mvpick+<stress>" (its own truth id, rows,
+# median prior entry and q*); the fit is still the pick's arm at its K. MV_SIM_STRESS="t10,warp0.5,..."
+# at make time replaces each MV data set's plain truth by these. The truth's LR stays exact:
+#   t<nu>       every component's Gaussian noise is multivariate t (x = mu + Delta |u| + L z / sqrt(g),
+#               g ~ Gamma(nu/2, rate nu/2)); density by quadrature over g on a log grid (T_NODES);
+#   warp<r>     each continuous readout compressed with slope r beyond its population 10th / 90th
+#               percentile (assay floor / ceiling); LR(x) = LR(g^-1(x)), the Jacobian cancels;
+#   ascmod, ascstrong  labelled P/LP and B/LB are the clearer variants: a P/LP draw is kept with
+#               probability Phi((l - l_c) / (s sd)), l its complete-data true log LR+, l_c the c-quantile
+#               and sd the sd of l over P/LP draws; B/LB mirrored (Phi((l_c' - l) / (s sd')), l_c' the
+#               (1 - c)-quantile over B/LB draws). percentile_sim's asc_mod (c 0.5, s 1) and asc_strong
+#               (c 0.7, s 0.25), here on both labelled classes;
+#   noise<eps>  a share eps of the labelled P/LP rows are drawn from the B/LB mixture and vice versa.
+# t and warp apply to every draw; asc and noise only to the labelled P/LP and B/LB rows, so the
+# population, synonymous and unlabelled rows and the held-out eval draws keep the true classes.
+STRESS = {"t10": dict(kind="t", nu=10.0), "t4": dict(kind="t", nu=4.0),
+          "warp0.5": dict(kind="warp", r=0.5), "warp0.2": dict(kind="warp", r=0.2),
+          "ascmod": dict(kind="asc", c=0.5, s=1.0), "ascstrong": dict(kind="asc", c=0.7, s=0.25),
+          "noise0.05": dict(kind="noise", eps=0.05), "noise0.1": dict(kind="noise", eps=0.1)}
+MV_SIM_STRESS = [x for x in os.environ.get("MV_SIM_STRESS", "").split(",") if x]
+T_NODES = 121  # log-grid nodes over the t scale variable
+
+
+def split_run(run):
+    """'mvpick+t4' -> ('mvpick', 't4'); a run without a stress -> (run, '')."""
+    base, _, st = str(run).partition("+")
+    if st and st not in STRESS:
+        raise ValueError(f"unknown stress {st!r} (known: {', '.join(STRESS)})")
+    return base, st
+
+
+def with_stress(t, st):
+    """The plain truth t as stressed truth st: run / id renamed, generator settings in t["stress"]
+    (warp knots and ascertainment thresholds fixed here from large draws of the plain truth)."""
+    if t.get("cat_spec") is not None:
+        raise NotImplementedError(f"{t['id']}: stressed truths with a categorical readout")
+    cfg = dict(STRESS[st], name=st)
+    run = f"{t['run']}+{st}"
+    t = dict(t, run=run, id=truth_id(t["gene"], run, t["arm"], t["K"]))
+    rng = np.random.default_rng(7)
+    if cfg["kind"] == "warp":
+        Xg = sample_mixture(rng, t["params"], t["w"]["population"], 20000)
+        cfg["knots"] = [[float(np.percentile(Xg[:, j], 10)), float(np.percentile(Xg[:, j], 90))] for j in range(t["D"])]
+    if cfg["kind"] == "asc":
+        lP = truth_log_lr(t, sample_mixture(rng, t["params"], t["w"][P_NAMES[0]], 20000))
+        lB = truth_log_lr(t, sample_mixture(rng, t["params"], t["w"][P_NAMES[1]], 20000))
+        cfg.update(l_c=float(np.quantile(lP, cfg["c"])), sd=float(np.std(lP)),
+                   l_cb=float(np.quantile(lB, 1 - cfg["c"])), sd_b=float(np.std(lB)))
+    t["stress"] = cfg
+    return t
 
 
 def is_mv(gene):
@@ -327,7 +384,7 @@ def load_truth_mv(ds, arm, K, seed=TRUTH_SEED):
     return t
 
 
-def sample_mixture(rng, params, w, n):
+def sample_mixture(rng, params, w, n, nu=None):
     """n complete draws from the mixture with weights w over the CFUSN
     components params[k] = (mu, Delta, Gamma): x = mu + Delta |u| + L z.
     With a categorical block (categorical.MixtureParams) the continuous draw
@@ -346,8 +403,78 @@ def sample_mixture(rng, params, w, n):
         De = De.reshape(D, -1)
         u = np.abs(rng.standard_normal((len(i), De.shape[1])))
         z = rng.standard_normal((len(i), D)) @ np.linalg.cholesky(Ga + 1e-12 * np.eye(D)).T
+        if nu:  # stressed truth t<nu>: multivariate-t noise (extra draws only then)
+            z = z / np.sqrt(rng.gamma(nu / 2, 2 / nu, size=len(i)))[:, None]
         X[i] = mu + u @ De.T + z
     return X
+
+
+def _warp(t, X, inverse=False):
+    """Stressed truth warp<r>: each readout compressed with slope r beyond its knots (inverse: undo)."""
+    st = t.get("stress") or {}
+    if st.get("kind") != "warp":
+        return X
+    X = np.array(X, float, copy=True)
+    r = st["r"] if not inverse else 1 / st["r"]
+    for j, (lo, hi) in enumerate(st["knots"]):
+        x = X[:, j]
+        X[:, j] = np.where(x > hi, hi + r * (x - hi), np.where(x < lo, lo + r * (x - lo), x))
+    return X
+
+
+def _draw(rng, t, w, n):
+    """n draws from the truth's mixture w with the stress's t / warp generator (plain: sample_mixture)."""
+    st = t.get("stress") or {}
+    X = sample_mixture(rng, t["params"], w, n, nu=st.get("nu") if st.get("kind") == "t" else None)
+    return _warp(t, X)
+
+
+def _draw_labelled(rng, t, c, n, wts):
+    """Stressed truth asc* / noise*: n labelled rows of class c (0 P/LP, 1 B/LB)."""
+    from scipy.stats import norm
+    st = t["stress"]
+    if st["kind"] == "noise":
+        m = int(rng.binomial(n, st["eps"]))
+        X = np.vstack([_draw(rng, t, wts[c], n - m), _draw(rng, t, wts[1 - c], m)])
+        return X[rng.permutation(n)]
+    out, got = [], 0
+    for _ in range(1000):
+        Xc = _draw(rng, t, wts[c], 4 * n)
+        l = truth_log_lr(t, Xc)
+        z = (l - st["l_c"]) / (st["s"] * st["sd"]) if c == 0 else (st["l_cb"] - l) / (st["s"] * st["sd_b"])
+        keep = rng.random(len(Xc)) < norm.cdf(z)
+        out.append(Xc[keep])
+        got += int(keep.sum())
+        if got >= n:
+            return np.vstack(out)[:n]
+    raise RuntimeError(f"{t['id']}: ascertainment acceptance too low")
+
+
+def _log_mix_t(params, w, X, nu):
+    """Log mixture density with multivariate-t noise: the CFUSN mixture with Gamma / g, averaged over
+    g ~ Gamma(nu/2, rate nu/2) on a log grid (trapezoid in log g, weights normalised)."""
+    from scipy.special import logsumexp
+    from scipy.stats import gamma
+    a = nu / 2
+    lo, hi = gamma.ppf([1e-12, 1 - 1e-12], a, scale=1 / a)
+    lg = np.linspace(np.log(lo), np.log(hi), T_NODES)
+    lw = gamma.logpdf(np.exp(lg), a, scale=1 / a) + lg
+    lw[[0, -1]] += np.log(0.5)
+    lw -= logsumexp(lw)
+    vals = []
+    for g in np.exp(lg):
+        pg = [tuple([c[0], c[1], np.asarray(c[2], float) / g] + list(c[3:])) for c in params]
+        vals.append(P._log_mix(pg, w, X))
+    return logsumexp(np.stack(vals) + lw[:, None], axis=0)
+
+
+def _truth_log_mix(t, w, X):
+    """The truth's log density of mixture w (stress-aware; plain truths: percentile_sim._log_mix)."""
+    st = t.get("stress") or {}
+    X = _warp(t, X, inverse=True)
+    if st.get("kind") == "t":
+        return _log_mix_t(t["params"], w, X, st["nu"])
+    return P._log_mix(t["params"], w, X)
 
 
 def _sample_mixture_cat(rng, params, w, n, spec):
@@ -378,7 +505,8 @@ def truth_log_lr(t, X):
     out = np.full(len(X), np.nan)
     ok = ~np.isnan(X).all(axis=1)
     if ok.any():
-        out[ok] = P._log_lr(t["params"], t["wP"], t["wB"], X[ok])
+        out[ok] = (P._log_lr(t["params"], t["wP"], t["wB"], X[ok]) if not t.get("stress")
+                   else _truth_log_mix(t, t["wP"], X[ok]) - _truth_log_mix(t, t["wB"], X[ok]))
     return out
 
 
@@ -404,15 +532,16 @@ def make_data(t, rep):
     code, Xr = t["code"], t["X"]
     wts = {0: t["w"][P_NAMES[0]], 1: t["w"][P_NAMES[1]], 2: t["w"]["population"], 3: t["w"].get("Synonymous"),
            4: t["w_unlabelled"]}  # no synonymous sample (MV predictor models): no code-3 rows either
+    lab_stress = (t.get("stress") or {}).get("kind") in ("asc", "noise")
     X = np.empty_like(Xr)
     for c in range(5):
         i = np.flatnonzero(code == c)
         if len(i):
-            X[i] = sample_mixture(rng, t["params"], wts[c], len(i))
+            X[i] = _draw_labelled(rng, t, c, len(i), wts) if (lab_stress and c in (0, 1)) else _draw(rng, t, wts[c], len(i))
     X[np.isnan(Xr)] = np.nan
     ev = {}
     for cls, c in (("P/LP", 0), ("B/LB", 1), ("population", 2)):
-        E = sample_mixture(rng, t["params"], wts[c], N_EVAL)
+        E = _draw(rng, t, wts[c], N_EVAL)
         rows = np.flatnonzero(code == c)
         E[np.isnan(Xr[rng.choice(rows, N_EVAL)])] = np.nan
         ev[cls] = E
@@ -449,7 +578,7 @@ def monotone_ok(t, Xe, cls, q_support=0.1):
     over the draw's observed readouts of (x - midpoint) (mean_P - mean_B) /
     sd_B^2 (eval-class means). Unsupported draws whose evidence agrees with
     their side (extrapolation in the monotone direction) are kept."""
-    lp, lb = P._log_mix(t["params"], t["wP"], Xe), P._log_mix(t["params"], t["wB"], Xe)
+    lp, lb = _truth_log_mix(t, t["wP"], Xe), _truth_log_mix(t, t["wB"], Xe)
     uns = (lp < np.nanpercentile(lp[cls == "P/LP"], q_support)) & (lb < np.nanpercentile(lb[cls == "B/LB"], q_support))
     Xc = Xe[:, cont_cols(t)]  # categorical codes are nominal: no side
     mP, mB = np.nanmean(Xc[cls == "P/LP"], 0), np.nanmean(Xc[cls == "B/LB"], 0)
@@ -620,17 +749,22 @@ def boot_minutes(gene, part):
     raise RuntimeError(f"{gene} {part}: no stored restart_stats to estimate cost")
 
 
-def tasks_for(genes, reps, B, R, restarts="production", truth_seeds=None, truth_seeds_by_gene=None):
+def tasks_for(genes, reps, B, R, restarts="production", truth_seeds=None, truth_seeds_by_gene=None, uv_kind="uv",
+              kept_seeds=False):
     """truth_seeds (spec for truth_seeds_for): one replicate per stored seed of
     each truth model, rep = seed, task key truth_seed; else reps 0..reps-1 at
     TRUTH_SEED. truth_seeds_by_gene: {gene: spec} overriding truth_seeds per
-    gene (e.g. fewer seeds for the costliest data sets)."""
+    gene (e.g. fewer seeds for the costliest data sets). uv_kind "uvlr"
+    (opt-in, 2026-12-20): the univariate parts are the LR-error reference
+    (_lr_one on the cluster: lr_runs/ + lr_arrays/, what lr-analyze compares
+    with) instead of percentile_sim's univariate rows. kept_seeds (opt-in, MV
+    truths): skip the stored seeds production drops before applying the spec."""
     out = []
     by = {str(k).upper(): v for k, v in (truth_seeds_by_gene or {}).items()}
     for g in genes:
         tm, parts = parts_for(g)
         spec = by.get(g.upper(), truth_seeds)
-        rs = {tuple(tr): (truth_seeds_for(g, tuple(tr), spec) if spec else list(range(reps)))
+        rs = {tuple(tr): (truth_seeds_for(g, tuple(tr), spec, kept=kept_seeds) if spec else list(range(reps)))
               for tr in tm}
         ts = (lambda r: {"truth_seed": int(r)}) if truth_seeds else (lambda r: {})
         for p in parts:
@@ -648,8 +782,8 @@ def tasks_for(genes, reps, B, R, restarts="production", truth_seeds=None, truth_
             for r in rs[tuple(tr)]:
                 for p in parts:
                     if p.startswith("univariate"):
-                        out.append(dict(kind="uv", gene=g.upper(), truth=list(tr), rep=r, B=B, R=R, part=p,
-                                        est_minutes=UV_MINUTES, **ts(r)))
+                        out.append(dict(kind=uv_kind, gene=g.upper(), truth=list(tr), rep=r, B=B, R=R, part=p,
+                                        est_minutes=UVLR_MINUTES if uv_kind == "uvlr" else UV_MINUTES, **ts(r)))
     return out
 
 
@@ -713,11 +847,12 @@ def task_truth(out_dir, t):
     return get_truth(str(out_dir), t["gene"], *t["truth"], seed=str(t.get("truth_seed", TRUTH_SEED)))
 
 
-def truth_seeds_for(gene, tr, spec):
+def truth_seeds_for(gene, tr, spec, kept=False):
     """Stored bootstrap seeds of truth model tr = (run, arm, K) with a fit at its
-    config, sorted; spec "all", an int N (the first N) or "a-b" (inclusive)."""
+    config, sorted; spec "all", an int N (the first N) or "a-b" (inclusive).
+    kept (MV truths): only seeds production keeps (_mv_seed_priors)."""
     run, arm, K = tr
-    if run == MV_RUN:
+    if split_run(run)[0] == MV_RUN:
         m = _mv_record(gene)
         boots = _mv_results(m["fit_json"])[m["dataset_key"]]
         cfg = m["config"]
@@ -728,6 +863,12 @@ def truth_seeds_for(gene, tr, spec):
         cfg = f"{K}c_unc"
     seeds = sorted(int(b) for b, c in boots.items() if (c or {}).get(cfg) is not None
                    and (c[cfg].get("fit") or c[cfg]).get("weights") is not None)
+    if kept:
+        if split_run(run)[0] != MV_RUN:
+            raise NotImplementedError("kept seeds: MV truths only (LABEL-seq: _kept_truth_seeds)")
+        sds, pri = _mv_seed_priors(load_truth(gene, run, arm, K))
+        ok = {x for x, p_ in zip(sds, pri) if np.isfinite(p_) and 0.001 < p_ < 0.999}
+        seeds = [x for x in seeds if x in ok]
     spec = str(spec)
     if spec == "all":
         return seeds
@@ -760,6 +901,33 @@ def get_truth(out_dir, gene, run, arm, K, seed=TRUTH_SEED):
     return t
 
 
+def _mv_seed_priors(t0):
+    """(seeds, production priors) of every stored bootstrap fit of an MV truth model, on the paper
+    scoreset's population rows (production's estimator; NaN when it fails)."""
+    from src.assay_calibration.multivariate_analysis.mv_calibration import MVCalibrationAnalysis
+    key = (t0.get("fit_json"), t0["dataset_key"], t0["config"])
+    if key in _SEED_PRIORS:
+        return _SEED_PRIORS[key]
+    Xg, pri, sds = t0["X"][t0["pop_rows"]], [], []
+    for s, e in _mv_results(t0.get("fit_json"))[t0["dataset_key"]].items():
+        e = e.get(t0["config"])
+        if not e or "fit" not in e:
+            continue
+        fit = MVCalibrationAnalysis._reconstitute_params(None, e["fit"])
+        wP, wB = P.class_weights(np.asarray(fit["weights"], float), list(t0["w"]))
+        try:
+            p_ = P.production_prior(fit["component_params"], wP, wB, Xg)
+        except Exception:
+            p_ = np.nan
+        pri.append(p_)
+        sds.append(int(s))
+    _SEED_PRIORS[key] = (sds, np.asarray(pri, float))
+    return _SEED_PRIORS[key]
+
+
+_SEED_PRIORS = {}
+
+
 def truth_median_priors(out_dir):
     """Each truth model's production median prior: per stored bootstrap fit,
     the production estimator on the real gnomAD rows (all rows of the
@@ -771,29 +939,23 @@ def truth_median_priors(out_dir):
     truths = sorted({(t["gene"], *t["truth"]) for t in json.loads((out / "tasks.json").read_text())})
     runs = json.loads(PICKS.read_text())["runs"]
     res, cache = {}, {}
+    base_res = {}
     for gene, run, arm, K in truths:
         t0 = load_truth(gene, run, arm, K)
-        if run == MV_RUN:  # every stored bootstrap fit of the pick, on the paper scoreset's population rows
-            Xg, pri, sds = t0["X"][t0["pop_rows"]], [], []
-            for s, e in _mv_results(t0.get("fit_json"))[t0["dataset_key"]].items():
-                e = e.get(t0["config"])
-                if not e or "fit" not in e:
-                    continue
-                fit = MVCalibrationAnalysis._reconstitute_params(None, e["fit"])
-                wP, wB = P.class_weights(np.asarray(fit["weights"], float), list(t0["w"]))
-                try:
-                    p_ = P.production_prior(fit["component_params"], wP, wB, Xg)
-                except Exception:
-                    p_ = np.nan
-                pri.append(p_)
-                sds.append(int(s))
-            pri = np.asarray(pri, float)
+        bid = truth_id(gene, split_run(run)[0], arm, K)
+        if bid in base_res:  # a stressed truth: the plain truth model's fits, priors and dropped seeds
+            res[t0["id"]] = dict(base_res[bid])
+            print(t0["id"], "as", bid, flush=True)
+            continue
+        if split_run(run)[0] == MV_RUN:  # every stored bootstrap fit of the pick, on the paper scoreset's population rows
+            sds, pri = _mv_seed_priors(t0)
             ok = np.isfinite(pri) & (pri > 0.001) & (pri < 0.999)
             # dropped_seeds: stored fits production drops (prior outside (0.001, 0.999) or not estimable);
             # lr_analyze leaves those truth seeds out of truth-seed runs (2026-12-19)
             res[t0["id"]] = dict(median_prior=float(np.median(pri[ok])), n_fits=int(ok.sum()),
                                  n_dropped=int((~ok).sum()), seed0_prior=float(t0["prior"]),
                                  dropped_seeds=sorted(int(x) for x, k in zip(sds, ok) if not k))
+            base_res[bid] = res[t0["id"]]
             print(t0["id"], res[t0["id"]], flush=True)
             continue
         cond = Path(runs[run]) / arm / "labelseq" / "tau_0.1"
@@ -863,10 +1025,10 @@ def _run_one(out_dir, t):
 
 
 def make(out_dir, genes, reps, B, R, restarts="production", n_index=50, workers=16, truth_seeds=None,
-         truth_seeds_by_gene=None):
+         truth_seeds_by_gene=None, uv_kind="uv", kept_seeds=False):
     if truth_seeds_by_gene and not truth_seeds:
         raise SystemExit("--truth-seeds-gene needs --truth-seeds (the spec for the other genes)")
-    tasks = tasks_for(genes, reps, B, R, restarts, truth_seeds, truth_seeds_by_gene)
+    tasks = tasks_for(genes, reps, B, R, restarts, truth_seeds, truth_seeds_by_gene, uv_kind, kept_seeds)
     hours = assign_indices(tasks, n_index, workers)
     out = Path(out_dir)
     (out / "runs").mkdir(parents=True, exist_ok=True)
@@ -874,6 +1036,9 @@ def make(out_dir, genes, reps, B, R, restarts="production", n_index=50, workers=
     if truth_seeds:
         reps = f"truth seeds {truth_seeds} ({len({(t['gene'], t['rep']) for t in tasks})} truth x seed)"
     (out / "tasks.json").write_text(json.dumps(tasks))
+    if uv_kind == "uvlr" and not (out / "truth_prior_median.json").exists():
+        # uvlr tasks score at the evaluation (median) prior on the cluster: the bundle carries it
+        truth_median_priors(out)
     tot = sum(t["est_minutes"] for t in tasks) / 60
     n_mv = sum(t["kind"] == "mv" for t in tasks)
     print(f"{len(tasks)} tasks ({n_mv} MV chunks, {len(tasks) - n_mv} univariate; {len(genes)} genes, {reps} reps, "
@@ -2170,6 +2335,9 @@ if __name__ == "__main__":
     m.add_argument("--workers", type=int, default=16)
     m.add_argument("--truth-seeds", default=None, help="all | N | a-b: one replicate per stored truth seed")
     m.add_argument("--truth-seeds-gene", nargs="*", default=[], help="GENE=SPEC overrides of --truth-seeds")
+    m.add_argument("--uv-kind", default="uv", choices=("uv", "uvlr"),
+                   help="uvlr: the univariate LR-error reference on the cluster (what lr-analyze uses)")
+    m.add_argument("--kept-seeds", action="store_true", help="MV truths: skip seeds production drops")
     r = sp.add_parser("run"); r.add_argument("out_dir"); r.add_argument("--index", type=int, required=True)
     r.add_argument("--per-index", type=int, default=None); r.add_argument("--workers", type=int, default=1)
     sc = sp.add_parser("score"); sc.add_argument("out_dir")
@@ -2204,7 +2372,8 @@ if __name__ == "__main__":
         pilot(a.out_dir, a.genes, a.B, a.R, a.workers)
     elif a.cmd == "make":
         make(a.out_dir, a.genes, a.reps, a.B, a.R, n_index=a.n_index, workers=a.workers, truth_seeds=a.truth_seeds,
-             truth_seeds_by_gene=dict(x.split("=", 1) for x in a.truth_seeds_gene))
+             truth_seeds_by_gene=dict(x.split("=", 1) for x in a.truth_seeds_gene), uv_kind=a.uv_kind,
+             kept_seeds=a.kept_seeds)
     elif a.cmd == "make-sel":
         make_sel(a.out_dir, a.genes, a.reps, a.B, a.settings, a.pools, a.truths, a.n_index, a.workers, a.neighbour_k,
                  a.truth_seeds, a.univariate, a.uv_R, a.pool_prior)
