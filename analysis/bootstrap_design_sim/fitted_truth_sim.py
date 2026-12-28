@@ -1007,9 +1007,17 @@ def _run_one(out_dir, t):
             return
         tr = task_truth(out, t)
         if t.get("kind") == "sel":  # selection design (opt-in): every restart kept
-            z = run_sel_chunk(tr, t["rep"], t["part"], t["b0"], t["b1"])
+            ckpt = None
+            if sel_parse(t["part"])[0] in SEL_GREEDY:  # long chunks: resume after a wall-limit kill
+                (out / "ckpt").mkdir(exist_ok=True)
+                ckpt = out / "ckpt" / f"{tid}.npz"
+            z = run_sel_chunk(tr, t["rep"], t["part"], t["b0"], t["b1"], ckpt=ckpt)
             tmp = f.with_name(f.stem + ".tmp.npz")
             np.savez_compressed(tmp, **z)
+            if ckpt is not None:
+                os.replace(tmp, f)
+                ckpt.unlink(missing_ok=True)
+                return
         elif t.get("kind") == "mv":
             z = run_mv_chunk(tr, t["rep"], t["part"], t["b0"], t["b1"], t.get("restarts", "production"))
             tmp = f.with_name(f.stem + ".tmp.npz")
@@ -1650,6 +1658,25 @@ SEL_GRID_ARM = {"none_km": "kmeans_standard", "none_st": "staged_standard_e", "a
                 "aa_st": "standard_allassayed_e", "aa_tl": "standard_allassayed_tail"}
 SEL_GRID = Path("/data/ross/assay_calibration/labelseq/model_dev/start_grid_121026")  # cost estimates only
 SEL_NAMES = P.NAMES + ["all_assayed"]
+# Opt-in greedy-restart settings (Ross 2026-12-23: the q* sim matches the restarts production uses; the Dec run
+# fits tier-1 models with full greedy restarts). <setting>g = <setting> with generate_fit_jobs(greedy_restarts=True)
+# and the runner's sign-pattern search replayed in run_sel_chunk. Not in SEL_SETTINGS, so default builds are unchanged.
+SEL_GREEDY = {"none_kmg": "none_km", "aa_kmg": "aa_km", "aa_stg": "aa_st", "aa_tlg": "aa_tl"}
+# cost per bootstrap vs the 3-restart setting, by K: the all-seeds bundle's recorded seconds per restart (55,000
+# bootstraps, 2026-12-26) with the q1 fit run 1 + K times and the q2 fit 1 + 2K times
+SEL_GREEDY_COST = {3: 6.9, 4: 8.8, 5: 10.8, 6: 12.8}
+SEL_CKPT_SECONDS = 120  # greedy chunks: least time between checkpoint writes
+
+
+def sel_base(setting):
+    """The 3-restart setting a (greedy) setting fits with."""
+    return SEL_GREEDY.get(setting, setting)
+
+
+def _greedy_R(K, q=2):
+    """Restarts per bootstrap under greedy restarts (fit.generate_fit_jobs): the Gaussian, q1 and q2 seeds plus
+    each sign-searching mode's slots, min(q_mode * K, n_patterns - 1) with n_patterns = min((2 ** q_mode) ** K, 100)."""
+    return 3 + sum(min(qq * K, min((2 ** qq) ** K, 100) - 1) for qq in (1, q))
 
 
 def sel_part(setting, pool, K):
@@ -1688,7 +1715,7 @@ def _sample_ll(params, W, Xv, Sv):
     return tot, med, n, (float(np.median(np.concatenate(lab))) if lab else np.nan)
 
 
-def run_sel_chunk(t, rep, part, b0, b1):
+def run_sel_chunk(t, rep, part, b0, b1, ckpt=None):
     """Bootstraps b0..b1-1 of one selection-design part: per bootstrap and
     restart, log LR+ on the eval draws (float32), the production prior, the
     stored all-rows val_ll, held-out log density summed per sample (columns
@@ -1697,8 +1724,11 @@ def run_sel_chunk(t, rep, part, b0, b1):
     fit's P/LP and benign mixtures (an oracle diagnostic, not a criterion).
     Also the log LR+ of every simulated control (P/LP and B/LB training rows,
     in data order; ctrl_cls 0 / 1) per restart and whether it was out of bag,
-    for selection rules on the dataset's own evidence (sel_mes_rules)."""
-    from src.assay_calibration.fit_utils.fit import Fit
+    for selection rules on the dataset's own evidence (sel_mes_rules).
+    ckpt (opt-in, greedy settings): a file holding the finished restarts, so a
+    chunk killed at the wall limit resumes (the sign search is replayed from the
+    stored val_ll, so it takes the same path); removed by the caller."""
+    from src.assay_calibration.fit_utils.fit import Fit, next_greedy_lambda
     from src.assay_calibration.multivariate_analysis.mv_calibration import MVCalibrationAnalysis
     warnings.filterwarnings("ignore")
     setting, pool, K = sel_parse(part)
@@ -1706,7 +1736,9 @@ def run_sel_chunk(t, rep, part, b0, b1):
     Xe = np.vstack(list(data["eval"].values()))
     ecls = np.concatenate([np.full(len(v), k) for k, v in data["eval"].items()])
     ms = P.build_ms(data, "staged" if setting.startswith("aa") else "standard")
-    kw = dict(SEL_SETTINGS[setting])
+    greedy = setting in SEL_GREEDY
+    kw = dict(SEL_SETTINGS[sel_base(setting)])
+    gkw = {"greedy_restarts": True} if greedy else {}
     sp = P.share_proportions(ms, P.TAU, include_pool=pool in SEL_TAU_POOL_INCLUDE)
     if sp is not None:
         kw.update(sample_proportions=sp, anchor_weight_scale=True)
@@ -1714,7 +1746,7 @@ def run_sel_chunk(t, rep, part, b0, b1):
     names = ms.sample_names
     col = {nm: names.index(nm) for nm in SEL_NAMES if nm in names}
     Xg = ms.scores[ms.sample_assignments[:, col[P.NAMES[2]]]]
-    nb, R, S = b1 - b0, P.N_FITS, len(SEL_NAMES)
+    nb, R, S = b1 - b0, (_greedy_R(K) if greedy else P.N_FITS), len(SEL_NAMES)
     # the simulated controls (P/LP, B/LB training rows): log LR+ per restart and their out-of-bag mask, for
     # selection rules on the dataset's own evidence (2:1 MES in-sample / OOB; Ross 2026-12-13)
     ctrl = np.flatnonzero(data["sample"] < 2)
@@ -1730,42 +1762,98 @@ def run_sel_chunk(t, rep, part, b0, b1):
     ll_labmed = np.full((nb, R), np.nan)
     oracle = np.full((nb, R, 2), np.nan)
     plp_ben = np.full((nb, R), np.nan)
+    done, saved = np.zeros((nb, R), bool), [time.time()]
+    state = dict(L=L, Lc=Lc, ctrl_oob=ctrl_oob, prior=prior, val_all=val_all, sec=sec, ll_sum=ll_sum, ll_med=ll_med,
+                 ll_n=ll_n, ll_labmed=ll_labmed, oracle=oracle, plp_ben=plp_ben, done=done)
+    if ckpt is not None and Path(ckpt).exists():
+        try:
+            with np.load(ckpt) as z:
+                old = {k: z[k] for k in state}
+        except Exception:  # unreadable: start again
+            old = None
+        if old is not None and all(old[k].shape == v.shape for k, v in state.items()):
+            for k, v in state.items():
+                v[...] = old[k]
+
+    def _one(i, j, job):
+        """_fit_one, skipping restarts the checkpoint holds and checkpointing the new ones."""
+        if done[i, j]:
+            return float(val_all[i, j]) if np.isfinite(val_all[i, j]) else -np.inf
+        v = _fit_one(i, j, job)
+        done[i, j] = True
+        if ckpt is not None and time.time() - saved[0] >= SEL_CKPT_SECONDS:
+            tmp = Path(ckpt).with_suffix(".tmp")
+            with open(tmp, "wb") as fh:
+                np.savez(fh, **state)
+            os.replace(tmp, ckpt)
+            saved[0] = time.time()
+        return v
+
+    def _fit_one(i, j, job):
+        """Run one restart and store it at [i, j]; returns its held-out val_ll (-inf if it failed)."""
+        ts = time.time()
+        r = Fit.execute_fit_job(job)
+        sec[i, j] = time.time() - ts
+        if r is None or not np.isfinite(r.get("val_ll", -np.inf) if r.get("val_ll") is not None else -np.inf):
+            return -np.inf
+        val_all[i, j] = r["val_ll"]
+        fit = MVCalibrationAnalysis._reconstitute_params(None, r["fit"])
+        W = np.asarray(fit["weights"], float)
+        wP, wB = P.class_weights(W, ms.sample_names)
+        # held-out rows on the data scale (the job's observations are standardized per fit, so their
+        # log densities differ by a Jacobian that depends on the fit's rows: not comparable between
+        # all-assayed and none); equals the fitter's val_ll minus that Jacobian (checked, SOS1)
+        vi, Sv = job.get("val_variant_indices"), job.get("val_sample_assignments")
+        if vi is not None and Sv is not None and len(vi):
+            tot, med, n, labmed = _sample_ll(fit["component_params"], W, ms.scores[np.asarray(vi, int)],
+                                             np.asarray(Sv, bool))
+            for nm, c in col.items():
+                if c < len(tot):
+                    k = SEL_NAMES.index(nm)
+                    ll_sum[i, j, k], ll_med[i, j, k], ll_n[i, j, k] = tot[c], med[c], n[c]
+            ll_labmed[i, j] = labmed
+            ctrl_oob[i, j] = np.isin(ctrl_ms, np.asarray(vi, int))
+        L[i, j] = P._log_lr(fit["component_params"], wP, wB, Xe)
+        Lc[i, j] = P._log_lr(fit["component_params"], wP, wB, Xc)
+        oracle[i, j] = [P._log_mix(fit["component_params"], wP, Xe[ecls == "P/LP"]).mean(),
+                        P._log_mix(fit["component_params"], wB, Xe[ecls == "B/LB"]).mean()]
+        plp_ben[i, j] = wP[wB > wP].sum()
+        try:
+            prior[i, j] = P.production_prior(fit["component_params"], wP, wB, Xg)
+        except Exception:
+            pass
+        return float(r["val_ll"])
+
     for i, b in enumerate(range(b0, b1)):
-        jobs = Fit(ms).generate_fit_jobs([K], bootstrap_seed=b, master_seed=0, num_fits=R, latent_q=2,
+        jobs = Fit(ms).generate_fit_jobs([K], bootstrap_seed=b, master_seed=0, num_fits=P.N_FITS, latent_q=2,
                                          check_monotonic=False, min_overlap_rows=1, verbose_overlap=False,
-                                         em_accelerator="squarem", **kw)
-        for j, job in enumerate(jobs[:R]):
-            ts = time.time()
-            r = Fit.execute_fit_job(job)
-            sec[i, j] = time.time() - ts
-            if r is None or not np.isfinite(r.get("val_ll", -np.inf) if r.get("val_ll") is not None else -np.inf):
+                                         em_accelerator="squarem", **gkw, **kw)
+        if not greedy:
+            for j, job in enumerate(jobs[:R]):
+                _one(i, j, job)
+            continue
+        # greedy restarts (opt-in): hpc/run_array_task.GreedyUnit replayed sequentially. Each q1/q2 seed starts a
+        # sign-pattern search: flip one more (component, direction) sign relative to the best pattern so far and
+        # keep it only if held-out val_ll improves. Candidates take fit_idx from a per-mode block starting at 3
+        # (in job order) and the runner's per-candidate fit_seed, so each fit is the runner's.
+        j, blk = 0, 3
+        for job in jobs:
+            best, j = _one(i, j, job), j + 1
+            gm = job.get("greedy_meta") or {}
+            if not gm.get("n_slots"):
                 continue
-            val_all[i, j] = r["val_ll"]
-            fit = MVCalibrationAnalysis._reconstitute_params(None, r["fit"])
-            W = np.asarray(fit["weights"], float)
-            wP, wB = P.class_weights(W, ms.sample_names)
-            # held-out rows on the data scale (the job's observations are standardized per fit, so their
-            # log densities differ by a Jacobian that depends on the fit's rows: not comparable between
-            # all-assayed and none); equals the fitter's val_ll minus that Jacobian (checked, SOS1)
-            vi, Sv = job.get("val_variant_indices"), job.get("val_sample_assignments")
-            if vi is not None and Sv is not None and len(vi):
-                tot, med, n, labmed = _sample_ll(fit["component_params"], W, ms.scores[np.asarray(vi, int)],
-                                                 np.asarray(Sv, bool))
-                for nm, c in col.items():
-                    if c < len(tot):
-                        k = SEL_NAMES.index(nm)
-                        ll_sum[i, j, k], ll_med[i, j, k], ll_n[i, j, k] = tot[c], med[c], n[c]
-                ll_labmed[i, j] = labmed
-                ctrl_oob[i, j] = np.isin(ctrl_ms, np.asarray(vi, int))
-            L[i, j] = P._log_lr(fit["component_params"], wP, wB, Xe)
-            Lc[i, j] = P._log_lr(fit["component_params"], wP, wB, Xc)
-            oracle[i, j] = [P._log_mix(fit["component_params"], wP, Xe[ecls == "P/LP"]).mean(),
-                            P._log_mix(fit["component_params"], wB, Xe[ecls == "B/LB"]).mean()]
-            plp_ben[i, j] = wP[wB > wP].sum()
-            try:
-                prior[i, j] = P.production_prior(fit["component_params"], wP, wB, Xg)
-            except Exception:
-                pass
+            cur, fidx = 0, blk
+            blk += gm["n_slots"]
+            for slot in range(gm["n_slots"]):
+                cand = next_greedy_lambda(cur, slot, gm["n_patterns"])
+                if cand is None:
+                    continue
+                jb = dict(job, fit_idx=fidx, kwargs=dict(job["kwargs"], lambdaIndex=cand))
+                jb["kwargs"]["fit_seed"] = ((job["kwargs"].get("fit_seed") or 0) + fidx * 2654435761) % (2 ** 31 - 1)
+                fidx += 1
+                v, j = _one(i, j, jb), j + 1
+                if v > best:
+                    best, cur = v, cand
     return dict(boots=np.arange(b0, b1), L=L, prior=prior, val_all=val_all, ll_sum=ll_sum, ll_med=ll_med, ll_n=ll_n,
                 ll_labmed=ll_labmed,
                 oracle=oracle, plp_ben=plp_ben, seconds=sec, samples=np.array(SEL_NAMES),
@@ -1844,13 +1932,14 @@ def _kept_truth_seeds(gene, tr, spec):
 
 
 def sel_tasks_for(genes, reps, B, settings, pools, truths="tier1", neighbour_k=False, truth_seeds=None,
-                  univariate=False, R_uv=4):
+                  univariate=False, R_uv=4, own_family=False):
     """Selection-design chunks per truth x rep x part. truth_seeds (opt-in, spec as
     truth_seeds_for): one replicate per stored truth seed, rep = seed, task key
     truth_seed (as tasks_for), skipping seeds production drops (_kept_truth_seeds). univariate (opt-in): plus one "uvlr" task per truth x
     rep x readout, the LR-error univariate reference refit on the same simulated
     data (lr_runs/ + lr_arrays/, LR_UV_MODELS, R_uv restarts), so q* targets come
-    from the same truths and seeds."""
+    from the same truths and seeds. own_family (opt-in): per truth only the settings of its own family
+    (all-assayed settings for all-assayed truths, the others for standard truths)."""
     import sys
     sys.path.insert(0, str(REPO / "hpc"))
     from build_v2_bundles import LABELSEQ_TIERS_20261202 as T
@@ -1864,7 +1953,10 @@ def sel_tasks_for(genes, reps, B, settings, pools, truths="tier1", neighbour_k=F
             ts = (lambda r: {"truth_seed": int(r)}) if truth_seeds else (lambda r: {})
             for K in sel_ks(int(tr[2]), neighbour_k):
                 for s in settings:
-                    m = mins[(g.upper(), s)] * COST_SAFETY * K / k_grid  # EM cost ~ linear in K
+                    if own_family and s.startswith("aa") != ("allassayed" in tr[1]):
+                        continue
+                    m = mins[(g.upper(), sel_base(s))] * COST_SAFETY * K / k_grid  # EM cost ~ linear in K
+                    m *= SEL_GREEDY_COST[K] if s in SEL_GREEDY else 1.0
                     per = int(max(1, min(B, CHUNK_HOURS * 60 // m)))
                     for pool in (pools if s.startswith("aa") else ["model"]):
                         part = sel_part(s, pool, K)
@@ -1882,8 +1974,10 @@ def sel_tasks_for(genes, reps, B, settings, pools, truths="tier1", neighbour_k=F
 
 
 def make_sel(out_dir, genes, reps, B, settings=tuple(SEL_SETTINGS), pools=SEL_POOLS, truths="tier1",
-             n_index=50, workers=16, neighbour_k=False, truth_seeds=None, univariate=False, R_uv=4, pool_prior=None):
-    tasks = sel_tasks_for(genes, reps, B, settings, pools, truths, neighbour_k, truth_seeds, univariate, R_uv)
+             n_index=50, workers=16, neighbour_k=False, truth_seeds=None, univariate=False, R_uv=4, pool_prior=None,
+             own_family=False):
+    tasks = sel_tasks_for(genes, reps, B, settings, pools, truths, neighbour_k, truth_seeds, univariate, R_uv,
+                          own_family)
     hours = assign_indices(tasks, n_index, workers)
     out = Path(out_dir)
     (out / "chunks").mkdir(parents=True, exist_ok=True)
@@ -2357,6 +2451,8 @@ if __name__ == "__main__":
     ms_.add_argument("--uv-R", type=int, default=4)
     ms_.add_argument("--pool-prior", default=None, choices=("real",),
                      help="prior-mix truths: unlabelled rows at the seed's real-row production prior")
+    ms_.add_argument("--own-family", action="store_true",
+                     help="per truth only its own family's settings (all-assayed or standard)")
     ss_ = sp.add_parser("score-sel"); ss_.add_argument("out_dir"); ss_.add_argument("--workers", type=int, default=8)
     ss_.add_argument("--uv-curves", default=str(SEL_UV_CURVES))
     tm = sp.add_parser("truth-priors"); tm.add_argument("out_dir")
@@ -2376,7 +2472,7 @@ if __name__ == "__main__":
              kept_seeds=a.kept_seeds)
     elif a.cmd == "make-sel":
         make_sel(a.out_dir, a.genes, a.reps, a.B, a.settings, a.pools, a.truths, a.n_index, a.workers, a.neighbour_k,
-                 a.truth_seeds, a.univariate, a.uv_R, a.pool_prior)
+                 a.truth_seeds, a.univariate, a.uv_R, a.pool_prior, a.own_family)
     elif a.cmd == "score-sel":
         sel_score(a.out_dir, a.workers, a.uv_curves)
     elif a.cmd == "run":
