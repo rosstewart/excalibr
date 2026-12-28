@@ -87,7 +87,7 @@ from analysis.discovery import discover_outputs
 from analysis.legacy_fits import load_scoreset_and_fits
 from analysis.plot_common import is_notebook
 
-GENES_2018 = ["BRCA1", "MSH2", "PTEN", "TP53"]
+from src.assay_calibration.data_utils.ingestion import GENES_2018  # noqa: E402
 
 
 # ---------------------------------------------------------------------------

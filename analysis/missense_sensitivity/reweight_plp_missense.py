@@ -127,7 +127,7 @@ def main():
 
     import pandas as pd
     from joblib import Parallel, delayed
-    from analysis import config as _cfg
+    from analysis import config_v2_pp as _cfg
     from analysis.discovery import load_master_df, _filter_dataset_df
 
     fits = json.load(gzip.open(args.fits))

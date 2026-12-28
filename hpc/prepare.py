@@ -328,8 +328,8 @@ def _parse_seed(s: str):
 
 
 def _requires_2018(df: pd.DataFrame, dataset: str) -> bool:
-    genes_2018 = {"BRCA1", "PTEN", "MSH2", "TP53"}
-    return df[df["Dataset"] == dataset]["Gene"].iloc[0] in genes_2018
+    from src.assay_calibration.data_utils.ingestion import uses_clinvar_2018
+    return uses_clinvar_2018(df[df["Dataset"] == dataset]["Gene"].iloc[0])
 
 
 def _resolve_dataset_filter(args, df: "pd.DataFrame | None" = None) -> "set[str] | None":
@@ -470,8 +470,10 @@ def _process_default_dataset(df_ds, dataset, output_dir, N_BOOTSTRAPS, NUM_FITS,
                               missense_controls_only=False, extra_sample=None,
                               missense_plp_only=False, plp_subsample_n=None, plp_subsample_seed=0,
                               plp_weight="none", extra_sample_pull="full",
-                              em_accelerator="none", squarem_warmup_rel_tol=None):
+                              em_accelerator="none", squarem_warmup_rel_tol=None,
+                              ingestion=None):
     from src.assay_calibration.data_utils.dataset import Scoreset
+    from src.assay_calibration.data_utils.ingestion import fit_input_record, get_profile
     from src.assay_calibration.fit_utils.fit import Fit
 
     dataset_name = dataset if clinvar_release == default_release else f"{dataset}_clinvar_{clinvar_release}"
@@ -499,6 +501,8 @@ def _process_default_dataset(df_ds, dataset, output_dir, N_BOOTSTRAPS, NUM_FITS,
         if plp_subsample_n is not None:
             kw["plp_subsample_n"] = plp_subsample_n
             kw["plp_subsample_seed"] = plp_subsample_seed
+        if ingestion:
+            kw.update(get_profile(ingestion["profile_name"]).scoreset_kwargs())
         ds = Scoreset(df_ds, **kw)
     except (ValueError, KeyError) as e:
         print(f"  {dataset_name} skipping: {e}")
@@ -516,6 +520,9 @@ def _process_default_dataset(df_ds, dataset, output_dir, N_BOOTSTRAPS, NUM_FITS,
         if squarem_warmup_rel_tol is not None:
             weight_kw["squarem_warmup_rel_tol"] = float(squarem_warmup_rel_tol)
 
+    # Popped by run_default into the manifest; proves later that calibration
+    # sees the input these fits were made from.
+    fit_input = fit_input_record(ds, **ingestion) if ingestion else None
     fitter = Fit(ds)
     all_jobs = []
     for bs in range(N_BOOTSTRAPS):
@@ -539,6 +546,7 @@ def _process_default_dataset(df_ds, dataset, output_dir, N_BOOTSTRAPS, NUM_FITS,
             "num_fits_total": sum(len(v) for v in jobs_by_key.values()),
         }
         cjob.update(jobs_by_key)
+        cjob["fit_input"] = fit_input
         all_jobs.append(cjob)
 
     return all_jobs
@@ -629,7 +637,13 @@ def run_default(args):
     # that isn't forced to 2018 uses this release (2025 in both modes).
     default_release = getattr(args, "clinvar_default_release", "2025")
 
-    df_path = args.dataframe or "/data/ross/assay_calibration/dataframe/integrated_variant_effect_dataset_pp_final.tsv.gz"
+    from src.assay_calibration.data_utils.ingestion import file_sha256, resolve_profile
+    try:
+        profile, df_path = resolve_profile(getattr(args, "ingestion_profile", None), args.dataframe)
+    except ValueError as e:
+        raise SystemExit(str(e))
+    print(f"Ingestion profile: {profile.name} (strip_plp_synonymous={profile.strip_plp_synonymous})  {df_path}")
+    ingestion = {"profile_name": profile.name, "dataframe": df_path, "dataframe_sha256": file_sha256(df_path)}
     sep = "\t" if df_path.endswith((".tsv.gz", ".tsv")) else ","
     df = pd.read_csv(df_path, sep=sep, low_memory=False)
 
@@ -705,11 +719,15 @@ def run_default(args):
             extra_sample_pull=getattr(args, "extra_sample_pull", "full"),
             em_accelerator=getattr(args, "em_accelerator", "none"),
             squarem_warmup_rel_tol=getattr(args, "squarem_warmup_rel_tol", None),
+            ingestion=ingestion,
         )
         for ds in datasets
     )
 
     all_jobs = [j for r in results if r for j in r]
+    fit_inputs = {}
+    for job in all_jobs:
+        fit_inputs[job["dataset_name"]] = job.pop("fit_input")
     sample_settings = {
         "population_type": args.population_type,
         "missense_controls_only": bool(getattr(args, "missense_controls_only", False)),
@@ -721,6 +739,10 @@ def run_default(args):
         "extra_sample_pull": getattr(args, "extra_sample_pull", "full"),
         "n_bootstraps": N_BOOTSTRAPS,
         "clinvar_default_release": default_release,
+        "ingestion_profile": profile.name,
+        "dataframe": df_path,
+        "dataframe_sha256": ingestion["dataframe_sha256"],
+        "strip_plp_synonymous": profile.strip_plp_synonymous,
         # Rounding of rule posteriors in the Tavtigian c search to use when
         # these fits are calibrated (run_igvf_batch.py
         # --tavtigian-posterior-decimals): pillar_project reproduces the
@@ -730,9 +752,10 @@ def run_default(args):
     for job in all_jobs:
         job["tavtigian_posterior_decimals"] = sample_settings["tavtigian_posterior_decimals"]
     total_jobs, num_arrays = _save_manifest(output_dir, all_jobs, args.target_array_size, N_BOOTSTRAPS,
-                                            extra_index_fields={"sample_settings": sample_settings})
+                                            extra_index_fields={"sample_settings": sample_settings,
+                                                                "fit_inputs": fit_inputs})
     _print_next_steps(output_dir, total_jobs, num_arrays,
-                      calibration_flags=(f"--clinvar-release {default_release} "
+                      calibration_flags=(f"--ingestion-profile {profile.name} --clinvar-release {default_release} "
                                          f"--tavtigian-posterior-decimals {sample_settings['tavtigian_posterior_decimals']}"))
 
 
@@ -996,7 +1019,11 @@ def sample_roles(ms):
     TP53's empty synonymous placeholder moves RPV to column 3), from
     ``ms.sample_names``, which is aligned with it. Roles: "primary" (P/LP, or a
     phenotype sub-model's phenotype group), "pathogenic" (auxiliary pathogenic
-    samples: phenotype groups, TP53 RPV), "benign", "population", "synonymous".
+    samples: phenotype groups, TP53 RPV), "benign", "population", "synonymous",
+    "pool" (an unlabelled extra sample such as all_assayed / all_snv: neither
+    pathogenic nor reference, so the pathogenic share leaves it at its count;
+    before 2026-12-17 it fell through to "pathogenic", which made the share
+    factor 1 in every all-assayed fit).
     """
     if getattr(ms, "strata_roles", None) is not None:  # fit_utils/strata.StrataView
         return list(ms.strata_roles)
@@ -1011,6 +1038,8 @@ def sample_roles(ms):
             roles.append("benign")
         elif n in ("p/lp", "phenotype") or n.startswith("pathogenic"):
             roles.append("primary")
+        elif n.startswith("all_"):  # unlabelled extra sample (--extra-sample all_assayed / all_snv / ...)
+            roles.append("pool")
         else:
             roles.append("pathogenic")
     return roles
@@ -2364,6 +2393,11 @@ def main():
         _add_common_args(p)
         p.add_argument("--dataframe", default=None,
                        help="Input TSV/CSV (default: integrated_variant_effect_dataset_pp_final.tsv.gz)")
+        p.add_argument("--ingestion-profile", default=None,
+                       help="Named dataframe + label rules (src/assay_calibration/data_utils/ingestion.py): "
+                            "v2_pp (default), v3_pp (ExCALIBR paper: cDNA stop/start/frameshift variants "
+                            "flagged, P/LP label removed from synonymous variants in non-splicing assays), "
+                            "v2_pp_ldlr. Sets --dataframe; giving another profile's file is an error.")
         p.add_argument("--config-file", default=None,
                        help="Dataset config JSON (default: dataset_configs_jan_2026.json)")
         p.add_argument("--em-accelerator", choices=["none", "squarem"], default="none",

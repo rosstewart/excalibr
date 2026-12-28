@@ -102,7 +102,9 @@ Examples:
     )
 
     # Required arguments
-    parser.add_argument("--dataset", required=True, help="Path to input CSV dataset")
+    parser.add_argument("--dataset", default=None, help="Path to input CSV dataset (or give --ingestion-profile)")
+    parser.add_argument("--ingestion-profile", default=None,
+                        help="Named dataframe + label rules (data_utils/ingestion.py): v2_pp (default), v3_pp, v2_pp_ldlr")
     parser.add_argument("--name", required=True, help="Dataset name (used for output files)")
 
     # Precomputed fits
@@ -384,6 +386,14 @@ Examples:
         args.filter_pathogenic_sample_by_lr, pm_flag
     )
 
+    if args.dataset is None and args.ingestion_profile is None:
+        parser.error("give --dataset or --ingestion-profile")
+    from src.assay_calibration.data_utils.ingestion import resolve_profile
+    try:
+        profile, args.dataset = resolve_profile(args.ingestion_profile, args.dataset)
+    except ValueError as e:
+        parser.error(str(e))
+
     # Parse scoreset_flipped_override
     flipped_override = None
     if args.scoreset_flipped_override is not None:
@@ -419,6 +429,7 @@ Examples:
         use_conservative_selection=not args.no_conservative,
         save_bootstrap_fits=args.save_fits,
         clinvar_release=args.clinvar_release,
+        ingestion_profile=profile.name,
         min_clinvar_star=args.min_clinvar_star,
         sample_names=args.sample_names,
         debug=args.debug,

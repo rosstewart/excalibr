@@ -41,7 +41,7 @@ from analysis import config as cfg
 # Same set run_igvf_batch.py / hpc/simple_gmm_baseline.py use to decide
 # which datasets need clinvar_release="2018" (those genes were only ever
 # curated with 2018-era ClinVar significance calls).
-GENES_2018 = {"BRCA1", "MSH2", "PTEN", "TP53"}
+from src.assay_calibration.data_utils.ingestion import GENES_2018  # noqa: E402
 
 
 def _gene_of(dataset_name: str) -> str:

@@ -74,7 +74,7 @@ def refit_table():
     (in-bag points of the dataset's missense P/LP). Missing calibrations -> NaN."""
     from analysis.missense_sensitivity.matched_subsample import _score
     from analysis.missense_sensitivity.compare_runs import _find_outputs, _missense_map
-    from analysis import config as _cfg
+    from analysis import config_v2_pp as _cfg
     from analysis.discovery import load_master_df, _filter_dataset_df
     df_full = load_master_df(_cfg.DATASET_TSV)
     out = []

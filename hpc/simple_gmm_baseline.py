@@ -328,19 +328,19 @@ def _save_variant_result(result, scoreset, output_dir, generate_viz):
 
 
 def _requires_2018(df, dataset):
-    genes_2018 = {"BRCA1", "PTEN", "MSH2", "TP53"}
-    return df[df["Dataset"] == dataset]["Gene"].iloc[0] in genes_2018
+    from src.assay_calibration.data_utils.ingestion import uses_clinvar_2018
+    return uses_clinvar_2018(df[df["Dataset"] == dataset]["Gene"].iloc[0])
 
 
 def _process_dataset(df_ds, dataset, clinvar_release, population_type,
                       prior, output_dir, score_range_points, point_values,
-                      acmg_mapping_method, generate_viz):
+                      acmg_mapping_method, generate_viz, scoreset_kwargs=None):
     from src.assay_calibration.data_utils.dataset import Scoreset
 
     dataset_name = dataset if clinvar_release in ("2025", "2026") else f"{dataset}_clinvar_{clinvar_release}"
     variants = ("plp_blb", "plp_blb_synon", "all_plp_blb", "all_plp_blb_synon")
     try:
-        kw = dict(clinvar_release=clinvar_release, min_clinvar_star=1)
+        kw = dict(clinvar_release=clinvar_release, min_clinvar_star=1, **(scoreset_kwargs or {}))
         if population_type:
             kw["population_type"] = population_type
         scoreset = Scoreset(df_ds, **kw)
@@ -403,6 +403,9 @@ def main():
     print(f"Datasets: {len(datasets)}")
     partitions = {ds: df[df["Dataset"] == ds] for ds in datasets}
 
+    from src.assay_calibration.data_utils.ingestion import profile_for_path
+    profile = profile_for_path(args.dataframe)
+    print(f"Ingestion profile: {profile.name}")
     point_values = [1, 2, 3, 4, 5, 6, 7, 8]
     results = Parallel(n_jobs=args.n_jobs, verbose=5)(
         delayed(_process_dataset)(
@@ -415,6 +418,7 @@ def main():
             point_values=point_values,
             acmg_mapping_method=args.acmg_mapping_method,
             generate_viz=not args.no_viz,
+            scoreset_kwargs=profile.scoreset_kwargs(),
         )
         for ds in datasets
     )

@@ -18,6 +18,7 @@ from .config import PipelineConfig
 
 from ..fit_utils.utils import serialize_dict
 from ..fit_utils.evidence_thresholds import default_posterior_decimals as _tavtigian_posterior_decimals
+from ..data_utils.ingestion import get_profile
 from ..data_utils.dataset import Scoreset, BasicScoreset
 
 def setup_logging(output_dir: str, dataset_name: str) -> logging.Logger:
@@ -129,6 +130,8 @@ def save_results(
             # None on the bidirectional path or for outputs predating it).
             'benign_center': calibration.get('benign_center', None),
             'pathogenic_side_rule': calibration.get('pathogenic_side_rule', None),
+            # Plain-path two-sided benign rule record (drop_two_sided_benign_evidence).
+            'two_sided_benign_rule': calibration.get('two_sided_benign_rule', None),
             # Rounding of rule posteriors in the Tavtigian c search used for
             # this calibration (None = exact; 3 = manuscript setting). See
             # fit_utils.evidence_thresholds.default_posterior_decimals.
@@ -139,6 +142,10 @@ def save_results(
             'n_c': component_key,
             'benign_method': config.benign_method,
             'clinvar_2018': config.clinvar_release == '2018',
+            # Which dataframe + label rules, and the hash of the fitted input.
+            'ingestion_profile': getattr(config, 'ingestion_profile', None),
+            'dataframe_sha256': getattr(config, 'dataframe_sha256', None),
+            'fit_input_sha256': getattr(config, 'fit_input_sha256', None),
             'scoreset_flipped': calibration.get('scoreset_flipped', False),
             'uncalibratable_reason': None,
             # component_key may be bare ("3c") or compound ("3c_avg") depending
@@ -262,6 +269,7 @@ def load_dataset_from_df(df, config):
             extra_sample=getattr(config, "extra_sample", None),
             spliceai_threshold=getattr(config, "spliceai_threshold", 0.2),
             vep_splice_filter=getattr(config, "vep_splice_filter", True),
+            **get_profile(getattr(config, "ingestion_profile", None)).scoreset_kwargs(),
         )
 
     if "score" not in df.columns or "sample_assignments" not in df.columns:

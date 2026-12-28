@@ -795,16 +795,6 @@ _DF_EVIDENCE_RENAMES = {
     "posterior": "excalibr_posterior",
 }
 
-# VEP consequences Scoreset.splicing_filter drops when the assay does not
-# itself measure splicing -- kept in sync with data_utils/dataset.py's own
-# list (see _derive_filter_reason for why this is duplicated rather than
-# imported).
-_VEP_SPLICE_CONSEQUENCES = {
-    "splice region", "splice_site_variant",
-    "splice_acceptor_variant", "splice_donor_variant",
-}
-_SPLICEAI_COLS = ("spliceAI_DS_AG", "spliceAI_DS_AL", "spliceAI_DS_DG", "spliceAI_DS_DL")
-
 
 def _derive_filter_reason(df_input: pd.DataFrame, scored_ids: set,
                           scored_datasets: set,
@@ -813,20 +803,18 @@ def _derive_filter_reason(df_input: pd.DataFrame, scored_ids: set,
                           vep_splice_filter: bool = True) -> pd.Series:
     """Why each input row produced no evidence ("" when it did).
 
-    `Scoreset` drops rows without recording a reason, so rather than change
-    its behaviour these predicates are re-applied here, mirroring
-    `data_utils/dataset.py::_init_dataframe`'s drop chain in the same order:
-    NaN score (`:813`), `Flag == "*"` (`:861-870`), then -- only for assays
-    that do NOT measure splicing themselves (`splice_measure != "Yes"`) --
-    VEP splice consequences (`:923-933`) and the SpliceAI threshold
-    (`:936-942`).
+    `Scoreset` drops rows without recording a reason, so its row rules
+    (data_utils/ingestion.py, the ones `Scoreset` itself calls) are re-applied
+    here in the same order: NaN score, curator flag, then -- only for assays
+    that do NOT measure splicing (`splice_measure != "Yes"`) -- splice
+    consequences and the SpliceAI threshold.
 
     Any row with no evidence that none of these explain is labelled
-    `filtered_other`, which is asserted to be empty in verification: a
-    nonzero count means this duplicated logic has drifted from the real
-    filter and needs re-syncing (the alternative, importing the predicates,
-    would mean restructuring Scoreset purely for reporting).
+    `filtered_other`; a nonzero count means a row was lost some other way.
     """
+    from src.assay_calibration.data_utils.ingestion import (
+        flagged_mask, splice_consequence_mask, spliceai_mask)
+
     reason = pd.Series("", index=df_input.index, dtype=object)
     unscored = ~df_input.index.isin(scored_ids)
 
@@ -839,8 +827,7 @@ def _derive_filter_reason(df_input: pd.DataFrame, scored_ids: set,
         reason[bad] = "nan_score"
 
     todo = unscored & (reason == "")
-    if "Flag" in df_input.columns:
-        reason[todo & df_input["Flag"].eq("*")] = "flag"
+    reason[todo & flagged_mask(df_input)] = "flag"
 
     # splice filters only run for assays that don't measure splicing
     detects_splice = df_input["splice_measure"].eq("Yes") if "splice_measure" in df_input.columns \
@@ -848,13 +835,11 @@ def _derive_filter_reason(df_input: pd.DataFrame, scored_ids: set,
 
     todo = unscored & (reason == "") & ~detects_splice
     if vep_splice_filter and "simplified_consequence" in df_input.columns:
-        cons = df_input["simplified_consequence"].astype(str).str.lower()
-        reason[todo & cons.isin(_VEP_SPLICE_CONSEQUENCES)] = "vep_splice"
+        reason[todo & splice_consequence_mask(df_input)] = "vep_splice"
 
     todo = unscored & (reason == "") & ~detects_splice
-    if spliceai_threshold is not None and all(c in df_input.columns for c in _SPLICEAI_COLS):
-        ds = df_input[list(_SPLICEAI_COLS)].apply(pd.to_numeric, errors="coerce")
-        reason[todo & (ds >= spliceai_threshold).any(axis=1)] = "spliceai"
+    if spliceai_threshold is not None and "spliceAI_DS_AG" in df_input.columns:
+        reason[todo & spliceai_mask(df_input, spliceai_threshold)] = "spliceai"
 
     reason[unscored & (reason == "")] = "filtered_other"
     return reason

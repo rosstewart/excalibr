@@ -72,7 +72,7 @@ def pooled_em(genes, wfun, q0=0.2, tol=1e-10, it=20000):
 
 def main():
     from joblib import Parallel, delayed
-    from analysis import config as _cfg
+    from analysis import config_v2_pp as _cfg
     from analysis.discovery import load_master_df, _filter_dataset_df
     from analysis.missense_sensitivity.af_prior import ROOT
     from analysis.missense_sensitivity.compare_runs import _find_outputs

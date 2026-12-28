@@ -44,6 +44,8 @@ _PREPARE_SCRIPT = _REPO_ROOT / "hpc" / "prepare.py"
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from src.assay_calibration.data_utils.ingestion import profile_for_path  # noqa: E402
+
 _DEFAULT_DATAFRAME = "/data/ross/assay_calibration/dataframe/integrated_variant_effect_dataset_pp_final.tsv.gz"
 _DEFAULT_CONFIG_FILE = str(_REPO_ROOT / "src" / "igvf_configs" / "dataset_configs_jul_2026.json")
 _DEFAULT_OUTPUT_ROOT = "/data/ross/assay_calibration/explorer_jobs_pp_spliceAIthresh"
@@ -71,7 +73,7 @@ def build_condition_command(
     """The `hpc/prepare.py pillar_project` argv for one condition."""
     cmd = [
         sys.executable, str(_PREPARE_SCRIPT), "pillar_project",
-        "--dataframe", dataframe,
+        "--ingestion-profile", profile_for_path(dataframe).name, "--dataframe", dataframe,
         "--config-file", config_file,
         "--output-dir", str(Path(output_root) / condition_label),
         "--preset", preset,

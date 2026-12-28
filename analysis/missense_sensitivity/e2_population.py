@@ -40,7 +40,7 @@ def main():
     out = Path(args.out or root / "analysis_v2")
     out.mkdir(parents=True, exist_ok=True)
     from joblib import Parallel, delayed
-    from analysis import config as _cfg
+    from analysis import config_v2_pp as _cfg
     from analysis.discovery import load_master_df, _filter_dataset_df
     from analysis.missense_sensitivity.compare_runs import _missense_map
 

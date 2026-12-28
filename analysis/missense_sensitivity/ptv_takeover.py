@@ -106,7 +106,7 @@ def main():
     ap.add_argument("--out", default=str(ROOT / "analysis_v3" / "e4_ptv_takeover.csv"))
     args = ap.parse_args()
     from joblib import Parallel, delayed
-    from analysis import config as _cfg
+    from analysis import config_v2_pp as _cfg
     from analysis.discovery import load_master_df, _filter_dataset_df
     fits = {r: json.load(gzip.open(ROOT / f"explorer_jobs_pp_large_{r}" / "bootstrap_results.json.gz"))
             for r in RUNS}

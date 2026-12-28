@@ -120,7 +120,7 @@ def main():
     ap.add_argument("--out", default=str(ROOT / "analysis_v3" / "e9_af_prior.csv"))
     args = ap.parse_args()
     from joblib import Parallel, delayed
-    from analysis import config as _cfg
+    from analysis import config_v2_pp as _cfg
     from analysis.discovery import load_master_df, _filter_dataset_df
     from analysis.missense_sensitivity.compare_runs import _find_outputs
     fits = json.load(gzip.open(ROOT / "explorer_jobs_pp_large_baseline" / "bootstrap_results.json.gz"))

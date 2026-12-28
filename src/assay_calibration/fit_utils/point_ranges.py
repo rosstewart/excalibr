@@ -260,6 +260,55 @@ def order_swap_guard(point_ranges, point_values, scoreset_flipped):
     return dict(action="order_drop" if dropped else "none", dropped=dropped)
 
 
+def drop_two_sided_benign_evidence(point_ranges, point_values, benign_center, scoreset_flipped, score_range,
+                                   gap_frac=0.01):
+    """Single-direction postprocessing guard on the RAW point ranges, before the first
+    enforce_monotonicity_point_ranges pass: drop ALL benign evidence when it lies on both sides of the
+    benign reference. Modifies point_ranges in place.
+
+    Benign fragments of every level are merged into contiguous runs (overlapping, or separated by a gap
+    under ``gap_frac`` of the score range). If there are >= 2 runs and at least one lies wholly on the
+    pathogenic side of ``benign_center`` (low scores, high if ``scoreset_flipped``), the benign LR- is
+    high at both ends of the score range, i.e. it does not follow the score direction, and every benign
+    level is dropped. Benign evidence at the normal end alone, or one run straddling the benign
+    reference, is unchanged. Bidirectional assays never reach this path (auto-bidirectional handling).
+
+    Why (consequence paper, Ross approved 2026-12-16): the envelope monotonicity rule fills the gap between
+    same-direction benign fragments that have no pathogenic evidence between them, so benign runs at both
+    ends (e.g. PALB2_Boonen_2026_SGE calibrated on missense P/LP only, where the assay shows no missense
+    signal) become one benign range across the pathogenic region, which order_swap_guard cannot detect.
+    Returns dict(action=..., runs=[[lo, hi], ...], dropped=[[points, lo, hi], ...]).
+    """
+    info = dict(action="none", runs=[], dropped=[])
+    if benign_center is None or not np.isfinite(benign_center):
+        info["action"] = "skipped_no_benign_center"
+        return info
+    frags = [(int(-p), float(lo), float(hi)) for p in point_values for lo, hi in point_ranges.get(-p, [])]
+    if len(frags) < 2:
+        return info
+    sr = np.asarray(score_range, dtype=float)
+    sr = sr[np.isfinite(sr)]
+    gap = gap_frac * (sr.max() - sr.min()) if sr.size else 0.0
+    runs = []
+    for _, lo, hi in sorted(frags, key=lambda f: (f[1], f[2])):
+        if runs and lo - runs[-1][1] < gap:
+            runs[-1][1] = max(runs[-1][1], hi)
+        else:
+            runs.append([lo, hi])
+    info["runs"] = runs
+    if len(runs) < 2:
+        return info
+    wrong_side = [(lo >= benign_center) if scoreset_flipped else (hi <= benign_center) for lo, hi in runs]
+    if not any(wrong_side):
+        return info
+    for p in point_values:
+        if -p in point_ranges:
+            point_ranges[-p] = []
+    info["dropped"] = [[p, lo, hi] for p, lo, hi in frags]
+    info["action"] = "dropped_all_benign"
+    return info
+
+
 def drop_wrong_side_pathogenic_fragments(point_ranges, point_values, benign_center, scoreset_flipped,
                                          support_scores=None):
     """Single-direction postprocessing: drop raw pathogenic fragments on the wrong side of the benign reference.

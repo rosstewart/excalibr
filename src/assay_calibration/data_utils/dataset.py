@@ -12,6 +12,9 @@ from joblib import Parallel, delayed  # noqa: F401
 from typing import Union
 import copy as _copy
 
+from .ingestion import (SPLICEAI_THRESHOLD, fit_input_sha256, flagged_mask, spliceai_mask,
+                        splice_consequence_mask)
+
 logging.basicConfig()
 logging.root.setLevel(logging.NOTSET)
 logger = logging.getLogger(__name__)
@@ -883,6 +886,12 @@ class Scoreset:
         # Default None = off.
         self.plp_subsample_n = kwargs.get("plp_subsample_n", None)
         self.plp_subsample_seed = kwargs.get("plp_subsample_seed", 0)
+        # In an assay that cannot detect splicing, a synonymous variant classified
+        # P/LP (typically for its splicing effect) is not a pathogenic control. When
+        # on, it loses the P/LP label only: its synonymous / population memberships
+        # and its row stay, so row order is unchanged. Set by the ingestion profile
+        # (data_utils/ingestion.py); default off.
+        self.strip_plp_synonymous = kwargs.get("strip_plp_synonymous", False)
         self.score_avg = kwargs.get("score_avg",True)
 
         # for discordance and downsampling analyses
@@ -898,7 +907,7 @@ class Scoreset:
 
         if "Flag" in self.dataframe.columns:
             _before = len(self.dataframe)
-            self.dataframe = self.dataframe[self.dataframe["Flag"].ne("*")]
+            self.dataframe = self.dataframe[~flagged_mask(self.dataframe)]
             _dropped = _before - len(self.dataframe)
             if _dropped:
                 logger.debug(f"  [{_dataset_name}] filter_invalid: dropped {_dropped}/{_before} "
@@ -936,7 +945,7 @@ class Scoreset:
         (splice_measure == "Yes") -- same as before.
         """
         vep_splice_filter = kwargs.get("vep_splice_filter", True)
-        spliceai_threshold = kwargs.get("spliceai_threshold", 0.2)
+        spliceai_threshold = kwargs.get("spliceai_threshold", SPLICEAI_THRESHOLD)
 
         _dataset_name = self.dataframe["Dataset"].iloc[0] if "Dataset" in self.dataframe.columns and len(self.dataframe) else "?"
         if self.dataframe["splice_measure"].isna().any():
@@ -957,23 +966,14 @@ class Scoreset:
             _dropped_consequence = 0
             if vep_splice_filter:
                 # Remove VEP (mapped/unmapped) consequences
-                self.dataframe = self.dataframe[
-                    ~self.dataframe.simplified_consequence.str.lower().isin([
-                        "splice region",
-                        "splice_site_variant",
-                        "splice_acceptor_variant",
-                        "splice_donor_variant",
-                    ])
-                ]
+                self.dataframe = self.dataframe[~splice_consequence_mask(self.dataframe)]
                 _dropped_consequence = _before - len(self.dataframe)
 
             _dropped_spliceai = 0
             if spliceai_threshold is not None:
                 # Remove SpliceAI scores
-                spliceai_cols = ["spliceAI_DS_AG", "spliceAI_DS_AL", "spliceAI_DS_DG", "spliceAI_DS_DL"]
                 _before_spliceai = len(self.dataframe)
-                mask = self.dataframe[spliceai_cols].lt(spliceai_threshold) | self.dataframe[spliceai_cols].isna()
-                self.dataframe = self.dataframe[mask.all(axis=1)]
+                self.dataframe = self.dataframe[~spliceai_mask(self.dataframe, spliceai_threshold)]
                 _dropped_spliceai = _before_spliceai - len(self.dataframe)
 
             if _dropped_consequence or _dropped_spliceai:
@@ -1184,6 +1184,9 @@ class Scoreset:
             if is_reg is not None and any(is_reg(v) for v in variants):
                 self._sample_assignments[idx, 4] = True
         
+        if self.strip_plp_synonymous and not self.detects_splice:
+            self._sample_assignments[self._sample_assignments[:, 3], 0] = False
+
         # Global score range over EVERY variant, regardless of sample
         # membership -- snapshotted here, before the sample-membership
         # keep_mask below permanently drops unlabeled/VUS-only rows from
@@ -1370,6 +1373,10 @@ class Scoreset:
                 variant.is_missense
         return False
         
+
+    def fit_input_sha256(self) -> str:
+        """Hash of the scores and sample memberships that are fitted."""
+        return fit_input_sha256(self)
 
     def get_variants_by_id(self):
         """

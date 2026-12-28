@@ -29,7 +29,7 @@ condition-name convention here MUST stay consistent with
 (which parses it back out of the downstream pipeline's output directory
 names) and with `hpc/prepare.py`'s `--name-strip` regex (which strips it back
 off before per-dataset config lookup) -- this module reuses
-`analysis.robustness.GENES_2018` as the single source of truth for which
+`data_utils.ingestion.GENES_2018` as the single source of truth for which
 genes need `clinvar_release="2018"`, rather than redefining it.
 
 Usage
@@ -60,7 +60,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from src.assay_calibration.data_utils.dataset import Scoreset
-from analysis.robustness import GENES_2018
+from src.assay_calibration.data_utils.ingestion import GENES_2018, profile_for_path
 
 _DEFAULT_DATAFRAME = "/data/ross/assay_calibration/dataframe/integrated_variant_effect_dataset_pp_final.tsv.gz"
 _DEFAULT_DATASETS = [
@@ -76,7 +76,7 @@ _DEFAULT_OUTPUT_CSV = "/data/ross/assay_calibration/robustness/robustness_all.cs
 _DEFAULT_CONFIG_FILE = str(_REPO_ROOT / "src" / "igvf_configs" / "dataset_configs_jul_2026.json")
 
 
-def build_base_scoresets(df: pd.DataFrame, datasets: List[str]) -> Dict[str, Scoreset]:
+def build_base_scoresets(df: pd.DataFrame, datasets: List[str], dataframe_path: str = "") -> Dict[str, Scoreset]:
     """One Scoreset per requested dataset, clinvar_release="2018" for
     GENES_2018 genes (matching the main pipeline's own convention) else the
     Scoreset default."""
@@ -88,7 +88,7 @@ def build_base_scoresets(df: pd.DataFrame, datasets: List[str]) -> Dict[str, Sco
             continue
         gene = dataset.split("_")[0]
         kw = {"clinvar_release": "2018"} if gene in GENES_2018 else {}
-        base_scoresets[dataset] = Scoreset(base_df, **kw)
+        base_scoresets[dataset] = Scoreset(base_df, **kw, **profile_for_path(dataframe_path).scoreset_kwargs())
     return base_scoresets
 
 
@@ -155,7 +155,7 @@ def build_robustness_csv(
     df = pd.read_csv(dataframe, sep=sep, low_memory=False)
 
     print(f"Building {len(datasets)} base Scoreset(s)...")
-    base_scoresets = build_base_scoresets(df, datasets)
+    base_scoresets = build_base_scoresets(df, datasets, dataframe)
 
     print("Generating perturbed Scoresets "
           f"(downsample N={downsample_ns}, discordance={discordance_pcts}, seeds={seeds})...")

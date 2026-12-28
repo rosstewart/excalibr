@@ -26,6 +26,7 @@ from ..fit_utils.point_ranges import (
     extend_points_to_xlims,
     drop_wrong_side_pathogenic_fragments,
     order_swap_guard,
+    drop_two_sided_benign_evidence,
     compute_single_fit_log_densities,
     compute_pathomechanism_lr_curves,
     resolve_pathomechanism_anchor,
@@ -1122,6 +1123,7 @@ def process_component_fits(
     )
     pathogenic_side_rule = None
     order_swap_rule = None
+    two_sided_benign_rule = None
     # Population-sample scores for prune_small_benign_blocks (bidirectional
     # path only), shared with the OOB path below via the result dict.
     benign_island_min_frac = getattr(config, "benign_island_min_frac", BENIGN_ISLAND_MIN_FRAC)
@@ -1176,6 +1178,16 @@ def process_component_fits(
                                 f"dropped={pathogenic_side_rule['dropped']})")
                 if pathogenic_side_rule["flag"]:
                     logger.warning(f"  REVIEW: {pathogenic_side_rule['flag']}")
+            # Benign evidence on both sides of the benign reference: drop it all
+            # (see drop_two_sided_benign_evidence)
+            if getattr(config, "drop_two_sided_benign", True):
+                two_sided_benign_rule = drop_two_sided_benign_evidence(
+                    point_ranges, config.point_values, benign_center, scoreset_flipped,
+                    score_range[range_subset],
+                )
+                if two_sided_benign_rule["action"] != "none":
+                    logger.info(f"  Two-sided benign rule: {two_sided_benign_rule['action']} "
+                                f"(benign_center={benign_center}, runs={two_sided_benign_rule['runs']})")
             # Enforce monotonicity (first pass)
             enforce_monotonicity_point_ranges(
                 point_ranges,
@@ -1364,6 +1376,9 @@ def process_component_fits(
         # Plain path only (None otherwise): see order_swap_guard; flag reused by the OOB path.
         'order_swap_rule': order_swap_rule,
         'order_swap_guard': bool(getattr(config, "order_swap_guard", True)),
+        # Plain path only (None otherwise): see drop_two_sided_benign_evidence; flag reused by the OOB path.
+        'two_sided_benign_rule': two_sided_benign_rule,
+        'drop_two_sided_benign': bool(getattr(config, "drop_two_sided_benign", True)),
         'benign_island_reference_scores': benign_island_reference_scores,
         'benign_island_min_frac': benign_island_min_frac,
         # Saved to *_calibration.json: benign blocks removed by
@@ -1469,7 +1484,7 @@ def plot_all_configs_comparison(
     benign_percentile: float = 95.0,
 ) -> plt.Figure:
     """
-    Grid comparison of all (2c/3c) × (avg/benign[/synonymous]) calibration configs.
+    Grid comparison of all fitted component counts (2c/3c, 4c where fitted) × (avg/benign[/synonymous]) calibration configs.
 
     Layout (1 + len(BENIGN_METHODS) rows per n_c):
       density row     : [sample density + component fits] … | blank | blank
@@ -1490,10 +1505,10 @@ def plot_all_configs_comparison(
     import seaborn as sns
 
     BENIGN_METHODS = ["avg", "benign"]
-    if any(f"{nc}_synonymous" in calibrations for nc in ("2c", "3c")):
+    if any(f"{nc}_synonymous" in calibrations for nc in fits_by_nc):
         BENIGN_METHODS = BENIGN_METHODS + ["synonymous"]
-    n_components = [nc for nc in ["2c", "3c"]
-                    if nc in fits_by_nc and any(f"{nc}_{b}" in calibrations for b in BENIGN_METHODS)]
+    n_components = [nc for nc in sorted(fits_by_nc, key=lambda k: int(k[:-1]))
+                    if any(f"{nc}_{b}" in calibrations for b in BENIGN_METHODS)]
     if not n_components:
         return None
 

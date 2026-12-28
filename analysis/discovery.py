@@ -389,7 +389,8 @@ def _merge_oob_columns(df: pd.DataFrame, oob_csv_path: Optional[Path]) -> pd.Dat
 
 def _run_scoreset_job(dataset: str, method: str, comp: str, cal_path: Path, df_ds: pd.DataFrame,
                        oob_csv_path: Optional[Path] = None,
-                       spliceai_threshold: Optional[float] = 0.2, vep_splice_filter: bool = True):
+                       spliceai_threshold: Optional[float] = 0.2, vep_splice_filter: bool = True,
+                       dataset_tsv: str = ""):
     """Module-level (not a closure) so joblib/cloudpickle only ever pickles
     the *one* dataset slice passed in as `df_ds` for this call, matching
     hpc/prepare.py's `partitions[ds]` pattern -- a nested/closure-based
@@ -399,7 +400,7 @@ def _run_scoreset_job(dataset: str, method: str, comp: str, cal_path: Path, df_d
     parallel."""
     try:
         df = _build_variant_table_for_scoreset(
-            dataset, df_ds, cal_path, oob_csv_path, spliceai_threshold, vep_splice_filter,
+            dataset, df_ds, cal_path, oob_csv_path, spliceai_threshold, vep_splice_filter, dataset_tsv,
         )
         return dataset, method, comp, df, None
     except Exception as e:
@@ -409,7 +410,8 @@ def _run_scoreset_job(dataset: str, method: str, comp: str, cal_path: Path, df_d
 def _build_variant_table_for_scoreset(dataset: str, df_ds: pd.DataFrame, cal_path: Path,
                                        oob_csv_path: Optional[Path] = None,
                                        spliceai_threshold: Optional[float] = 0.2,
-                                       vep_splice_filter: bool = True) -> pd.DataFrame:
+                                       vep_splice_filter: bool = True,
+                                       dataset_tsv: str = "") -> pd.DataFrame:
     """Worker-safe: builds one dataset's scoreset + variant table from an
     already-filtered, single-dataset slice of the master dataframe (small --
     safe to pickle to a joblib worker process) plus one calibration JSON.
@@ -442,7 +444,7 @@ def _build_variant_table_for_scoreset(dataset: str, df_ds: pd.DataFrame, cal_pat
 
     clinvar_release = "2018" if calibration.get("clinvar_2018") else "2025"
     pcfg = PipelineConfig(
-        dataset_csv="", dataset_name=dataset, output_dir="/tmp",
+        dataset_csv=str(dataset_tsv), dataset_name=dataset, output_dir="/tmp",  # path sets the ingestion profile
         clinvar_release=clinvar_release,
         spliceai_threshold=spliceai_threshold, vep_splice_filter=vep_splice_filter,
     )
@@ -473,7 +475,7 @@ def build_variants_from_scoreset(
     df_full = load_master_df(dataset_tsv)
     df_ds = _filter_dataset_df(df_full, dataset, dataset_tsv)
     return _build_variant_table_for_scoreset(
-        dataset, df_ds, cal_path, oob_csv_path, spliceai_threshold, vep_splice_filter,
+        dataset, df_ds, cal_path, oob_csv_path, spliceai_threshold, vep_splice_filter, dataset_tsv,
     )
 
 
@@ -620,6 +622,7 @@ def load_all_variants(
             results = Parallel(n_jobs=n_jobs, verbose=5)(
                 delayed(_run_scoreset_job)(
                     dataset, method, comp, cal_path, df_ds, oob_path, spliceai_threshold, vep_splice_filter,
+                    str(dataset_tsv),
                 )
                 for dataset, method, comp, cal_path, oob_path, df_ds in good_jobs
             )

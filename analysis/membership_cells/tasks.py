@@ -20,7 +20,7 @@ from pathlib import Path
 
 def make(bundle, B, R, block, scales, datasets=None, config="src/igvf_configs/dataset_configs_aug_2026.json", n_jobs=30):
     from joblib import Parallel, delayed
-    from analysis import config as _cfg
+    from analysis import config_v2_pp as _cfg
     from analysis.discovery import load_master_df, _filter_dataset_df
     from analysis.membership_cells.run_light import build, _cfg_nc
     bundle = Path(bundle)

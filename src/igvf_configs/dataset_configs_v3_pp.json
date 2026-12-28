@@ -1,0 +1,354 @@
+{
+  "ASPA_Grønbæk-Thygesen_2024_abundance": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "ASPA_Grønbæk-Thygesen_2024_toxicity": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "BAP1_Waters_2024": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "BARD1_IGVF": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "BRCA1_Adamovich_2022_Cisplatin_Resistance_clinvar_2018": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "BRCA1_Adamovich_2022_HDR_clinvar_2018": {
+    "n_c": "2c",
+    "benign_method": "avg"
+  },
+  "BRCA1_Findlay_2018_clinvar_2018": {
+    "n_c": "2c",
+    "benign_method": "avg"
+  },
+  "BRCA2_Hu_2024": {
+    "n_c": "2c",
+    "benign_method": "avg"
+  },
+  "BRCA2_Huang_2025_SGE": {
+    "n_c": "3c",
+    "benign_method": "benign"
+  },
+  "BRCA2_IGVF": {
+    "n_c": "3c",
+    "benign_method": "benign"
+  },
+  "BRCA2_Sahu_2023_exon13_Cisplatin_Resistance": {
+    "n_c": "3c",
+    "benign_method": "benign"
+  },
+  "BRCA2_Sahu_2023_exon13_Olaparib_Resistance": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "BRCA2_Sahu_2023_exon13_SGE": {
+    "n_c": "2c",
+    "benign_method": "avg"
+  },
+  "BRCA2_Sahu_2023_exon13_global_score": {
+    "n_c": "2c",
+    "benign_method": "avg"
+  },
+  "BRCA2_Sahu_2025_SGE": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "CALM1_CALM2_CALM3_Weile_2017": {
+    "n_c": "3c",
+    "benign_method": "benign"
+  },
+  "CARD11_Meitlis_2020_SGE_Ibrutinib_GoF": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "CARD11_Meitlis_2020_SGE_LoF": {
+    "n_c": "2c",
+    "benign_method": "avg"
+  },
+  "CBS_Sun_2020_high_B6": {
+    "n_c": "2c",
+    "benign_method": "benign"
+  },
+  "CBS_Sun_2020_low_B6": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "CHEK2_Gebbia_2024": {
+    "n_c": "2c",
+    "benign_method": "avg"
+  },
+  "CHEK2_McCarthy-Leo_2024": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "CRX_Shepherdson_2024": {
+    "n_c": "2c",
+    "benign_method": "avg"
+  },
+  "CTCF_IGVF": {
+    "n_c": "2c",
+    "benign_method": "avg"
+  },
+  "DDX3X_Radford_2023": {
+    "n_c": "3c",
+    "benign_method": "benign"
+  },
+  "F9_Popp_2025_carboxy_F9_specific": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "F9_Popp_2025_carboxy_gla_motif": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "F9_Popp_2025_heavy_chain": {
+    "n_c": "2c",
+    "benign_method": "avg",
+    "liberal_monotonicity": false
+  },
+  "F9_Popp_2025_light_chain": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "F9_Popp_2025_strep_2": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "FKRP_Ma_2024": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "G6PD_IGVF": {
+    "n_c": "2c",
+    "benign_method": "avg"
+  },
+  "GCK_Gersing_2023_complementation": {
+    "n_c": "3c",
+    "benign_method": "avg",
+    "liberal_monotonicity": false
+  },
+  "GCK_Gersing_2024_abundance": {
+    "n_c": "3c",
+    "benign_method": "benign"
+  },
+  "HMBS_van_Loggerenberg_2023_combined": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "HMBS_van_Loggerenberg_2023_erythroid": {
+    "n_c": "3c",
+    "benign_method": "benign"
+  },
+  "HMBS_van_Loggerenberg_2023_ubquitous": {
+    "n_c": "3c",
+    "benign_method": "benign"
+  },
+  "JAG1_Gilbert_2024": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "KCNE1_Muhammad_2024_potassium_flux": {
+    "n_c": "3c",
+    "benign_method": "benign"
+  },
+  "KCNE1_Muhammad_2024_trafficking": {
+    "n_c": "4c",
+    "benign_method": "avg"
+  },
+  "KCNE1_Muhammad_2024_trafficking_WT_background_DN": {
+    "n_c": "2c",
+    "benign_method": "avg"
+  },
+  "KCNH2_Jiang_2022": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "KCNH2_Kozek_Glazer_2020": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "KCNH2_O_Neill_2024_surface_expression": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "KCNQ4_Zheng_2022_current_homozygous": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "KCNQ4_Zheng_2022_v12_homozygous": {
+    "n_c": "2c",
+    "benign_method": "avg"
+  },
+  "LARGE1_Ma_2024": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "LDLR_Tabet_2025_abundance": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "LDLR_Tabet_2025_uptake": {
+    "n_c": "3c",
+    "benign_method": "benign"
+  },
+  "MSH2_Jia_2021_clinvar_2018": {
+    "n_c": "2c",
+    "benign_method": "avg"
+  },
+  "NDUFAF6_Sung_2024": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "OTC_Lo_2023": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "PALB2_Boonen_2026": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "PALB2_Boonen_2026_SGE": {
+    "n_c": "2c",
+    "benign_method": "avg"
+  },
+  "PALB2_IGVF": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "PAX6_McDonnell_2024_BLX_geneticin": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "PAX6_McDonnell_2024_BLX_no_geneticin": {
+    "n_c": "2c",
+    "benign_method": "benign"
+  },
+  "PAX6_McDonnell_2024_LE9_geneticin": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "PAX6_McDonnell_2024_LE9_no_geneticin": {
+    "n_c": "2c",
+    "benign_method": "avg"
+  },
+  "PTEN_Matreyek_2018_clinvar_2018": {
+    "n_c": "3c",
+    "benign_method": "benign"
+  },
+  "PTEN_Mighell_2018_clinvar_2018": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "RAD51C_Olvera-León_2024": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "RAD51D_IGVF": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "RHO_Wan_2019": {
+    "n_c": "2c",
+    "benign_method": "avg"
+  },
+  "SCN5A_Glazer_2020": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "SCN5A_Ma_2024": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "SGCB_Li_2023": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "TARDBP_Bolognesi_Faure_2019": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "TP53_Boettcher_2019_clinvar_2018": {
+    "n_c": "3c",
+    "benign_method": "avg",
+    "liberal_monotonicity": false
+  },
+  "TP53_Fortuno_2021_clinvar_2018": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "TP53_Funk_2025_clinvar_2018": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "TP53_Giacomelli_2018_combined_score_clinvar_2018": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "TP53_Giacomelli_2018_p53WT_Nutlin3_clinvar_2018": {
+    "n_c": "3c",
+    "benign_method": "avg",
+    "liberal_monotonicity": false
+  },
+  "TP53_Giacomelli_2018_p53null_Nutlin3_clinvar_2018": {
+    "n_c": "3c",
+    "benign_method": "benign"
+  },
+  "TP53_Giacomelli_2018_p53null_etoposide_clinvar_2018": {
+    "n_c": "3c",
+    "benign_method": "benign"
+  },
+  "TP53_Kato_2003_AIP1nWT_clinvar_2018": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "TP53_Kato_2003_BAXnWT_clinvar_2018": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "TP53_Kato_2003_GADD45nWT_clinvar_2018": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "TP53_Kato_2003_MDM2nWT_clinvar_2018": {
+    "n_c": "2c",
+    "benign_method": "avg"
+  },
+  "TP53_Kato_2003_NOXAnWT_clinvar_2018": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "TP53_Kato_2003_P53R2nWT_clinvar_2018": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "TP53_Kato_2003_WAF1nWT_clinvar_2018": {
+    "n_c": "2c",
+    "benign_method": "avg"
+  },
+  "TP53_Kato_2003_h1433snWT_clinvar_2018": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "TPK1_Weile_2017": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "TSC2_IGVF": {
+    "n_c": "3c",
+    "benign_method": "synonymous"
+  },
+  "VHL_Buckley_2024": {
+    "n_c": "3c",
+    "benign_method": "avg"
+  },
+  "XRCC2_IGVF": {
+    "n_c": "3c",
+    "benign_method": "benign"
+  }
+}

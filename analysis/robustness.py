@@ -80,7 +80,7 @@ from analysis.plot_common import save_and_show, sample_matches, is_notebook
 # Genes whose main-pipeline output is only ever saved under a
 # "_clinvar_2018"-suffixed dataset name (see run_igvf_batch.py /
 # run_acmgscaler_all.py's identical GENES_2018 convention).
-GENES_2018 = {"BRCA1", "MSH2", "PTEN", "TP53"}
+from src.assay_calibration.data_utils.ingestion import GENES_2018  # noqa: E402
 
 
 # ---------------------------------------------------------------------------

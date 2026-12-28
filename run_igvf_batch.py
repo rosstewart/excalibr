@@ -43,8 +43,17 @@ os.environ["PYTHONWARNINGS"] = "ignore"
 from src.assay_calibration.pipeline.config import PipelineConfig, resolve_prior_mode, parse_master_seed
 from src.assay_calibration.fit_utils.fit import DEFAULT_MASTER_SEED
 
-GENES_2018 = {"BRCA1", "MSH2", "PTEN", "TP53"}
-ALL_CONFIGS = [("2c", "avg"), ("2c", "benign"), ("3c", "avg"), ("3c", "benign")]
+from src.assay_calibration.data_utils.ingestion import (
+    GENES_2018, check_fit_inputs, file_sha256, load_fit_inputs, resolve_profile)
+
+
+def fitted_component_keys(bootstrap_results: Dict) -> list:
+    """Component counts with fits ("2c", "3c", ... "4c" where it was run), smallest first."""
+    keys = {k for seed in bootstrap_results.values() if isinstance(seed, dict)
+            for k, v in seed.items() if v is not None and k[:-1].isdigit() and k.endswith("c")}
+    return sorted(keys, key=lambda k: int(k[:-1]))
+
+
 from src.assay_calibration.pipeline.visualize import (
     generate_visualizations,
     load_precomputed_fits,
@@ -214,6 +223,7 @@ def run_single_dataset(
         seed=getattr(args, "seed", None),
         spliceai_threshold=_parse_spliceai_threshold(getattr(args, "spliceai_threshold", "0.2")),
         vep_splice_filter=not getattr(args, "disable_vep_splice_filter", False),
+        **_ingestion_config(args, dataset_name),
     )
 
     output_dir = Path(config.output_dir)
@@ -565,6 +575,7 @@ def _run_one_combo(
         **({} if getattr(args, "benign_island_prune", True) else {"benign_island_min_frac": 0.0}),
         spliceai_threshold=_parse_spliceai_threshold(getattr(args, "spliceai_threshold", "0.2")),
         vep_splice_filter=not getattr(args, "disable_vep_splice_filter", False),
+        **_ingestion_config(args, dataset_name),
     )
 
     # Reload scoreset inside the worker (avoids large object serialization)
@@ -590,23 +601,22 @@ def _run_one_combo(
     return comp_key, log_fp_all
 
 
-def _detect_benign_sample_availability(dataset_df: pd.DataFrame, dataset_name: str, args) -> Tuple[bool, bool]:
-    """Cheaply build a Scoreset for this dataset (no fitting) just to check
-    which of the two benign-defining samples (Benign/Likely Benign,
-    Synonymous) actually have any rows -- so callers can decide whether
-    "avg" would be identical to "benign" (no synonymous) and whether a
-    "synonymous" combo is even runnable, without waiting for a full
-    _run_one_combo pass to find out.
+def _ingestion_config(args, dataset_name: str) -> Dict:
+    """PipelineConfig fields recording which input this dataset is calibrated on."""
+    return dict(ingestion_profile=getattr(args, "ingestion_profile", None) or "v2_pp",
+                dataframe_sha256=getattr(args, "dataframe_sha256", None),
+                fit_input_sha256=(getattr(args, "fit_input_hashes", None) or {}).get(dataset_name))
 
-    Returns (has_benign, has_synonymous).
-    """
-    probe_config = PipelineConfig(
+
+def _probe_config(dataset_name: str, args, clinvar_release: str) -> PipelineConfig:
+    """Config carrying only what decides the Scoreset (no calibration settings)."""
+    return PipelineConfig(
         dataset_csv=args.dataset,
         dataset_name=dataset_name,
         output_dir=args.output_dir,
         components=[2],
         benign_method="avg",
-        clinvar_release=getattr(args, "clinvar_release", None) or "2025",
+        clinvar_release=clinvar_release,
         min_clinvar_star=args.min_clinvar_star,
         population_type=args.population_type,
         synonymous_exclusive=getattr(args, "synonymous_exclusive", False),
@@ -618,7 +628,29 @@ def _detect_benign_sample_availability(dataset_df: pd.DataFrame, dataset_name: s
         force_benign_reference=getattr(args, "force_benign_reference", False),
         spliceai_threshold=_parse_spliceai_threshold(getattr(args, "spliceai_threshold", "0.2")),
         vep_splice_filter=not getattr(args, "disable_vep_splice_filter", False),
+        **_ingestion_config(args, dataset_name),
     )
+
+
+def _input_hash(dataset_name: str, dataset_df: pd.DataFrame, clinvar_mode: str, args) -> str:
+    """Hash of the scores and sample memberships this run would calibrate."""
+    release = "2018" if clinvar_mode == "2018" else (getattr(args, "clinvar_release", None) or "2025")
+    d = dataset_df.copy()
+    d["Dataset"] = dataset_name
+    return load_dataset_from_df(d, _probe_config(dataset_name, args, release)).fit_input_sha256()
+
+
+def _detect_benign_sample_availability(dataset_df: pd.DataFrame, dataset_name: str, args) -> Tuple[bool, bool]:
+    """Cheaply build a Scoreset for this dataset (no fitting) just to check
+    which of the two benign-defining samples (Benign/Likely Benign,
+    Synonymous) actually have any rows -- so callers can decide whether
+    "avg" would be identical to "benign" (no synonymous) and whether a
+    "synonymous" combo is even runnable, without waiting for a full
+    _run_one_combo pass to find out.
+
+    Returns (has_benign, has_synonymous).
+    """
+    probe_config = _probe_config(dataset_name, args, getattr(args, "clinvar_release", None) or "2025")
     scoreset = load_dataset_from_df(dataset_df, probe_config)
     has_benign = False
     has_synonymous = False
@@ -642,7 +674,7 @@ def run_all_configs_for_dataset(
     overrides: Optional[Dict] = None,
 ) -> None:
     """
-    Run calibrations for all 4 (n_c, benign_method) combinations in parallel
+    Run calibrations for every fitted n_c (2c, 3c, and 4c where run) x avg/benign
     and save JSON + lr_values to disk.  No visualization is generated here.
 
     Parallelism budget: n_jobs_inner (per-dataset CPU budget) is divided
@@ -665,7 +697,7 @@ def run_all_configs_for_dataset(
     # Extract fits by n_c once in the parent process
     fits_by_nc: Dict[str, list] = {}
     seeds_by_nc: Dict[str, np.ndarray] = {}
-    for n_c_str in ("2c", "3c"):
+    for n_c_str in fitted_component_keys(bootstrap_results):
         fits, seeds = [], []
         for seed in sorted(bootstrap_results, key=lambda k: int(k)):
             if n_c_str in bootstrap_results[seed] and bootstrap_results[seed][n_c_str] is not None:
@@ -683,9 +715,9 @@ def run_all_configs_for_dataset(
     # and variant-evidence assignment twice for an identical result.
     _, has_synonymous = _detect_benign_sample_availability(dataset_df, dataset_name, args)
 
-    want_configs = list(ALL_CONFIGS)
+    want_configs = [(nc, bm) for nc in fits_by_nc for bm in ("avg", "benign")]
     if has_synonymous and getattr(args, "include_synonymous_benign_method", False):
-        want_configs += [("2c", "synonymous"), ("3c", "synonymous")]
+        want_configs += [(nc, "synonymous") for nc in fits_by_nc]
 
     # Determine which combos need to run
     combos_to_run = []
@@ -908,24 +940,25 @@ def generate_all_configs_viz(
         benign_percentile=getattr(args, "benign_percentile", None),
         spliceai_threshold=_parse_spliceai_threshold(getattr(args, "spliceai_threshold", "0.2")),
         vep_splice_filter=not getattr(args, "disable_vep_splice_filter", False),
+        **_ingestion_config(args, dataset_name),
     )
     scoreset = load_dataset_from_df(dataset_df, config_load)
 
     fits_by_nc: Dict[str, list] = {}
-    for n_c_str in ("2c", "3c"):
+    for n_c_str in fitted_component_keys(bootstrap_results):
         fits = [bootstrap_results[seed][n_c_str]
                 for seed in sorted(bootstrap_results, key=lambda k: int(k))
                 if n_c_str in bootstrap_results[seed] and bootstrap_results[seed][n_c_str] is not None]
         if fits:
             fits_by_nc[n_c_str] = fits
 
-    # Candidate combos to look for on disk: the standard 4, plus synonymous
+    # Candidate combos to look for on disk: every fitted n_c x avg/benign, plus synonymous
     # variants if --include-synonymous-benign-method was used (loading is
     # tolerant of missing files below, so it's safe to always list these --
     # they're simply skipped when absent, e.g. no Synonymous sample).
-    all_configs_effective = list(ALL_CONFIGS)
+    all_configs_effective = [(nc, bm) for nc in fits_by_nc for bm in ("avg", "benign")]
     if getattr(args, "include_synonymous_benign_method", False):
-        all_configs_effective += [("2c", "synonymous"), ("3c", "synonymous")]
+        all_configs_effective += [(nc, "synonymous") for nc in fits_by_nc]
 
     # Load calibrations from disk (new or old format)
     cal_paths: Dict[str, Path] = {}   # raw JSON paths, for metrics computation
@@ -1151,7 +1184,11 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
-    parser.add_argument("--dataset", required=True,
+    parser.add_argument("--ingestion-profile", default=None,
+                        help="Named dataframe + label rules (data_utils/ingestion.py): v2_pp (default), v3_pp "
+                             "(ExCALIBR paper), v2_pp_ldlr. Sets --dataset when that is omitted. The run stops "
+                             "if the fits were made from different input.")
+    parser.add_argument("--dataset", default=None,
                        help="Path to input CSV/TSV with all datasets (must have 'Dataset' column)")
     parser.add_argument("--dataset-configs", default=None,
                        help="Path to JSON config mapping dataset names to [n_c, benign_method, {overrides}]. "
@@ -1435,6 +1472,14 @@ def main():
 
     args = parser.parse_args()
 
+    if args.dataset is None and args.ingestion_profile is None:
+        parser.error("give --dataset or --ingestion-profile")
+    try:
+        _profile, args.dataset = resolve_profile(args.ingestion_profile, args.dataset)
+    except ValueError as e:
+        parser.error(str(e))
+    args.ingestion_profile = _profile.name
+
     # Process-wide (read at call time by get_tavtigian_constant and inherited
     # by joblib workers), so every threshold computation in this run agrees.
     if args.tavtigian_posterior_decimals is not None:
@@ -1700,6 +1745,22 @@ def main():
             "datasets with --datasets."
         )
 
+    # Fits and calibration must use the same scores and labels. Checked for every
+    # dataset before anything runs, so a mismatch cannot surface hours in.
+    args.dataframe_sha256 = file_sha256(args.dataset)
+    if "auth_reported_score" in df.columns:
+        from joblib import Parallel, delayed
+        _hashes = Parallel(n_jobs=8)(
+            delayed(_input_hash)(name, d, cv_mode, args)
+            for name, d, _b, _n, _m, _o, _s, cv_mode in datasets_to_process)
+        args.fit_input_hashes = {t[0]: h for t, h in zip(datasets_to_process, _hashes)}
+        records = load_fit_inputs(args.precomputed_fits)
+        problems = check_fit_inputs(records, args.fit_input_hashes, args.ingestion_profile)
+        if problems:
+            parser.error("the fits and this run disagree on the input data:\n  " + "\n  ".join(problems))
+        print(f"Input check: {len(_hashes)} datasets, profile {args.ingestion_profile}"
+              + (" (all match the fits)" if records is not None else " (fits predate input records; not checked)"))
+
     # --all-configs: calibration + viz per dataset, one dataset at a time
     if getattr(args, "all_configs", False):
         from argparse import Namespace as _NS
@@ -1716,7 +1777,7 @@ def main():
             if n_c == "" and benign == "":
                 sel_cfg = None  # no config selected yet; comparison plot shows all without highlight
             else:
-                sel_nc = n_c if n_c in ("2c", "3c") else "3c"
+                sel_nc = n_c if n_c in fitted_component_keys(boot_results) else "3c"
                 sel_benign = benign if benign in ("avg", "benign") else "avg"
                 sel_cfg = (sel_nc, sel_benign)
             jobs.append((name, boot_results, sel_cfg, cv_mode, ovr))

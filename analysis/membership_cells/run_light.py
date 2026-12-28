@@ -98,7 +98,7 @@ def main():
     ap.add_argument("--no-compose", action="store_true", help="fit only (leave composing to the main runner)")
     args = ap.parse_args()
     from joblib import Parallel, delayed
-    from analysis import config as _cfg
+    from analysis import config_v2_pp as _cfg
     from analysis.discovery import load_master_df, _filter_dataset_df
     from analysis.missense_sensitivity.plot_stability_datasets import PRIORITY
     out = Path(args.out or ROOT / f"light_{'c1' if args.scale == 'labeled' else 'c2'}")

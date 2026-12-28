@@ -155,22 +155,9 @@ def compute_vus_counts(
         (~df['clinvar_star_2025'].isin(star_set))
     ].copy()
 
-    # Remove flagged variants
-    df_filtered = df_filtered[df_filtered['Flag'] != "*"]
-
-    # Splicing filter
-    if 'splice_measure' in df_filtered.columns and df_filtered['splice_measure'].nunique() == 1:
-        detects_splice = df_filtered['splice_measure'].iloc[0] == "Yes"
-        if not detects_splice:
-            df_filtered = df_filtered[
-                ~df_filtered['simplified_consequence'].str.lower().isin(
-                    ['splice region', 'splice_site_variant']
-                )
-            ]
-            # SpliceAI threshold filter
-            for col in ['spliceAI_DS_AG', 'spliceAI_DS_AL', 'spliceAI_DS_DG', 'spliceAI_DS_DL']:
-                if col in df_filtered.columns:
-                    df_filtered = df_filtered[df_filtered[col] < 0.2]
+    # Same row rules as the fits (curator flag; splicing, for assays that cannot detect it)
+    from src.assay_calibration.data_utils.ingestion import excluded_mask
+    df_filtered = df_filtered[~excluded_mask(df_filtered)]
 
     # Count unique variants per gene (drop duplicates)
     unique_variants = df_filtered.drop_duplicates(subset=group_cols)

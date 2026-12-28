@@ -75,7 +75,7 @@ def main():
         p.add_argument("--n-jobs", type=int, default=24)
     a = ap.parse_args()
     from joblib import Parallel, delayed
-    from analysis import config as _cfg
+    from analysis import config_v2_pp as _cfg
     from analysis.discovery import load_master_df, _filter_dataset_df
     if a.cmd == "cells":
         dss = a.datasets or sorted(p.stem for p in (Path(a.cells_dir) / "cells").glob("*.npz"))

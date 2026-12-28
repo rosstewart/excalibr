@@ -201,7 +201,7 @@ def main():
     jobs = root / "explorer_jobs_pp_large_baseline"
 
     from joblib import Parallel, delayed
-    from analysis import config as _cfg
+    from analysis import config_v2_pp as _cfg
     from analysis.discovery import load_master_df, _filter_dataset_df
 
     fb = json.load(gzip.open(jobs / "bootstrap_results.json.gz"))

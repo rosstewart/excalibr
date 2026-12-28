@@ -183,7 +183,7 @@ def main():
     out = Path(args.out or root / "analysis")
     out.mkdir(parents=True, exist_ok=True)
 
-    from analysis import config as _cfg
+    from analysis import config_v2_pp as _cfg
     from analysis.discovery import load_master_df, _filter_dataset_df
     tsv = args.dataset_tsv or _cfg.DATASET_TSV
 

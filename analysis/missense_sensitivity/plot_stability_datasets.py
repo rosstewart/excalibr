@@ -456,7 +456,7 @@ def main():
     ap.add_argument("--config", default="src/igvf_configs/dataset_configs_aug_2026.json")
     args = ap.parse_args()
     from joblib import Parallel, delayed
-    from analysis import config as _cfg
+    from analysis import config_v2_pp as _cfg
     from analysis.discovery import load_master_df, _filter_dataset_df
     cfg = json.load(open(args.config))
     todo = list(args.datasets or PRIORITY)

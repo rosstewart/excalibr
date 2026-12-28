@@ -79,6 +79,17 @@ def test_roles_by_name_not_position():
     assert np.isclose(f, 0.2 * (134 + 487) / (271 + 22)) or f == 1.0
 
 
+def test_unlabelled_pool_sample_is_neither_side():
+    # all-assayed fits: the unlabelled extra sample must not count as pathogenic (it made f = 1 before
+    # 2026-12-17) nor as reference; it keeps its own count
+    names = ["Pathogenic/Likely Pathogenic", "Benign/Likely Benign", "population", "Synonymous", "all_assayed"]
+    ms = _ms([44, 86, 735, 393, 12447], names=names)
+    assert prepare.sample_roles(ms) == ["primary", "benign", "population", "synonymous", "pool"]
+    p, f = prepare.pathogenic_share_proportions(ms, 0.1)
+    assert np.isclose(f, 0.1 * (86 + 735 + 393) / 44)
+    assert np.isclose(p[0], 44 * f) and np.allclose(p[1:], [86, 735, 393, 12447])
+
+
 def test_merge_condition_order(tmp_path):
     for label, n in (("tau_0.1", 3), ("tau_0", 2), ("tau_0.2", 4)):
         jobs = [{"dataset_name": f"d{i}", "bootstrap_seed": i, "num_fits_total": 6} for i in range(n)]

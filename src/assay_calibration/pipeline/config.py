@@ -81,6 +81,13 @@ class PipelineConfig:
     # fit_utils/point_ranges.py (2026-12-14).
     order_swap_guard: bool = True
 
+    # Plain (single-direction) postprocessing only: before the first
+    # monotonicity pass, drop all benign evidence when its raw ranges form
+    # >= 2 runs and one lies wholly on the pathogenic side of the benign
+    # reference mean score -- see drop_two_sided_benign_evidence in
+    # fit_utils/point_ranges.py (2026-12-16).
+    drop_two_sided_benign: bool = True
+
     # On the auto-bidirectional path only: after the benign-side cleanup, drop
     # any contiguous benign evidence block holding less than this fraction of
     # the population (gnomAD) sample -- see prune_small_benign_blocks in
@@ -371,6 +378,15 @@ class PipelineConfig:
     spliceai_threshold: Optional[float] = 0.2
     vep_splice_filter: bool = True
 
+    # Named dataframe + label rules (data_utils/ingestion.py). Must match the
+    # profile hpc/prepare.py used for the fits. None = the profile that owns
+    # dataset_csv (so pass the real path), else the default v2_pp.
+    # fit_input_sha256 / dataframe_sha256
+    # are recorded in the calibration JSON when the caller knows them.
+    ingestion_profile: Optional[str] = None
+    fit_input_sha256: Optional[str] = None
+    dataframe_sha256: Optional[str] = None
+
     # Progress reporting (optional — used by web backend)
     # If set, the pipeline writes structured JSON progress updates to this path.
     # Has no effect on pipeline behaviour or output when None (the default).
@@ -382,6 +398,13 @@ class PipelineConfig:
             self.components = [3]
         if self.point_values is None:
             self.point_values = [1, 2, 3, 4, 5, 6, 7, 8]
+
+        from ..data_utils.ingestion import get_profile, profile_for_path, resolve_profile
+        if self.ingestion_profile is None:
+            self.ingestion_profile = profile_for_path(self.dataset_csv).name
+        else:
+            get_profile(self.ingestion_profile)
+            resolve_profile(self.ingestion_profile, self.dataset_csv)
 
         # Validate components
         if not all(2 <= c <= 10 for c in self.components):

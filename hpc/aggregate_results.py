@@ -160,6 +160,17 @@ def aggregate_results(output_dir: Path, output_file: Path) -> None:
     size_mb = output_file.stat().st_size / 1e6
     print(f"Saved → {output_file}  ({size_mb:.1f} MB)")
 
+    # What each dataset was fitted on (hpc/prepare.py), so run_igvf_batch.py can
+    # refuse to calibrate against different input.
+    index_file = output_dir / "jobs" / "job_index.json"
+    if index_file.exists():
+        records = json.loads(index_file.read_text()).get("fit_inputs")
+        if records:
+            inputs_out = output_file.with_name(
+                output_file.name.removesuffix(".gz").removesuffix(".json") + ".inputs.json")
+            inputs_out.write_text(json.dumps({k: v for k, v in records.items() if k in all_results}, indent=1))
+            print(f"Saved fit-input records → {inputs_out}")
+
     # Per-restart run statistics (n_em_iters, stop_reason, fit_seconds, ...),
     # written by run_array_task.py since 2026-11-19. Kept in a separate file so
     # bootstrap_results.json.gz keeps its label-keyed layout; older runs simply

@@ -18,9 +18,8 @@ def _clinvar_release_for(dataset: str) -> str:
     """Infer ClinVar release from dataset name."""
     if "_clinvar_2018" in dataset and "not_clinvar_2018" not in dataset:
         return "2018"
-    genes_2018 = {"BRCA1", "MSH2", "PTEN", "TP53"}
-    gene = dataset.split("_")[0]
-    if gene in genes_2018:
+    from src.assay_calibration.data_utils.ingestion import uses_clinvar_2018
+    if uses_clinvar_2018(dataset.split("_")[0]):
         return "2018"
     return "2025"
 
@@ -56,6 +55,7 @@ def load_author_labels_for_dataset(
     dataset: str,
     clinvar_release: str,
     old_to_new: Optional[Dict[str, str]] = None,
+    dataset_tsv: str = "",
 ) -> Dict[str, str]:
     """Load Scoreset for one dataset and return {variant_id → auth_label}.
 
@@ -84,7 +84,7 @@ def load_author_labels_for_dataset(
         from src.assay_calibration.pipeline.variant_evidence import _get_variant_ids
 
         config = PipelineConfig(
-            dataset_csv="",
+            dataset_csv=str(dataset_tsv),
             dataset_name=dataset,
             output_dir="/tmp",
             clinvar_release=clinvar_release,
@@ -145,7 +145,7 @@ def attach_author_labels(
     for dataset in datasets_needing_rebuild:
         cr = _clinvar_release_for(dataset)
         label_maps[dataset] = load_author_labels_for_dataset(
-            df_full, dataset, cr, old_to_new=old_to_new
+            df_full, dataset, cr, old_to_new=old_to_new, dataset_tsv=dataset_tsv
         )
 
     def _lookup(row):

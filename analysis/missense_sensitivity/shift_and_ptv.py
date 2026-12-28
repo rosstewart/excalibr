@@ -144,7 +144,7 @@ def main():
     ap.add_argument("--n-jobs", type=int, default=32)
     args = ap.parse_args()
     from joblib import Parallel, delayed
-    from analysis import config as _cfg
+    from analysis import config_v2_pp as _cfg
     from analysis.discovery import load_master_df, _filter_dataset_df
     fits = json.load(gzip.open(ROOT / "explorer_jobs_pp_large_baseline" / "bootstrap_results_first100.json.gz"))
     dss = sorted(fits)
